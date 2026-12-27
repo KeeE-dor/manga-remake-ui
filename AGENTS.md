@@ -47,10 +47,26 @@ Run inside `manga-remake-rs/`:
   - Dual streams (`app.log` + `events.jsonl`) live under `%LOCALAPPDATA%\MangaRemake\MangaRemakeGPUI\data\logs\` on Windows (`ProjectDirs::from("com", "MangaRemake", "MangaRemakeGPUI")`).
   - Never log inside UI frame render, `on_mouse_move`, brush capsule/tile loops, or per-pixel loops.
 
-## Project Rules
+## Mandatory Project Rules
 
-Read and follow the companion rule files in `.agents/rules/`:
-- `.agents/rules/coding-constraints.md` — search-before-write, minimal diff, function/nesting caps, no defensive bloat or unapproved dependencies, strict ROI discipline (never sacrifice algorithm accuracy for speed).
-- `.agents/rules/logging-integration.md` — required `tracing` / `@KHL_LOG` instrumentation for new features, zero business coupling to `manga_core::logging` internals, no production `eprintln!`.
-- `.agents/rules/git-commit-push.md` — every verified change must be committed (Conventional Commits, explicit paths) and pushed to `origin/master`.
-- `.agents/rules/health-test-smoke.md` — after runtime code changes, run a real multi-page smoke test (`real_manga_e2e`, default 3 pages) on the local health-test dataset before committing/pushing.
+All agents (Antigravity, `dsh`, WorkBuddy/CodeBuddy, Codex, Cursor, etc.) MUST follow these hard rules (full Chinese text in `.agents/rules/*.md`):
+
+1. **Coding & ROI** (`.agents/rules/coding-constraints.md`):
+   - Search existing code before writing; never reinvent reusable helpers/types/constants.
+   - Minimal diff only — touch only files/logic required by the task; do not opportunistically refactor unrelated code or change public signatures.
+   - Keep functions <= 50 lines and nesting <= 3 (prefer early `return`).
+   - No defensive bloat: never wrap `try/catch` to swallow errors, no unnecessary fallbacks or dead compatibility branches.
+   - Never add new third-party dependencies without prior explanation and explicit user approval.
+   - Enforce ROI discipline: do not trade algorithm accuracy/functionality for speed, and do not add 90% complexity for 10% gain.
+2. **Logging Integration** (`.agents/rules/logging-integration.md`):
+   - Every new feature, background job, pipeline stage, IO/download, or key state transition must emit structured `snake_case` logs via `tracing::*!` (Rust) or `_log(level, event, **fields)` writing `@KHL_LOG <json>` to `sys.stderr` (Python — never `stdout`).
+   - Keep business modules decoupled from `manga_core::logging` internals; no production `eprintln!`/`println!` (CLI output excepted); never log secrets or raw pixels; zero logging in frame render, `on_mouse_move`, brush/tile loops, or per-pixel loops.
+3. **Post-Change Health-Test Verification** (`.agents/rules/health-test-smoke.md`):
+   - Whenever runtime code changes (`manga-core`, `manga-gui`, `scripts/koharu_layout.py`, `scripts/vision/`), run local health-test E2E after `clippy` and unit tests and **before** `git commit`/`push` (docs/rules-only edits may skip, stated explicitly):
+     - General engineering/UI/IO/perf changes: `MANGA_E2E_SMOKE=1` + `cargo test --release -p manga-core --test real_manga_e2e --locked -- --ignored --nocapture` (5-page match + 2-page full render/PSD/PNG/`.mrp` + GPU).
+     - Alignment/mask algorithm changes (`scripts/koharu_layout.py`, `scripts/vision/`, `align/`, `segment.rs`): set `MANGA_E2E_SMOKE=0` and run full >=3 pages.
+     - Editor preview/remake state changes (`crates/manga-gui/src/state/`): also run `cargo test -p manga-remake-ui --locked -- --ignored`.
+   - Local Windows health-test paths live in outer `../AGENTS.md` and `../.agents/rules/health-test-smoke.md` (or via `MANGA_E2E_RAW_DIR`/`MANGA_E2E_TOP_DIR`). Never mutate source test folders; report mode, page count, exit code, and timings (or explicitly report if test dir is absent).
+4. **Git Commit & Push** (`.agents/rules/git-commit-push.md`):
+   - After every verified change (unless the user explicitly asks not to commit or the task is read-only), stage only the exact modified paths (never blind `git add -A`), commit with Conventional Commits (`feat`, `fix`, `perf`, `refactor`, `docs`, `chore`), and `git push` to `origin/master`.
+   - Never commit/push with failing checks or conflicts; never force-push `master`; verify remote SHA and report the commit hash.
