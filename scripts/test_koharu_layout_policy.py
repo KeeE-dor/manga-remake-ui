@@ -936,7 +936,7 @@ class CheckDependenciesTests(unittest.TestCase):
         checked = [call.args[0] for call in find_spec_mock.call_args_list]
         self.assertEqual(
             checked,
-            ['torch', 'torchvision', 'einops', 'rich', 'rfdetr', 'safetensors', 'cv2'],
+            ['torch', 'torchvision', 'einops', 'rich', 'rfdetr', 'safetensors', 'cv2', 'numpy'],
         )
 
     def test_check_dependencies_returns_two_when_modules_missing(self):

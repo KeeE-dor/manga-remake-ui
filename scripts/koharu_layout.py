@@ -26,6 +26,7 @@ def check_dependencies():
         ('rfdetr', 'rfdetr'),
         ('safetensors', 'safetensors'),
         ('cv2', 'opencv-python'),
+        ('numpy', 'numpy'),
     )
     missing = []
     errors = []

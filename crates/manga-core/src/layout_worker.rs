@@ -134,6 +134,73 @@ fn push_unique_file(out: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+fn bundled_python_candidates(app_root: Option<&Path>) -> Vec<PathBuf> {
+    let Some(root) = app_root else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for rel in [
+        "python/python.exe",
+        "venv/Scripts/python.exe",
+        "python/bin/python3",
+        "venv/bin/python",
+    ] {
+        push_unique_file(&mut out, root.join(rel));
+    }
+    out
+}
+
+fn is_bundled_python_in(python: &Path, app_root: &Path) -> bool {
+    python.starts_with(app_root.join("python")) || python.starts_with(app_root.join("venv"))
+}
+
+fn is_bundled_python(python: &Path) -> bool {
+    crate::paths::app_root_dir().is_some_and(|root| is_bundled_python_in(python, &root))
+}
+
+/// Applies hermetic environment settings to a Python child process: ignores host user
+/// site-packages, forces UTF-8 everywhere, and (for the bundled portable runtime) strips
+/// Conda/venv variables and prepends bundled DLL directories to `PATH`.
+fn configure_python_command_with_root(cmd: &mut Command, python: &Path, app_root: Option<&Path>) {
+    cmd.env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env_remove("PYTHONHOME")
+        .env_remove("PYTHONPATH");
+    let bundled = app_root.is_some_and(|root| is_bundled_python_in(python, root));
+    if !bundled {
+        return;
+    }
+    cmd.env_remove("CONDA_PREFIX")
+        .env_remove("CONDA_DEFAULT_ENV")
+        .env_remove("VIRTUAL_ENV");
+    #[cfg(windows)]
+    if let Some(py_dir) = python.parent() {
+        let mut dirs = vec![py_dir.to_path_buf(), py_dir.join("Scripts")];
+        let lib_bin = py_dir.join("Library").join("bin");
+        if lib_bin.is_dir() {
+            dirs.push(lib_bin);
+        }
+        let mut path = OsString::new();
+        for dir in &dirs {
+            if !path.is_empty() {
+                path.push(";");
+            }
+            path.push(dir.as_os_str());
+        }
+        if let Some(existing) = std::env::var_os("PATH").filter(|v| !v.is_empty()) {
+            path.push(";");
+            path.push(existing);
+        }
+        cmd.env("PATH", path);
+    }
+}
+
+fn configure_python_command(cmd: &mut Command, python: &Path) {
+    let app_root = crate::paths::app_root_dir();
+    configure_python_command_with_root(cmd, python, app_root.as_deref());
+}
+
 fn collect_conda_env_candidates(base_dir: &Path, env_name: &str, out: &mut Vec<PathBuf>) {
     for root in [Some(base_dir), base_dir.parent()].into_iter().flatten() {
         for rel in ["python.exe", "bin/python"] {
@@ -188,6 +255,11 @@ fn resolve_layout_script() -> Result<PathBuf, String> {
 }
 
 fn resolve_python_candidates() -> io::Result<Vec<PathBuf>> {
+    let app_root = crate::paths::app_root_dir();
+    resolve_python_candidates_for_root(app_root.as_deref())
+}
+
+fn resolve_python_candidates_for_root(app_root: Option<&Path>) -> io::Result<Vec<PathBuf>> {
     let hint = if cfg!(windows) {
         "请设置环境变量 MANGA_LAYOUT_PYTHON 指向可用的 python.exe，或将运行时放置于程序目录的 python/ 或 venv/Scripts/ 下"
     } else {
@@ -207,20 +279,14 @@ fn resolve_python_candidates() -> io::Result<Vec<PathBuf>> {
         ));
     }
 
-    let mut candidates = Vec::new();
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            for rel in [
-                "python/python.exe",
-                "venv/Scripts/python.exe",
-                "python/bin/python3",
-                "venv/bin/python",
-            ] {
-                push_unique_file(&mut candidates, exe_dir.join(rel));
-            }
-        }
+    // Portable runtime is strictly locked: if `<app_root>/python` (or `venv`) exists,
+    // never silently fall back to host Conda/PATH interpreters when it is broken.
+    let bundled = bundled_python_candidates(app_root);
+    if !bundled.is_empty() {
+        return Ok(bundled);
     }
+
+    let mut candidates = Vec::new();
 
     if let Some(conda_prefix) = std::env::var_os("CONDA_PREFIX").filter(|v| !v.is_empty()) {
         let prefix = PathBuf::from(conda_prefix);
@@ -341,6 +407,7 @@ fn preflight_python_dependencies_with_timeout(
     timeout: Duration,
 ) -> io::Result<()> {
     let mut cmd = Command::new(python);
+    configure_python_command(&mut cmd, python);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -450,22 +517,39 @@ fn select_python_interpreter(candidates: Vec<PathBuf>, script: &Path) -> io::Res
             ));
         }
         let budget = remaining.min(PREFLIGHT_TIMEOUT);
+        let bundled = is_bundled_python(&candidate);
         match preflight_python_dependencies_with_timeout(&candidate, script, budget) {
             Ok(()) => {
                 tracing::info!(
                     python = %candidate.display(),
+                    bundled,
                     elapsed_ms = start.elapsed().as_millis() as u64,
                     "python_interpreter_selected"
                 );
                 return Ok(candidate);
             }
             Err(err) => {
-                tracing::debug!(
-                    python = %candidate.display(),
-                    error = %err,
-                    "python_candidate_preflight_failed"
-                );
-                last_err = Some(err);
+                if bundled {
+                    tracing::warn!(
+                        python = %candidate.display(),
+                        error = %err,
+                        "bundled_python_preflight_failed"
+                    );
+                    last_err = Some(io::Error::new(
+                        err.kind(),
+                        format!(
+                            "内置便携 Python 运行时损坏或缺少依赖（{}）: {err}",
+                            candidate.display()
+                        ),
+                    ));
+                } else {
+                    tracing::debug!(
+                        python = %candidate.display(),
+                        error = %err,
+                        "python_candidate_preflight_failed"
+                    );
+                    last_err = Some(err);
+                }
             }
         }
     }
@@ -571,6 +655,7 @@ fn spawn_worker_process(
     use_gpu: bool,
 ) -> io::Result<Child> {
     let mut cmd = Command::new(python);
+    configure_python_command(&mut cmd, python);
     cmd.env("MANGA_KOHARU_WEIGHTS", weights);
     if let Some(roma_path) = roma_weights {
         cmd.env("MANGA_ROMA_WEIGHTS", roma_path);
@@ -1070,5 +1155,118 @@ mod tests {
 
         super::clear_python_cache();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn configure_python_command_cleans_host_env_for_bundled_runtime() {
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!(
+            "manga_cfg_py_bundled_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let py_dir = root.join("python");
+        std::fs::create_dir_all(py_dir.join("Library").join("bin")).unwrap();
+        let python = py_dir.join(if cfg!(windows) { "python.exe" } else { "python3" });
+        std::fs::write(&python, b"stub").unwrap();
+
+        let mut cmd = Command::new(&python);
+        super::configure_python_command_with_root(&mut cmd, &python, Some(&root));
+        let envs: Vec<(String, Option<std::ffi::OsString>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_os_string())))
+            .collect();
+        let get = |key: &str| {
+            envs.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        };
+
+        assert_eq!(get("PYTHONNOUSERSITE"), Some(Some("1".into())));
+        assert_eq!(get("PYTHONUTF8"), Some(Some("1".into())));
+        assert_eq!(get("PYTHONIOENCODING"), Some(Some("utf-8".into())));
+        assert_eq!(get("PYTHONHOME"), Some(None));
+        assert_eq!(get("PYTHONPATH"), Some(None));
+        assert_eq!(get("CONDA_PREFIX"), Some(None));
+        assert_eq!(get("CONDA_DEFAULT_ENV"), Some(None));
+        assert_eq!(get("VIRTUAL_ENV"), Some(None));
+        #[cfg(windows)]
+        {
+            let path = get("PATH")
+                .flatten()
+                .expect("bundled runtime must prepend PATH")
+                .to_string_lossy()
+                .to_lowercase();
+            assert!(
+                path.starts_with(&py_dir.to_string_lossy().to_lowercase()),
+                "bundled python dir must be first in PATH: {path}"
+            );
+            assert!(path.contains(&py_dir.join("Scripts").to_string_lossy().to_lowercase()));
+            assert!(
+                path.contains(&py_dir.join("Library").join("bin").to_string_lossy().to_lowercase())
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn configure_python_command_keeps_host_env_for_external_runtime() {
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!(
+            "manga_cfg_py_external_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let python = Path::new("C:/Anaconda/envs/manga-env/python.exe");
+
+        let mut cmd = Command::new(python);
+        super::configure_python_command_with_root(&mut cmd, python, Some(&root));
+        let envs: Vec<(String, Option<std::ffi::OsString>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_os_string())))
+            .collect();
+        let get = |key: &str| {
+            envs.iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        };
+
+        assert_eq!(get("PYTHONNOUSERSITE"), Some(Some("1".into())));
+        assert_eq!(get("PYTHONPATH"), Some(None));
+        assert_eq!(get("CONDA_PREFIX"), None, "external Conda env must stay intact");
+        assert_eq!(get("PATH"), None, "external runtime PATH must stay untouched");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_runtime_locks_candidates_without_host_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "manga_bundled_py_lock_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("python")).unwrap();
+        let exe = root
+            .join("python")
+            .join(if cfg!(windows) { "python.exe" } else { "python3" });
+        std::fs::write(&exe, b"stub").unwrap();
+
+        let prev = std::env::var_os("MANGA_LAYOUT_PYTHON");
+        std::env::remove_var("MANGA_LAYOUT_PYTHON");
+        let candidates = super::resolve_python_candidates_for_root(Some(&root)).unwrap();
+        match prev {
+            Some(v) => std::env::set_var("MANGA_LAYOUT_PYTHON", v),
+            None => std::env::remove_var("MANGA_LAYOUT_PYTHON"),
+        }
+
+        assert_eq!(
+            candidates,
+            vec![exe],
+            "bundled runtime must be the only candidate (no Conda/PATH fallback)"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
