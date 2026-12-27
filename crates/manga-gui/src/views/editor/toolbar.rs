@@ -287,6 +287,10 @@ pub(super) fn render_editor_toolbar(
 ) -> AnyElement {
     let editor = preview.editor.as_ref();
     let is_dirty = editor.is_some_and(|e| e.dirty);
+    let loaded_row = editor.map(|e| e.row_idx);
+    let is_saving = loaded_row.is_some_and(|row| state.editor_row_is_saving(row));
+    let save_failed = loaded_row.is_some_and(|row| state.editor_save_failed_rows.contains(&row));
+    let editing_locked = state.editor_editing_locked();
 
     // Continuous brush size slider (4..=120 px)
     let brush_ratio = ((state.editor_brush_radius.saturating_sub(MIN_BRUSH_RADIUS)) as f32
@@ -384,6 +388,42 @@ pub(super) fn render_editor_toolbar(
                                     .child("未保存"),
                             )
                         })
+                        .when(is_saving, |el| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(pal.bg_panel))
+                                    .text_xs()
+                                    .text_color(rgb(pal.accent_text_fg))
+                                    .child("保存中"),
+                            )
+                        })
+                        .when(save_failed && !is_saving, |el| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(pal.heat_low_bg))
+                                    .text_xs()
+                                    .text_color(rgb(pal.heat_low_text))
+                                    .child("保存失败"),
+                            )
+                        })
+                        .when(editing_locked, |el| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(pal.bg_panel))
+                                    .text_xs()
+                                    .text_color(rgb(pal.text_muted))
+                                    .child("重嵌中 · 只读"),
+                            )
+                        })
                         .when_some(preview.warning.as_ref(), |el, w| {
                             el.child(
                                 div()
@@ -428,14 +468,21 @@ pub(super) fn render_editor_toolbar(
                                 });
                             },
                         ))
-                        .child(accent_btn(pal, "保存", move |_win, cx| {
-                            ent_save.update(cx, |this, cx| {
-                                if let Err(e) = this.state.save_current_editor_page_async() {
-                                    this.state.error_message = Some(e);
-                                }
-                                cx.notify();
-                            });
-                        })),
+                        .child(
+                            div()
+                                .when(editing_locked, |el| el.opacity(0.45))
+                                .child(accent_btn(pal, "保存", move |_win, cx| {
+                                    ent_save.update(cx, |this, cx| {
+                                        if this.state.editor_editing_locked() {
+                                            return;
+                                        }
+                                        if let Err(e) = this.state.save_current_editor_page_async() {
+                                            this.state.error_message = Some(e);
+                                        }
+                                        cx.notify();
+                                    });
+                                })),
+                        ),
                 ),
         )
         .child(

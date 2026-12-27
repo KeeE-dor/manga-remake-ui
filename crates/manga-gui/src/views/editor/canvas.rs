@@ -244,6 +244,7 @@ pub(super) fn render_editor_canvas(
     let hover_window_pos = state.editor_hover_window_pos;
     let is_panning = state.editor_panning;
     let active_brush = editor.and_then(|e| e.active_brush);
+    let editing_locked = state.editor_editing_locked();
 
     // Build seamless full-image GPU editable canvas (zero tile seams or tearing during strokes).
     let build_editable_stage = || {
@@ -270,7 +271,9 @@ pub(super) fn render_editor_canvas(
             .flex_shrink_0()
             .overflow_hidden()
             .bg(rgb(pal.bg_panel))
-            .cursor(if is_panning {
+            .cursor(if editing_locked {
+                CursorStyle::Arrow
+            } else if is_panning {
                 CursorStyle::ClosedHand
             } else {
                 CursorStyle::None
@@ -387,7 +390,7 @@ pub(super) fn render_editor_canvas(
                         bounds_for_prepaint.set(bounds);
                     },
                     move |bounds, _state, win, _cx| {
-                        if is_panning {
+                        if is_panning || editing_locked {
                             return;
                         }
                         let Some((wx, wy)) = hover_window_pos else {

@@ -25,9 +25,10 @@ impl AppState {
                     changed = true;
                     match result {
                         Ok(Some(folder)) if !self.run_state.is_running => {
-                            self.change_folder(folder, raw);
-                            self.save_settings();
-                            self.start_editor_queue_load_async();
+                            if self.request_change_folder(folder, raw) {
+                                self.save_settings();
+                                self.start_editor_queue_load_async();
+                            }
                         }
                         Ok(Some(_)) => self.set_error("任务进行中，未更改目录"),
                         Ok(None) => (),
@@ -356,6 +357,7 @@ impl AppState {
                             }
                         }
                         self.editor_saved_rows.insert(row_idx);
+                        self.editor_save_failed_rows.remove(&row_idx);
                         self.bump_prefetch_gen();
                         self.evict_editor_prefetch_row(row_idx);
                         let stale_clean_preview = self
@@ -555,14 +557,30 @@ impl AppState {
                 } => {
                     changed = true;
                     self.editor_save_in_flight = self.editor_save_in_flight.saturating_sub(1);
+                    let remaining_saves = match self.editor_saving_rows.get_mut(&row_idx) {
+                        Some(count) => {
+                            *count = count.saturating_sub(1);
+                            *count
+                        }
+                        None => 0,
+                    };
+                    if remaining_saves == 0 {
+                        self.editor_saving_rows.remove(&row_idx);
+                    }
+                    let same_epoch = match_epoch == self.match_epoch;
                     match result {
                         Ok(()) => {
-                            if match_epoch == self.match_epoch {
+                            if same_epoch {
                                 self.editor_last_saved_path = Some(png_path);
+                                self.editor_saved_rows.insert(row_idx);
+                                self.editor_save_failed_rows.remove(&row_idx);
                             }
                         }
                         Err(err) => {
-                            if match_epoch == self.match_epoch {
+                            if same_epoch {
+                                if remaining_saves == 0 {
+                                    self.editor_save_failed_rows.insert(row_idx);
+                                }
                                 if let Some(ed) =
                                     self.preview.as_mut().and_then(|p| p.editor.as_mut())
                                 {
@@ -681,6 +699,8 @@ impl AppState {
                         if items.is_empty() {
                             self.excluded.clear();
                             self.editor_saved_rows.clear();
+                            self.editor_saving_rows.clear();
+                            self.editor_save_failed_rows.clear();
                             self.status_message = "就绪 · 点击「算法匹配」开始配对".to_string();
                             self.env_health_status_active = true;
                         } else {
@@ -692,6 +712,8 @@ impl AppState {
                             self.excluded = excluded;
                             self.match_stats = MatchStats::from_items(&self.match_items);
                             self.editor_saved_rows = saved_rows;
+                            self.editor_saving_rows.clear();
+                            self.editor_save_failed_rows.clear();
                             self.selected_row = self
                                 .editable_rows()
                                 .iter()
@@ -779,6 +801,42 @@ impl AppState {
         changed
     }
 
+    /// Guarded folder switch: asks for confirmation when the editor has unsaved edits and
+    /// refuses to switch while background saves are still writing the previous folder.
+    pub(crate) fn request_change_folder(&mut self, folder: PathBuf, raw: bool) -> bool {
+        if self.run_state.is_running {
+            self.set_error("任务进行中，未更改目录");
+            return false;
+        }
+        let slot = if raw {
+            &self.config.match_to_dir
+        } else {
+            &self.config.match_from_dir
+        };
+        if *slot == folder {
+            return false;
+        }
+        if self.has_unsaved_editor_edits() {
+            self.open_unsaved_prompt(PendingUnsavedAction::ChangeFolder { raw, folder });
+            return false;
+        }
+        if self.editor_save_in_flight > 0 {
+            let msg = "后台仍有保存任务进行中，请稍候再切换目录".to_string();
+            self.set_error(msg.clone());
+            self.status_message = msg;
+            tracing::warn!(raw, in_flight = self.editor_save_in_flight, "folder_switch_blocked_saving");
+            return false;
+        }
+        self.change_folder(folder, raw);
+        true
+    }
+
+    pub(crate) fn finish_folder_change(&mut self, raw: bool, folder: PathBuf) {
+        self.change_folder(folder, raw);
+        self.save_settings();
+        self.start_editor_queue_load_async();
+    }
+
     pub(super) fn change_folder(&mut self, folder: PathBuf, raw: bool) {
         if self.run_state.is_running {
             return;
@@ -818,11 +876,10 @@ impl AppState {
         self.editor_queue_load_seq = self.editor_queue_load_seq.wrapping_add(1);
         self.editor_queue_loading = false;
         self.editor_saved_rows.clear();
+        self.editor_saving_rows.clear();
+        self.editor_save_failed_rows.clear();
         self.runtime.editor_worker_tx = None;
         self.runtime.editor_worker_cfg_key = None;
-        if let Ok(mut pending) = self.runtime.editor_pending_saves.lock() {
-            pending.clear();
-        }
         self.clear_prefetch_cache();
         self.status_message = "目录已变更，请重新匹配".into();
         self.env_health_status_active = false;

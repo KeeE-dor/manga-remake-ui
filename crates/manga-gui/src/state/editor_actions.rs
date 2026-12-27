@@ -5,12 +5,240 @@ impl AppState {
         self.run_preview_job_inner(row_idx, no_mask, false, true);
     }
 
+    /// Row currently loaded in the editor (authoritative once a preview exists).
+    pub fn editor_loaded_row(&self) -> Option<usize> {
+        self.preview
+            .as_ref()
+            .and_then(|p| p.editor.as_ref().map(|e| e.row_idx))
+    }
+
+    /// The editor page the user is operating on. The loaded preview wins over the
+    /// match-list selection so both views can never drift apart.
     pub fn editor_active_row(&self) -> Option<usize> {
-        self.selected_row.or_else(|| {
-            self.preview
-                .as_ref()
-                .and_then(|p| p.editor.as_ref().map(|e| e.row_idx))
+        self.editor_loaded_row().or(self.selected_row)
+    }
+
+    pub fn has_unsaved_editor_edits(&self) -> bool {
+        self.preview
+            .as_ref()
+            .and_then(|p| p.editor.as_ref())
+            .is_some_and(|e| e.dirty)
+    }
+
+    pub fn editor_editing_locked(&self) -> bool {
+        self.editor_loaded_row().is_some_and(|row| {
+            self.is_editor_row_remaking(row) || self.is_editor_row_queued_for_remake(row)
         })
+    }
+
+    pub fn editor_row_is_saving(&self, row_idx: usize) -> bool {
+        self.editor_saving_rows
+            .get(&row_idx)
+            .is_some_and(|count| *count > 0)
+    }
+
+    pub fn failed_pending_save_count(&self) -> usize {
+        self.runtime
+            .editor_pending_saves
+            .lock()
+            .map(|pending| pending.values().filter(|s| s.save_failed).count())
+            .unwrap_or(0)
+    }
+
+    pub fn has_failed_save_snapshots(&self) -> bool {
+        self.failed_pending_save_count() > 0
+    }
+
+    /// Returns true when quitting may proceed immediately without prompting or waiting.
+    pub fn begin_quit_request(&mut self) -> bool {
+        if self.quit_confirmed {
+            return true;
+        }
+        if self.unsaved_prompt.is_some()
+            || self.pending_folder_switch.is_some()
+            || self.quit_intent.is_some()
+        {
+            return false;
+        }
+        let dirty = self.has_unsaved_editor_edits();
+        let failed = self.has_failed_save_snapshots();
+        if dirty || failed {
+            self.open_unsaved_prompt(PendingUnsavedAction::Quit);
+            tracing::info!(dirty, failed, "quit_blocked_unsaved");
+            return false;
+        }
+        if self.editor_save_in_flight > 0 {
+            self.quit_failed_baseline = self.failed_pending_save_count();
+            self.quit_intent = Some(QuitIntent::SaveThenQuit);
+            self.status_message = "正在等待后台保存完成，随后自动退出...".into();
+            tracing::info!(in_flight = self.editor_save_in_flight, "quit_waiting_for_saves");
+            return false;
+        }
+        self.quit_confirmed = true;
+        true
+    }
+
+    /// Called from the UI poll loop; returns true once it is safe to call `cx.quit()`.
+    pub fn tick_quit_intent(&mut self) -> bool {
+        let Some(intent) = self.quit_intent else {
+            return false;
+        };
+        if self.editor_save_in_flight > 0 {
+            return false;
+        }
+        self.quit_intent = None;
+        match intent {
+            QuitIntent::DiscardThenQuit => {
+                if let Ok(mut pending) = self.runtime.editor_pending_saves.lock() {
+                    pending.clear();
+                }
+                self.quit_confirmed = true;
+                tracing::info!("quit_confirmed_discard");
+                true
+            }
+            QuitIntent::SaveThenQuit => {
+                let dirty = self.has_unsaved_editor_edits();
+                let new_failures =
+                    self.failed_pending_save_count() > self.quit_failed_baseline;
+                if dirty || new_failures {
+                    if self.error_message.is_none() {
+                        self.error_message = Some("保存失败，已取消退出".into());
+                    }
+                    self.status_message = "保存失败，窗口保持打开，请处理后重试".into();
+                    tracing::warn!(dirty, new_failures, "quit_aborted_save_failed");
+                    false
+                } else {
+                    self.quit_confirmed = true;
+                    tracing::info!("quit_confirmed_after_save");
+                    true
+                }
+            }
+        }
+    }
+
+    pub(crate) fn open_unsaved_prompt(&mut self, action: PendingUnsavedAction) {
+        tracing::info!(action = action.log_name(), "unsaved_prompt_opened");
+        self.unsaved_prompt = Some(UnsavedPrompt {
+            action,
+            error: None,
+        });
+    }
+
+    pub fn cancel_unsaved_prompt(&mut self) {
+        if let Some(prompt) = self.unsaved_prompt.take() {
+            tracing::info!(action = prompt.action.log_name(), "unsaved_prompt_cancelled");
+        }
+    }
+
+    fn set_unsaved_prompt_error(&mut self, err: String) {
+        self.error_message = Some(err.clone());
+        self.status_message = format!("保存失败：{err}");
+        if let Some(prompt) = self.unsaved_prompt.as_mut() {
+            prompt.error = Some(err);
+        }
+    }
+
+    fn discard_current_editor_unsaved(&mut self) {
+        let Some(editor) = self.preview.as_mut().and_then(|p| p.editor.as_mut()) else {
+            return;
+        };
+        let row_idx = editor.row_idx;
+        let mrp_path =
+            resolve_existing_project_path(&self.config.match_to_dir, &editor.raw_page);
+        if let Ok(mut pending) = self.runtime.editor_pending_saves.lock() {
+            pending.remove(&mrp_path);
+        }
+        editor.mark_saved();
+        tracing::info!(row_idx, "editor_unsaved_discarded");
+    }
+
+    /// User chose "save" in the unsaved confirmation dialog.
+    pub fn resolve_unsaved_prompt_save(&mut self) {
+        let Some(prompt) = self.unsaved_prompt.clone() else {
+            return;
+        };
+        if !self.has_unsaved_editor_edits() {
+            self.unsaved_prompt = None;
+            return;
+        }
+        match self.save_current_editor_page_async() {
+            Ok(_) => {
+                self.unsaved_prompt = None;
+                let action_name = prompt.action.log_name();
+                match prompt.action {
+                    PendingUnsavedAction::Quit => {
+                        self.quit_failed_baseline = self.failed_pending_save_count();
+                        self.quit_intent = Some(QuitIntent::SaveThenQuit);
+                        self.status_message = "正在保存当前编辑，完成后自动退出...".into();
+                    }
+                    PendingUnsavedAction::ChangeFolder { raw, folder } => {
+                        self.pending_folder_switch = Some((raw, folder));
+                        self.pending_folder_switch_failed_baseline =
+                            self.failed_pending_save_count();
+                        self.status_message = "正在保存当前编辑，完成后切换目录...".into();
+                    }
+                    PendingUnsavedAction::NavigateEditor { target_row } => {
+                        self.navigate_editor_to(target_row);
+                    }
+                    PendingUnsavedAction::RemakeCurrentPage => {}
+                }
+                tracing::info!(action = action_name, "unsaved_prompt_saved");
+            }
+            Err(err) => self.set_unsaved_prompt_error(err),
+        }
+    }
+
+    /// User chose "discard" in the unsaved confirmation dialog.
+    pub fn resolve_unsaved_prompt_discard(&mut self) {
+        let Some(prompt) = self.unsaved_prompt.take() else {
+            return;
+        };
+        tracing::info!(action = prompt.action.log_name(), "unsaved_prompt_discarded");
+        match prompt.action {
+            PendingUnsavedAction::Quit => {
+                self.quit_failed_baseline = self.failed_pending_save_count();
+                self.quit_intent = Some(QuitIntent::DiscardThenQuit);
+                self.status_message = "正在放弃未保存修改并退出...".into();
+            }
+            PendingUnsavedAction::ChangeFolder { raw, folder } => {
+                self.discard_current_editor_unsaved();
+                self.finish_folder_change(raw, folder);
+            }
+            PendingUnsavedAction::NavigateEditor { target_row } => {
+                self.discard_current_editor_unsaved();
+                self.navigate_editor_to(target_row);
+            }
+            PendingUnsavedAction::RemakeCurrentPage => {
+                self.discard_current_editor_unsaved();
+                self.start_remake_current_editor_page();
+            }
+        }
+    }
+
+    /// Completes a folder switch that is waiting for its auto-save to finish.
+    pub fn tick_pending_folder_switch(&mut self) -> bool {
+        let Some((raw, folder)) = self.pending_folder_switch.clone() else {
+            return false;
+        };
+        if self.editor_save_in_flight > 0 {
+            return false;
+        }
+        self.pending_folder_switch = None;
+        let new_failures = self.failed_pending_save_count()
+            > self.pending_folder_switch_failed_baseline;
+        if self.has_unsaved_editor_edits() || new_failures {
+            self.status_message = "保存失败，已取消切换目录".into();
+            tracing::warn!(
+                raw,
+                folder = %folder.display(),
+                new_failures,
+                "folder_switch_aborted_save_failed"
+            );
+            return true;
+        }
+        tracing::info!(raw, folder = %folder.display(), "folder_switch_after_save");
+        self.finish_folder_change(raw, folder);
+        true
     }
 
     pub(crate) fn release_idle_editor_workers(&mut self) {
@@ -147,6 +375,17 @@ impl AppState {
         if !self.can_remake_current_editor_page() {
             return;
         }
+        if self.has_unsaved_editor_edits() {
+            self.open_unsaved_prompt(PendingUnsavedAction::RemakeCurrentPage);
+            return;
+        }
+        self.start_remake_current_editor_page();
+    }
+
+    fn start_remake_current_editor_page(&mut self) {
+        if !self.can_remake_current_editor_page() {
+            return;
+        }
         let Some(row_idx) = self.editor_active_row() else {
             return;
         };
@@ -174,6 +413,21 @@ impl AppState {
         }
         self.bump_prefetch_gen();
         self.evict_editor_prefetch_row(row_idx);
+        if self.editor_loaded_row() == Some(row_idx) {
+            let dropped = self.editor_end_stroke();
+            self.runtime.pending_drop_images.extend(dropped);
+            let show_mask = self.show_mask_overlay;
+            if let Some(editor) = self.preview.as_mut().and_then(|p| p.editor.as_mut()) {
+                if editor.has_stroke_tiles() {
+                    let tile_dropped = editor.settle_stroke_tiles(show_mask);
+                    self.runtime.pending_drop_images.extend(tile_dropped);
+                }
+            }
+            // Remake replaces the page layers, so no scrollback edits may survive the lock.
+            if let Some(editor) = self.preview.as_mut().and_then(|p| p.editor.as_mut()) {
+                editor.mark_saved();
+            }
+        }
         let title = self
             .match_items
             .get(row_idx)
@@ -504,6 +758,7 @@ impl AppState {
             return;
         };
         let has_mrp = self.editor_saved_rows.contains(&row_idx)
+            || self.editor_row_is_saving(row_idx)
             || resolve_existing_project_path(&self.config.match_to_dir, &item.raw_page).is_file();
         if !has_mrp {
             self.selected_row = Some(row_idx);
@@ -1092,6 +1347,9 @@ impl AppState {
         x: f32,
         y: f32,
     ) -> (bool, Vec<Arc<gpui::RenderImage>>) {
+        if self.editor_editing_locked() {
+            return (false, Vec::new());
+        }
         let radius = self.editor_brush_radius;
         let hardness = (self.editor_brush_hardness as f32) / 100.0;
         let sync_mask = self.show_mask_overlay;
@@ -1107,7 +1365,7 @@ impl AppState {
     }
 
     pub fn editor_continue_stroke(&mut self, x: f32, y: f32) -> (bool, Vec<Arc<gpui::RenderImage>>) {
-        if !self.editor_stage_layer.is_output() {
+        if self.editor_editing_locked() || !self.editor_stage_layer.is_output() {
             return (false, Vec::new());
         }
         let radius = self.editor_brush_radius;
@@ -1133,6 +1391,9 @@ impl AppState {
     }
 
     pub fn editor_undo(&mut self) -> (bool, Vec<Arc<gpui::RenderImage>>) {
+        if self.editor_editing_locked() {
+            return (false, Vec::new());
+        }
         let sync_mask = self.show_mask_overlay;
         let top_opacity = self.editor_top_opacity;
         let Some(editor) = self.preview.as_mut().and_then(|p| p.editor.as_mut()) else {
@@ -1312,6 +1573,8 @@ impl AppState {
             return Err(format!("提交后台导出任务失败: {e}"));
         }
         self.editor_save_in_flight += 1;
+        *self.editor_saving_rows.entry(row_idx).or_insert(0) += 1;
+        self.editor_save_failed_rows.remove(&row_idx);
         tracing::info!(row_idx, save_seq, "editor_save_queued");
         if let Some(editor) = self.preview.as_mut().and_then(|p| p.editor.as_mut()) {
             if editor.row_idx == row_idx {
@@ -1322,7 +1585,6 @@ impl AppState {
         }
         self.bump_prefetch_gen();
         self.evict_editor_prefetch_row(row_idx);
-        self.editor_saved_rows.insert(row_idx);
         self.error_message = None;
         Ok(png_path)
     }
@@ -1331,13 +1593,26 @@ impl AppState {
         if self.has_non_preview_running_job() && !self.batch_lifecycle.is_active() {
             return;
         }
-        if auto_save && self.has_saveable_dirty_editor() {
-            if let Err(err) = self.save_current_editor_page_async() {
-                self.error_message = Some(err.clone());
-                self.status_message = format!("自动保存失败：{err}");
+        if self.editor_loaded_row() == Some(target_row) {
+            self.selected_row = Some(target_row);
+            return;
+        }
+        if self.has_unsaved_editor_edits() {
+            if auto_save {
+                if let Err(err) = self.save_current_editor_page_async() {
+                    self.error_message = Some(err.clone());
+                    self.status_message = format!("自动保存失败：{err}");
+                    return;
+                }
+            } else {
+                self.open_unsaved_prompt(PendingUnsavedAction::NavigateEditor { target_row });
                 return;
             }
         }
+        self.navigate_editor_to(target_row);
+    }
+
+    fn navigate_editor_to(&mut self, target_row: usize) {
         self.selected_row = Some(target_row);
         self.editor_stage_layer = crate::editor::EditorStageLayer::Output;
         if let Some(pos) = self
@@ -1387,11 +1662,7 @@ impl AppState {
         if rows.is_empty() {
             return None;
         }
-        let active_row = self.selected_row.or_else(|| {
-            self.preview
-                .as_ref()
-                .and_then(|p| p.editor.as_ref().map(|e| e.row_idx))
-        });
+        let active_row = self.editor_active_row();
         let next_pos = match active_row.and_then(|r| rows.iter().position(|&x| x == r)) {
             Some(pos) => {
                 let target = pos.checked_add_signed(delta)?;

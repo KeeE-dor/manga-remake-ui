@@ -60,7 +60,6 @@ fn main() {
         return;
     }
     Application::new().run(|cx| {
-        cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.set_menus(vec![Menu {
             name: "manga-remake-ui".into(),
@@ -86,8 +85,19 @@ fn main() {
             ..Default::default()
         };
 
-        let _ = cx.open_window(window_opts, |_window, cx| {
-            cx.new(|cx| MangaRemakeApp::new(state, theme, cx))
+        let window = cx
+            .open_window(window_opts, |_window, cx| {
+                cx.new(|cx| MangaRemakeApp::new(state, theme, cx))
+            })
+            .expect("failed to open main window");
+        let app_entity = window.entity(cx).expect("failed to resolve root view");
+        window
+            .update(cx, |app, window, cx| {
+                app.install_close_handler(window, cx);
+            })
+            .ok();
+        cx.on_action(move |_: &Quit, cx| {
+            app_entity.update(cx, |app, cx| app.request_quit_action(cx));
         });
         cx.activate(true);
     });

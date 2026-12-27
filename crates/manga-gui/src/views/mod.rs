@@ -1,4 +1,5 @@
 pub mod candidate_drawer;
+pub mod dialog;
 pub mod editor;
 pub mod match_list;
 pub mod settings_view;

@@ -679,11 +679,19 @@
             open_settings_dropdown: None,
             hovered_setting_id: None,
             editor_saved_rows: HashSet::new(),
+            editor_saving_rows: std::collections::HashMap::new(),
+            editor_save_failed_rows: HashSet::new(),
             editor_last_saved_path: None,
             editor_queue_loading: false,
             editor_queue_load_seq: 0,
             editor_save_in_flight: 0,
             editor_save_seq: 0,
+            unsaved_prompt: None,
+            quit_intent: None,
+            quit_failed_baseline: 0,
+            quit_confirmed: false,
+            pending_folder_switch: None,
+            pending_folder_switch_failed_baseline: 0,
             match_epoch: 0,
             editor_prefetch_gen: 0,
             editor_prefetch_cache: std::collections::VecDeque::new(),
@@ -3472,7 +3480,7 @@
         assert!(st.poll_channels());
         assert!(!st.preview.as_ref().unwrap().editor.as_ref().unwrap().dirty);
         assert!(!st.editor_saved_rows.contains(&0));
-        // Failed pending snapshot stays in map until folder changes.
+        // Failed pending snapshot must survive a folder change so switching back can recover it.
         assert!(st
             .runtime
             .editor_pending_saves
@@ -3481,7 +3489,13 @@
             .get(&missing_mrp)
             .is_some_and(|s| s.save_failed));
         st.change_folder(PathBuf::from("other_raw"), true);
-        assert!(st.runtime.editor_pending_saves.lock().unwrap().is_empty());
+        assert!(st
+            .runtime
+            .editor_pending_saves
+            .lock()
+            .unwrap()
+            .get(&missing_mrp)
+            .is_some_and(|s| s.save_failed));
     }
 
     #[test]
@@ -3999,4 +4013,371 @@
             .expect("resumed without cancel");
         resumer.join().expect("resumer thread joined");
         assert!(paused_dur >= std::time::Duration::from_millis(20));
+    }
+
+    fn guard_test_page(root: &str, name: &str) -> PageRef {
+        PageRef {
+            path: PathBuf::from(format!("{root}/{name}.png")),
+            region: CropRegion::Full,
+            display_name: name.to_string(),
+            source_root_id: root.to_string(),
+            relative_path: PathBuf::from(format!("{name}.png")),
+            content_fingerprint: None,
+        }
+    }
+
+    fn guard_test_preview(row_idx: usize, raw_page: PageRef) -> PreviewData {
+        let session = EditorSession::new(
+            row_idx,
+            raw_page,
+            None,
+            RgbImage::new(8, 8),
+            RgbImage::new(8, 8),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        PreviewData {
+            title: "test".to_string(),
+            raw_image: None,
+            out_image: None,
+            mask_image: None,
+            width: 8,
+            height: 8,
+            warning: None,
+            elapsed_ms: 0,
+            page_reports: Vec::new(),
+            editor: Some(session),
+        }
+    }
+
+    fn guard_test_matched_item(name: &str) -> MatchItem {
+        let page = guard_test_page("raw", name);
+        MatchItem {
+            raw_page: page.clone(),
+            match_page: Some(page),
+            similarity: Some(0.9),
+            source: MatchSource::Auto,
+            decision: None,
+        }
+    }
+
+    fn guard_test_failed_snapshot() -> PendingSaveSnapshot {
+        PendingSaveSnapshot {
+            save_seq: 1,
+            save_failed: true,
+            meta: ProjectMeta {
+                version: 1,
+                raw_path: PathBuf::from("raw/01.png"),
+                raw_region: CropRegion::Full,
+                top_path: None,
+                width: 8,
+                height: 8,
+                saved_png_path: None,
+                edited: true,
+            },
+            base: Arc::new(RgbImage::new(8, 8)),
+            top: Arc::new(RgbImage::new(8, 8)),
+            mask: GrayImage::new(8, 8),
+            review_text: None,
+        }
+    }
+
+    #[test]
+    fn test_quit_guard_prompts_waits_for_saves_and_aborts_on_failure() {
+        // Clean state quits immediately.
+        let mut clean = make_test_state();
+        assert!(clean.begin_quit_request());
+
+        // Dirty editor opens confirmation; discard waits for pending saves then quits.
+        let mut dirty = make_test_state();
+        dirty.preview = Some(guard_test_preview(0, guard_test_page("raw", "01")));
+        assert!(dirty.editor_begin_stroke(BrushStrokeMode::RevealTop, 2.0, 2.0).0);
+        assert!(!dirty.begin_quit_request());
+        assert!(matches!(
+            dirty.unsaved_prompt.as_ref().map(|p| &p.action),
+            Some(PendingUnsavedAction::Quit)
+        ));
+        dirty.cancel_unsaved_prompt();
+        assert!(dirty.unsaved_prompt.is_none());
+        assert!(!dirty.begin_quit_request());
+        dirty.resolve_unsaved_prompt_discard();
+        assert_eq!(dirty.quit_intent, Some(QuitIntent::DiscardThenQuit));
+        assert!(dirty.tick_quit_intent());
+
+        // Clean but saving: waits until in-flight saves drain, then quits.
+        let mut saving = make_test_state();
+        saving.editor_save_in_flight = 1;
+        assert!(!saving.begin_quit_request());
+        assert_eq!(saving.quit_intent, Some(QuitIntent::SaveThenQuit));
+        assert!(!saving.tick_quit_intent());
+        saving.editor_save_in_flight = 0;
+        assert!(saving.tick_quit_intent());
+
+        // A failure while waiting aborts the quit and keeps the window open.
+        let mut failing = make_test_state();
+        failing.editor_save_in_flight = 1;
+        assert!(!failing.begin_quit_request());
+        failing.editor_save_in_flight = 0;
+        failing
+            .runtime
+            .editor_pending_saves
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from("raw/01.mrp"), guard_test_failed_snapshot());
+        assert!(!failing.tick_quit_intent());
+        assert!(failing.error_message.is_some());
+
+        // Failed snapshot alone also prompts before exit.
+        let mut failed_only = make_test_state();
+        failed_only
+            .runtime
+            .editor_pending_saves
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from("raw/01.mrp"), guard_test_failed_snapshot());
+        assert!(!failed_only.begin_quit_request());
+        assert!(matches!(
+            failed_only.unsaved_prompt.as_ref().map(|p| &p.action),
+            Some(PendingUnsavedAction::Quit)
+        ));
+        assert!(!failed_only.has_unsaved_editor_edits());
+    }
+
+    #[test]
+    fn test_folder_switch_guard_prompts_blocks_inflight_and_applies_after_save() {
+        let mut dirty = make_test_state();
+        dirty.config.match_to_dir = PathBuf::from("nonexistent_old_raw");
+        dirty.preview = Some(guard_test_preview(
+            0,
+            guard_test_page("nonexistent_old_raw", "01"),
+        ));
+        assert!(dirty.editor_begin_stroke(BrushStrokeMode::RevealTop, 2.0, 2.0).0);
+        let target = PathBuf::from("nonexistent_new_raw");
+        assert!(!dirty.request_change_folder(target.clone(), true));
+        assert_eq!(dirty.config.match_to_dir, PathBuf::from("nonexistent_old_raw"));
+        assert!(matches!(
+            dirty.unsaved_prompt.as_ref().map(|p| &p.action),
+            Some(PendingUnsavedAction::ChangeFolder { raw: true, .. })
+        ));
+        dirty.resolve_unsaved_prompt_discard();
+        assert!(dirty.unsaved_prompt.is_none());
+        assert_eq!(dirty.config.match_to_dir, target);
+
+        // In-flight saves block switching folders even without dirty edits.
+        let mut saving = make_test_state();
+        saving.editor_save_in_flight = 1;
+        assert!(!saving.request_change_folder(target.clone(), true));
+        assert!(saving
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("保存任务进行中"));
+        assert!(saving.unsaved_prompt.is_none());
+
+        // Pending folder switch waits for the save and aborts if the editor is still dirty.
+        let mut pending = make_test_state();
+        pending.config.match_to_dir = PathBuf::from("nonexistent_old_raw");
+        pending.preview = Some(guard_test_preview(
+            0,
+            guard_test_page("nonexistent_old_raw", "01"),
+        ));
+        pending.pending_folder_switch = Some((true, target.clone()));
+        pending.editor_save_in_flight = 1;
+        assert!(!pending.tick_pending_folder_switch());
+        pending.editor_save_in_flight = 0;
+        assert!(pending.tick_pending_folder_switch());
+        assert_eq!(pending.config.match_to_dir, target);
+
+        let mut abort = make_test_state();
+        abort.config.match_to_dir = PathBuf::from("nonexistent_old_raw");
+        abort.preview = Some(guard_test_preview(
+            0,
+            guard_test_page("nonexistent_old_raw", "01"),
+        ));
+        assert!(abort.editor_begin_stroke(BrushStrokeMode::RevealTop, 2.0, 2.0).0);
+        abort.pending_folder_switch = Some((true, target.clone()));
+        assert!(abort.tick_pending_folder_switch());
+        assert_eq!(abort.config.match_to_dir, PathBuf::from("nonexistent_old_raw"));
+        assert_eq!(abort.status_message, "保存失败，已取消切换目录");
+    }
+
+    #[test]
+    fn test_remake_lock_blocks_editing_and_dirty_remake_prompts() {
+        let mut st = make_test_state();
+        let page = guard_test_page("raw", "01");
+        st.match_items.push(MatchItem {
+            raw_page: page.clone(),
+            match_page: Some(page.clone()),
+            similarity: Some(0.9),
+            source: MatchSource::Auto,
+            decision: None,
+        });
+        st.preview = Some(guard_test_preview(0, page));
+        st.editor_remake_active_row = Some(0);
+        assert!(st.editor_editing_locked());
+        assert!(!st.editor_begin_stroke(BrushStrokeMode::RevealTop, 2.0, 2.0).0);
+        assert!(!st.editor_undo().0);
+        assert!(st.save_current_editor_page_async().is_err());
+        assert!(!st.preview.as_ref().unwrap().editor.as_ref().unwrap().dirty);
+
+        st.editor_remake_active_row = None;
+        st.editor_remake_queue.push_back(0);
+        assert!(st.editor_editing_locked());
+        assert!(!st.editor_begin_stroke(BrushStrokeMode::RevealTop, 2.0, 2.0).0);
+        st.editor_remake_queue.clear();
+        assert!(!st.editor_editing_locked());
+
+        // Editing works again once the lock is released.
+        assert!(st.editor_begin_stroke(BrushStrokeMode::RevealTop, 2.0, 2.0).0);
+        assert!(st.preview.as_ref().unwrap().editor.as_ref().unwrap().dirty);
+
+        // Remaking a dirty page asks for confirmation instead of silently overwriting.
+        assert!(st.can_remake_current_editor_page());
+        st.remake_current_editor_page();
+        assert!(st.editor_remake_active_row.is_none());
+        assert!(matches!(
+            st.unsaved_prompt.as_ref().map(|p| &p.action),
+            Some(PendingUnsavedAction::RemakeCurrentPage)
+        ));
+        st.resolve_unsaved_prompt_discard();
+        assert!(st.unsaved_prompt.is_none());
+        assert!(!st.preview.as_ref().unwrap().editor.as_ref().unwrap().dirty);
+    }
+
+    #[test]
+    fn test_editor_active_row_follows_loaded_preview_not_match_selection() {
+        let mut st = make_test_state();
+        st.match_items = vec![
+            guard_test_matched_item("01"),
+            guard_test_matched_item("02"),
+            guard_test_matched_item("03"),
+        ];
+        st.preview = Some(guard_test_preview(0, guard_test_page("raw", "01")));
+        st.selected_row = Some(2);
+        st.handle_row_click(1, false, false, &[0, 1, 2]);
+        assert_eq!(st.selected_row, Some(1));
+        assert_eq!(st.editor_active_row(), Some(0));
+        assert!(st.can_remake_current_editor_page());
+        // Stepping pages starts from the loaded editor page, not the list selection.
+        assert_eq!(st.editor_step_page(1), Some(1));
+        assert_eq!(st.selected_row, Some(1));
+        assert!(st.preview.is_none());
+    }
+
+    #[test]
+    fn test_repeat_click_same_editor_page_is_noop_and_unsaved_navigation_prompts() {
+        let mut st = make_test_state();
+        st.match_items = vec![
+            guard_test_matched_item("01"),
+            guard_test_matched_item("02"),
+        ];
+        st.preview = Some(guard_test_preview(0, guard_test_page("raw", "01")));
+        assert!(st.editor_begin_stroke(BrushStrokeMode::RevealTop, 2.0, 2.0).0);
+        let seq = st.preview_seq;
+
+        // Clicking the already loaded row never reloads, saves, or prompts.
+        st.editor_navigate_to(0, false);
+        assert_eq!(st.preview_seq, seq);
+        assert!(st.unsaved_prompt.is_none());
+        assert!(st.editor_save_in_flight == 0);
+        assert!(st.preview.as_ref().unwrap().editor.as_ref().unwrap().dirty);
+        st.editor_navigate_to(0, true);
+        assert_eq!(st.preview_seq, seq);
+        assert_eq!(st.editor_save_in_flight, 0);
+        assert!(st.unsaved_prompt.is_none());
+
+        // With auto-save off, switching to another dirty-unsafe page prompts and keeps current.
+        st.editor_navigate_to(1, false);
+        assert!(!st.preview_loading);
+        assert!(matches!(
+            st.unsaved_prompt.as_ref().map(|p| &p.action),
+            Some(PendingUnsavedAction::NavigateEditor { target_row: 1 })
+        ));
+        assert_eq!(st.selected_row, Some(0));
+        assert!(st.preview.is_some());
+        st.cancel_unsaved_prompt();
+        assert!(st.preview.is_some());
+
+        st.editor_navigate_to(1, false);
+        st.resolve_unsaved_prompt_discard();
+        assert!(st.unsaved_prompt.is_none());
+        assert_eq!(st.selected_row, Some(1));
+        assert!(st.preview.is_none());
+    }
+
+    #[test]
+    fn test_editor_save_reports_saving_then_saved_or_failed() {
+        let mut st = make_test_state();
+        let raw = guard_test_page("raw", "01");
+        st.preview = Some(guard_test_preview(0, raw));
+        st.editor_saving_rows.insert(0, 1);
+        st.editor_save_in_flight = 1;
+        assert!(st.editor_row_is_saving(0));
+        assert!(!st.editor_row_has_saved_project(0));
+        let _ = st.runtime.event_tx.send(WorkerEvent::EditorPageSaved {
+            save_seq: 1,
+            match_epoch: st.match_epoch,
+            row_idx: 0,
+            png_path: PathBuf::from("01.png"),
+            mrp_path: PathBuf::from("01.mrp"),
+            result: Ok(()),
+        });
+        assert!(st.poll_channels());
+        assert!(!st.editor_row_is_saving(0));
+        assert!(st.editor_row_has_saved_project(0));
+        assert!(!st.editor_save_failed_rows.contains(&0));
+
+        st.editor_saving_rows.insert(0, 1);
+        st.editor_save_in_flight = 1;
+        st.editor_saved_rows.remove(&0);
+        let _ = st.runtime.event_tx.send(WorkerEvent::EditorPageSaved {
+            save_seq: 2,
+            match_epoch: st.match_epoch,
+            row_idx: 0,
+            png_path: PathBuf::from("01.png"),
+            mrp_path: PathBuf::from("nonexistent_test_01.mrp"),
+            result: Err("disk full".to_string()),
+        });
+        assert!(st.poll_channels());
+        assert!(!st.editor_row_is_saving(0));
+        assert!(st.editor_save_failed_rows.contains(&0));
+        assert!(!st.editor_row_has_saved_project(0));
+        assert!(st.preview.as_ref().unwrap().editor.as_ref().unwrap().dirty);
+    }
+
+    #[test]
+    fn test_editor_save_submission_is_not_marked_saved_until_worker_finishes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "manga-gui-save-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let mut st = make_test_state();
+        st.config.match_to_dir = tmp.clone();
+        let mut raw = guard_test_page("raw", "01");
+        raw.path = tmp.join("01.png");
+        st.preview = Some(guard_test_preview(0, raw));
+        assert!(st.save_current_editor_page_async().is_ok());
+        assert!(st.editor_row_is_saving(0));
+        assert!(!st.editor_row_has_saved_project(0));
+        assert_eq!(st.editor_save_in_flight, 1);
+
+        let started = std::time::Instant::now();
+        while st.editor_save_in_flight > 0 && started.elapsed().as_secs() < 10 {
+            st.poll_channels();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(st.editor_save_in_flight, 0);
+        assert!(!st.editor_row_is_saving(0));
+        assert!(st.editor_row_has_saved_project(0));
+        assert!(!st.editor_save_failed_rows.contains(&0));
+        let saved_png = st.editor_last_saved_path.clone().expect("saved png path");
+        assert!(saved_png.is_file());
+        let _ = fs::remove_dir_all(&tmp);
     }

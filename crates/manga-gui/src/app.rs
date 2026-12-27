@@ -2,6 +2,7 @@ use crate::state::{ActiveTab, AppState, SettingsSection, ThemeMode};
 use crate::thumbs::ThumbCache;
 use crate::ui::anim::UiAnimations;
 use crate::views::candidate_drawer::render_candidate_drawer;
+use crate::views::dialog::render_unsaved_prompt;
 use crate::views::editor::{
     end_editor_slider_drag, handle_editor_slider_drag_move, render_editor_view,
 };
@@ -94,10 +95,18 @@ impl MangaRemakeApp {
         app.state.theme = theme;
 
         cx.spawn(async move |this, cx| loop {
+            let mut quit_now = false;
             let is_busy = this.update(cx, |this, cx| {
                 let mut dirty = this.poll_channels();
                 if this.state.settle_editor_tiles_if_due() {
                     dirty = true;
+                }
+                if this.state.tick_pending_folder_switch() {
+                    dirty = true;
+                }
+                if this.state.tick_quit_intent() {
+                    quit_now = true;
+                    cx.quit();
                 }
                 if dirty {
                     cx.notify();
@@ -108,8 +117,13 @@ impl MangaRemakeApp {
                     || this.state.editor_save_in_flight > 0
                     || this.state.has_active_editor_remake()
                     || this.state.editor_queue_loading
+                    || this.state.quit_intent.is_some()
+                    || this.state.pending_folder_switch.is_some()
                     || !this.state.scoring_rows.is_empty()
             });
+            if quit_now {
+                break;
+            }
             let delay_ms = match is_busy {
                 Ok(true) => 16,
                 Ok(false) => 100,
@@ -152,6 +166,31 @@ impl MangaRemakeApp {
                 })
                 .detach();
             }
+        }
+    }
+
+    /// Installs the window-close guard; the callback returns false while a prompt/wait is pending.
+    pub fn install_close_handler(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity = cx.entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            entity.update(cx, |app, cx| app.request_quit_from_window(cx))
+        });
+    }
+
+    pub fn request_quit_from_window(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.begin_quit_request() {
+            return true;
+        }
+        cx.notify();
+        false
+    }
+
+    /// Entry point for the app-level Quit action (menu / Cmd-Q).
+    pub fn request_quit_action(&mut self, cx: &mut Context<Self>) {
+        if self.state.begin_quit_request() {
+            cx.quit();
+        } else {
+            cx.notify();
         }
     }
 
@@ -198,6 +237,7 @@ impl Render for MangaRemakeApp {
             }
         let pal = palette_for(self.state.theme);
         let entity = cx.entity();
+        let dialog_entity = entity.clone();
 
         let sidebar = render_sidebar(&self.state, &pal, &self.anim, entity.clone());
 
@@ -656,7 +696,7 @@ impl Render for MangaRemakeApp {
         .inset_0();
 
 
-        div()
+        let mut root = div()
             .relative()
             .size_full()
             .font_family(crate::ui::theme::UI_FONT)
@@ -714,7 +754,11 @@ impl Render for MangaRemakeApp {
             })
             .child(workspace)
             .child(status_bar)
-            .child(sb_drag_listener)
+            .child(sb_drag_listener);
+        if let Some(dialog) = render_unsaved_prompt(&self.state, &pal, dialog_entity) {
+            root = root.child(dialog);
+        }
+        root
     }
 }
 
@@ -725,6 +769,15 @@ pub fn handle_editor_key_down(
     cx: &mut Context<MangaRemakeApp>,
 ) {
     if app.state.active_tab != ActiveTab::Editor {
+        return;
+    }
+    if app.state.unsaved_prompt.is_some() {
+        let is_escape = crate::shortcuts::KeyCombo::from_keystroke(&ev.keystroke)
+            .is_some_and(|combo| combo.is_plain_escape());
+        if is_escape {
+            app.state.cancel_unsaved_prompt();
+        }
+        cx.notify();
         return;
     }
     let Some(combo) = crate::shortcuts::KeyCombo::from_keystroke(&ev.keystroke) else {

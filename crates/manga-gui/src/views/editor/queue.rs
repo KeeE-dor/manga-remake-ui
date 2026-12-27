@@ -97,11 +97,7 @@ pub(super) fn render_editor_queue(
                     let st = &app.state;
                     let pal = &colors_q;
                     let tc = &app.thumb_cache;
-                    let active_row = st.selected_row.or_else(|| {
-                        st.preview
-                            .as_ref()
-                            .and_then(|p| p.editor.as_ref().map(|e| e.row_idx))
-                    });
+                    let active_row = st.editor_active_row();
                     let loaded_dirty_row = st
                         .preview
                         .as_ref()
@@ -118,6 +114,10 @@ pub(super) fn render_editor_queue(
                                 ("重嵌中", pal.heat_mid_bg, pal.heat_mid_text)
                             } else if st.is_editor_row_queued_for_remake(row_idx) {
                                 ("排队中", pal.heat_mid_bg, pal.heat_mid_text)
+                            } else if st.editor_row_is_saving(row_idx) {
+                                ("保存中", pal.bg_hover, pal.accent_text_fg)
+                            } else if st.editor_save_failed_rows.contains(&row_idx) {
+                                ("保存失败", pal.heat_low_bg, pal.heat_low_text)
                             } else if loaded_dirty_row == Some(row_idx) {
                                 ("未保存", pal.heat_mid_bg, pal.heat_mid_text)
                             } else if is_current {

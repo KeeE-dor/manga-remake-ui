@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use crate::editor::{
     BrushStrokeMode, EditorSession, EditorStageLayer, EditorViewMode, DEFAULT_BRUSH_RADIUS,
     MAX_BRUSH_RADIUS, MAX_EDITOR_ZOOM, MIN_BRUSH_RADIUS, MIN_EDITOR_ZOOM,
@@ -39,7 +38,7 @@ use manga_core::project::{
 use manga_core::rename::{execute_rename_pages, RenameItem, RenameReport};
 use manga_core::split::{scan_pages, CropRegion, PageRef};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -356,6 +355,39 @@ pub(crate) struct RuntimeHandles {
     pub(crate) event_rx: Receiver<WorkerEvent>,
 }
 
+/// A user action waiting on the unsaved-editor confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingUnsavedAction {
+    Quit,
+    ChangeFolder { raw: bool, folder: PathBuf },
+    NavigateEditor { target_row: usize },
+    RemakeCurrentPage,
+}
+
+impl PendingUnsavedAction {
+    pub fn log_name(&self) -> &'static str {
+        match self {
+            Self::Quit => "quit",
+            Self::ChangeFolder { .. } => "change_folder",
+            Self::NavigateEditor { .. } => "navigate_editor",
+            Self::RemakeCurrentPage => "remake_current_page",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UnsavedPrompt {
+    pub action: PendingUnsavedAction,
+    pub error: Option<String>,
+}
+
+/// How the app should finish quitting once in-flight editor saves settle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitIntent {
+    SaveThenQuit,
+    DiscardThenQuit,
+}
+
 pub struct AppState {
     pub config: RemakeConfig,
     pub active_tab: ActiveTab,
@@ -435,11 +467,19 @@ pub struct AppState {
     pub open_settings_dropdown: Option<&'static str>,
     pub hovered_setting_id: Option<&'static str>,
     pub editor_saved_rows: HashSet<usize>,
+    pub editor_saving_rows: HashMap<usize, u32>,
+    pub editor_save_failed_rows: HashSet<usize>,
     pub editor_last_saved_path: Option<PathBuf>,
     pub editor_queue_loading: bool,
     editor_queue_load_seq: u64,
     pub editor_save_in_flight: usize,
     editor_save_seq: u64,
+    pub unsaved_prompt: Option<UnsavedPrompt>,
+    pub quit_intent: Option<QuitIntent>,
+    quit_failed_baseline: usize,
+    quit_confirmed: bool,
+    pub(crate) pending_folder_switch: Option<(bool, PathBuf)>,
+    pending_folder_switch_failed_baseline: usize,
     pub match_epoch: u64,
     pub editor_prefetch_gen: u64,
     pub editor_prefetch_cache: std::collections::VecDeque<(usize, PreviewData)>,
@@ -531,11 +571,19 @@ impl AppState {
             open_settings_dropdown: None,
             hovered_setting_id: None,
             editor_saved_rows: HashSet::new(),
+            editor_saving_rows: HashMap::new(),
+            editor_save_failed_rows: HashSet::new(),
             editor_last_saved_path: None,
             editor_queue_loading: false,
             editor_queue_load_seq: 0,
             editor_save_in_flight: 0,
             editor_save_seq: 0,
+            unsaved_prompt: None,
+            quit_intent: None,
+            quit_failed_baseline: 0,
+            quit_confirmed: false,
+            pending_folder_switch: None,
+            pending_folder_switch_failed_baseline: 0,
             match_epoch: 0,
             editor_prefetch_gen: 0,
             editor_prefetch_cache: std::collections::VecDeque::new(),
