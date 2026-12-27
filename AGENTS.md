@@ -24,7 +24,7 @@ Run inside `manga-remake-rs/`:
 - **Single crate / test**:
   `cargo test -p manga-core --locked <test_name>`
   `cargo test -p manga-remake-ui --locked <test_name>`
-- **Real-manga E2E smoke / full bench** (`crates/manga-core/tests/real_manga_e2e.rs`, reads `MANGA_E2E_RAW_DIR`, `MANGA_E2E_TOP_DIR`, `MANGA_E2E_SMOKE=1`, `MANGA_E2E_MAX_PAGES`, `MANGA_E2E_USE_GPU`):
+- **Real-manga E2E smoke / full bench** (`crates/manga-core/tests/real_manga_e2e.rs`, defaults to `测试图集/底图` & `测试图集/顶图`, overridable via `MANGA_E2E_RAW_DIR`, `MANGA_E2E_TOP_DIR`, `MANGA_E2E_SMOKE=1`, `MANGA_E2E_MAX_PAGES`, `MANGA_E2E_USE_GPU`):
   `cargo test --release -p manga-core --test real_manga_e2e --locked -- --ignored --nocapture`
 - **Release build** (Windows produces `target/release/manga-remake-ui.exe` + `DirectML.dll`):
   `cargo build --release --locked`
@@ -69,7 +69,7 @@ All agents (Antigravity, `dsh`, WorkBuddy/CodeBuddy, Codex, Cursor, etc.) MUST f
      - General engineering/UI/IO/perf changes: `MANGA_E2E_SMOKE=1` + `cargo test --release -p manga-core --test real_manga_e2e --locked -- --ignored --nocapture` (5-page match + 2-page full render/PSD/PNG/`.mrp` + GPU).
      - Alignment/mask algorithm changes (`scripts/koharu_layout.py`, `scripts/vision/`, `align/`, `segment.rs`): set `MANGA_E2E_SMOKE=0` and run full >=3 pages.
      - Editor preview/remake state changes (`crates/manga-gui/src/state/`): also run `cargo test -p manga-remake-ui --locked -- --ignored`.
-   - Local Windows health-test paths live in outer `../AGENTS.md` and `../.agents/rules/health-test-smoke.md` (or via `MANGA_E2E_RAW_DIR`/`MANGA_E2E_TOP_DIR`). Never mutate source test folders; report mode, page count, exit code, and timings (or explicitly report if test dir is absent).
+   - Default local fixture dataset: `测试图集/底图` and `测试图集/顶图` (gitignored; overridable via `MANGA_E2E_RAW_DIR`/`MANGA_E2E_TOP_DIR`). Never mutate source test folders; report mode, page count, exit code, and timings (or explicitly report if `测试图集` is absent).
 4. **Git Commit & Push** (`.agents/rules/git-commit-push.md`):
    - After every verified change (unless the user explicitly asks not to commit or the task is read-only), stage only the exact modified paths (never blind `git add -A`), commit with Conventional Commits (`feat`, `fix`, `perf`, `refactor`, `docs`, `chore`), and `git push` to `origin/master`.
    - Never commit/push with failing checks or conflicts; never force-push `master`; verify remote SHA and report the commit hash.

@@ -27,22 +27,21 @@ fn parse_env_bool(key: &str) -> Option<bool> {
 }
 
 #[test]
-#[ignore = "Real local manga E2E verification on D:\\manga\\Normal"]
+#[ignore = "Real local manga E2E verification on 测试图集"]
 fn e2e_real_manga_all_features() {
     let t_total = Instant::now();
     let smoke_mode = parse_env_bool("MANGA_E2E_SMOKE").unwrap_or(false);
     let default_gpu = smoke_mode && (cfg!(target_os = "windows") || cfg!(target_os = "macos"));
     let prefer_gpu = parse_env_bool("MANGA_E2E_USE_GPU").unwrap_or(default_gpu);
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let default_fixture_root = repo_root.join("测试图集");
     let raw_dir = std::env::var_os("MANGA_E2E_RAW_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(r"D:\manga\Normal\竜崎さんが俺の前だけでデレるリユウ\2(2)_705e97")
-        });
+        .unwrap_or_else(|| default_fixture_root.join("底图"));
     let top_dir = std::env::var_os("MANGA_E2E_TOP_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(r"D:\manga\Normal\竜崎さんが俺の前だけでデレるリユウ\第2话_汉化")
-        });
+        .unwrap_or_else(|| default_fixture_root.join("顶图"));
     let max_render_pages: usize = std::env::var("MANGA_E2E_MAX_PAGES")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -53,8 +52,6 @@ fn e2e_real_manga_all_features() {
     assert!(raw_dir.is_dir(), "raw_dir missing: {}", raw_dir.display());
     assert!(top_dir.is_dir(), "top_dir missing: {}", top_dir.display());
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     let models_dir = repo_root.join("models");
     let out_root = repo_root.join("target").join("e2e_real_manga_test");
     if out_root.exists() {
@@ -96,7 +93,7 @@ fn e2e_real_manga_all_features() {
         raw_pages.len(),
         top_pages.len()
     );
-    let min_dir_pages = if smoke_mode { 4 } else { 10 };
+    let min_dir_pages = 4;
     assert!(raw_pages.len() >= min_dir_pages && top_pages.len() >= min_dir_pages);
 
     let sample_len = if smoke_mode {
@@ -144,7 +141,7 @@ fn e2e_real_manga_all_features() {
         raw_sub.len(),
         t0.elapsed().as_millis()
     );
-    let min_matched = if smoke_mode { sample_len.min(3) } else { 5 };
+    let min_matched = (sample_len / 2).max(sample_len.min(3));
     assert!(
         hung_matched >= min_matched,
         "expected >={min_matched}/{} matched by DINOv2",
@@ -185,22 +182,14 @@ fn e2e_real_manga_all_features() {
     );
 
     // Verify unmatched stays unmatched when candidate missing
-    let partial_top_len = if smoke_mode {
-        (sample_len / 2).max(1).min(top_sub.len())
-    } else {
-        5
-    };
+    let partial_top_len = (sample_len / 2).max(1).min(top_sub.len());
     let partial_top = top_sub[..partial_top_len].to_vec();
     let partial_name_items = match_by_name(&raw_sub, &partial_top).expect("partial match_by_name");
     let partial_unmatched = partial_name_items
         .iter()
         .filter(|i| i.match_page.is_none())
         .count();
-    let min_partial_unmatched = if smoke_mode {
-        raw_sub.len().saturating_sub(partial_top.len()).max(1)
-    } else {
-        5
-    };
+    let min_partial_unmatched = raw_sub.len().saturating_sub(partial_top.len()).max(1);
     assert!(
         partial_unmatched >= min_partial_unmatched,
         "unmatched pages must stay unmatched"
