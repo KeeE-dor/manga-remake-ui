@@ -209,6 +209,15 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+const WEIGHT_VERIFY_CACHE_MIN_BYTES: u64 = 1_048_576;
+
+type WeightVerifyCacheEntry = (u64, std::time::SystemTime, String);
+
+fn verified_weight_cache() -> &'static Mutex<HashMap<PathBuf, WeightVerifyCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, WeightVerifyCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Pure integrity check verifying existence, exact byte size, and lowercase SHA-256 hex digest.
 pub fn verify_weight_against(
     path: &Path,
@@ -236,8 +245,26 @@ pub fn verify_weight_against(
             "{name} 文件大小不符（实际 {actual_size} 字节，预期 {expected_size} 字节）"
         ));
     }
-    let actual_hex = sha256_file(path)?;
     let expected_hex = expected_sha256.trim().to_ascii_lowercase();
+    let cache_key = (actual_size >= WEIGHT_VERIFY_CACHE_MIN_BYTES)
+        .then(|| metadata.modified().ok())
+        .flatten()
+        .map(|modified| {
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            (canonical, modified)
+        });
+    if let Some((canonical, modified)) = &cache_key {
+        let guard = verified_weight_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let hit = guard.get(canonical).is_some_and(|(s, m, h)| {
+            *s == actual_size && *m == *modified && *h == expected_hex
+        });
+        if hit {
+            return Ok(());
+        }
+    }
+    let actual_hex = sha256_file(path)?;
     if actual_hex != expected_hex {
         tracing::error!(
             model = name,
@@ -248,6 +275,12 @@ pub fn verify_weight_against(
         return Err(format!(
             "{name} SHA-256 校验失败（文件可能已损坏，实际 {actual_hex}，预期 {expected_hex}）"
         ));
+    }
+    if let Some((canonical, modified)) = cache_key {
+        let mut guard = verified_weight_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(canonical, (actual_size, modified, expected_hex));
     }
     Ok(())
 }
@@ -1108,6 +1141,47 @@ mod tests {
         assert!(err_verify_missing.contains("missing_model.onnx"), "got: {err_verify_missing}");
         assert!(err_verify_missing.contains("缺失"), "got: {err_verify_missing}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_verify_weight_against_large_file_cache_hit_and_invalidation() {
+        let dir = temp_dir("verify_weight_cache");
+        let file_path = dir.join("large_model.onnx");
+        let payload = vec![0x5Au8; WEIGHT_VERIFY_CACHE_MIN_BYTES as usize];
+        fs::write(&file_path, &payload).expect("write 1 MiB sample model");
+
+        let expected_hex = sha256_hex(&payload);
+        let expected_size = payload.len() as u64;
+        let canonical = fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+
+        // 1. First verify populates the in-process cache; second verify hits cache.
+        assert!(verify_weight_against(&file_path, expected_size, &expected_hex).is_ok());
+        {
+            let guard = verified_weight_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.get(&canonical).expect("large weight must be cached");
+            assert_eq!(entry.0, expected_size);
+            assert_eq!(entry.2, expected_hex);
+        }
+        assert!(verify_weight_against(&file_path, expected_size, &expected_hex).is_ok());
+
+        // 2. Different expected hash invalidates cache hit and fails SHA-256 verification.
+        let wrong_hex = "0".repeat(64);
+        let err_hash = verify_weight_against(&file_path, expected_size, &wrong_hex).unwrap_err();
+        assert!(err_hash.contains("SHA-256"), "got: {err_hash}");
+
+        // 3. Modified file (new size) invalidates cache and fails against old expected hash.
+        let mut modified = payload;
+        modified.extend_from_slice(b"tampered-tail-16");
+        fs::write(&file_path, &modified).expect("write modified model");
+        let err_mod =
+            verify_weight_against(&file_path, modified.len() as u64, &expected_hex).unwrap_err();
+        assert!(err_mod.contains("SHA-256"), "got: {err_mod}");
+
+        verified_weight_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&canonical);
         let _ = fs::remove_dir_all(&dir);
     }
 }

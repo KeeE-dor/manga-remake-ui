@@ -17,9 +17,22 @@ use manga_core::split::{load_page_rgb, scan_pages};
 use std::path::PathBuf;
 use std::time::Instant;
 
+fn parse_env_bool(key: &str) -> Option<bool> {
+    let val = std::env::var(key).ok()?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 #[test]
 #[ignore = "Real local manga E2E verification on D:\\manga\\Normal"]
 fn e2e_real_manga_all_features() {
+    let t_total = Instant::now();
+    let smoke_mode = parse_env_bool("MANGA_E2E_SMOKE").unwrap_or(false);
+    let default_gpu = smoke_mode && (cfg!(target_os = "windows") || cfg!(target_os = "macos"));
+    let prefer_gpu = parse_env_bool("MANGA_E2E_USE_GPU").unwrap_or(default_gpu);
     let raw_dir = std::env::var_os("MANGA_E2E_RAW_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -33,7 +46,10 @@ fn e2e_real_manga_all_features() {
     let max_render_pages: usize = std::env::var("MANGA_E2E_MAX_PAGES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(3);
+        .unwrap_or(if smoke_mode { 2 } else { 3 });
+    println!(
+        "=== E2E 配置: smoke_mode={smoke_mode}, prefer_gpu={prefer_gpu}, max_render_pages={max_render_pages} ==="
+    );
     assert!(raw_dir.is_dir(), "raw_dir missing: {}", raw_dir.display());
     assert!(top_dir.is_dir(), "top_dir missing: {}", top_dir.display());
 
@@ -59,7 +75,7 @@ fn e2e_real_manga_all_features() {
         verify_weight(&p).unwrap_or_else(|e| panic!("verify_weight failed for {name}: {e}"));
     }
     let mgr = SessionManager::new();
-    let caps = probe_capabilities_with_manager(&mgr, Some(&models_dir), false, false);
+    let caps = probe_capabilities_with_manager(&mgr, Some(&models_dir), prefer_gpu, false);
     assert!(caps.is_available(ids::MATCHER_DINOV2), "DINOv2 unavailable");
     assert!(
         caps.is_available(ids::MASK_HYBRID_TEXT_BUBBLE),
@@ -80,16 +96,25 @@ fn e2e_real_manga_all_features() {
         raw_pages.len(),
         top_pages.len()
     );
-    assert!(raw_pages.len() >= 10 && top_pages.len() >= 10);
+    let min_dir_pages = if smoke_mode { 4 } else { 10 };
+    assert!(raw_pages.len() >= min_dir_pages && top_pages.len() >= min_dir_pages);
 
-    let sample_len = raw_pages.len().min(max_render_pages.max(10));
+    let sample_len = if smoke_mode {
+        raw_pages.len().min(max_render_pages.max(5))
+    } else {
+        raw_pages.len().min(max_render_pages.max(10))
+    };
     let raw_sub = raw_pages[..sample_len].to_vec();
-    let top_sub = top_pages.clone();
+    let top_sub = if smoke_mode {
+        top_pages[..top_pages.len().min(sample_len + 3)].to_vec()
+    } else {
+        top_pages.clone()
+    };
 
     println!("\n=== [3/7] 4 种匹配模式测试（DINOv2 匈牙利 / 贪心一对多 / 按名字 / 按页序） ===");
     let t0 = Instant::now();
     let dinov2_session = caps
-        .load_matcher_session(&mgr, ids::MATCHER_DINOV2, Some(&models_dir), false)
+        .load_matcher_session(&mgr, ids::MATCHER_DINOV2, Some(&models_dir), prefer_gpu)
         .expect("load dinov2 session");
     let mut extractor = ResNet50FeatureExtractor::new(dinov2_session);
     let ctx = RunContext::default();
@@ -119,7 +144,12 @@ fn e2e_real_manga_all_features() {
         raw_sub.len(),
         t0.elapsed().as_millis()
     );
-    assert!(hung_matched >= 5, "expected >=5/10 matched by DINOv2");
+    let min_matched = if smoke_mode { sample_len.min(3) } else { 5 };
+    assert!(
+        hung_matched >= min_matched,
+        "expected >={min_matched}/{} matched by DINOv2",
+        raw_sub.len()
+    );
 
     // 3b. Greedy + multi-row locked to SAME top image (many-to-one)
     let greedy_decisions = assign_matches(
@@ -148,22 +178,41 @@ fn e2e_real_manga_all_features() {
     let name_items = match_by_name(&raw_sub, &top_sub).expect("match_by_name");
     let name_matched = name_items.iter().filter(|i| i.match_page.is_some()).count();
     println!("按名字匹配（忽略后缀）: {name_matched}/{} 页", raw_sub.len());
-    assert!(name_matched >= 5, "expected >=5/10 matched by name");
+    assert!(
+        name_matched >= min_matched,
+        "expected >={min_matched}/{} matched by name",
+        raw_sub.len()
+    );
 
     // Verify unmatched stays unmatched when candidate missing
-    let partial_top = top_sub[..5].to_vec();
+    let partial_top_len = if smoke_mode {
+        (sample_len / 2).max(1).min(top_sub.len())
+    } else {
+        5
+    };
+    let partial_top = top_sub[..partial_top_len].to_vec();
     let partial_name_items = match_by_name(&raw_sub, &partial_top).expect("partial match_by_name");
     let partial_unmatched = partial_name_items
         .iter()
         .filter(|i| i.match_page.is_none())
         .count();
-    assert!(partial_unmatched >= 5, "unmatched pages must stay unmatched");
+    let min_partial_unmatched = if smoke_mode {
+        raw_sub.len().saturating_sub(partial_top.len()).max(1)
+    } else {
+        5
+    };
+    assert!(
+        partial_unmatched >= min_partial_unmatched,
+        "unmatched pages must stay unmatched"
+    );
     println!("按名字匹配未匹配留空校验: PASS ({partial_unmatched} 未匹配)");
 
     // 3d. Match by order
-    let order_items = match_by_order(&raw_sub, &top_sub[..raw_sub.len()]).expect("match_by_order");
-    assert_eq!(order_items.len(), raw_sub.len());
-    println!("按页序配对: {}/{} 页 PASS", order_items.len(), raw_sub.len());
+    let order_len = raw_sub.len().min(top_sub.len());
+    let order_items =
+        match_by_order(&raw_sub[..order_len], &top_sub[..order_len]).expect("match_by_order");
+    assert_eq!(order_items.len(), order_len);
+    println!("按页序配对: {}/{} 页 PASS", order_items.len(), order_len);
 
     println!("\n=== [4/7] 命名导出（仅导出已配对上层图 + 一对多导出 + 反向按名匹配） ===");
     let rename_out = out_root.join("renamed_out");
@@ -210,7 +259,7 @@ fn e2e_real_manga_all_features() {
         report.copied_count, report.unmatched_skipped, expected_exported, expected_exported
     );
 
-    println!("\n=== [5/7] 真实 Koharu HighRes + RoMa V2 直接覆盖渲染（3 页真实漫画） ===");
+    println!("\n=== [5/7] 真实 Koharu HighRes + RoMa V2 直接覆盖渲染（{max_render_pages} 页真实漫画） ===");
     let legacy_cfg = RemakeConfig {
         koharu_layout: true,
         roma_refine: true,
@@ -222,6 +271,7 @@ fn e2e_real_manga_all_features() {
     cfg.mask.koharu_layout = true;
     cfg.mask.roma_refine = true;
     cfg.align.algorithm_id = ids::ALIGN_XFEAT_HOMOGRAPHY.to_string();
+    cfg.resource.use_gpu_directml = prefer_gpu;
 
     let mut engine = caps
         .build_render_engine(&mgr, &cfg, false, Some(&models_dir))
@@ -430,8 +480,9 @@ fn e2e_real_manga_all_features() {
         "expected Koharu + RoMa V2 to produce non-empty masks on real matched pages, got {non_empty_mask_count}/{target_render_count}"
     );
     println!(
-        "\n=== ALL 7 E2E CHECKS PASSED on {} real pages! Outputs in {} ===",
+        "\n=== ALL 7 E2E CHECKS PASSED on {} real pages! total_ms={} Outputs in {} ===",
         rendered_count,
+        t_total.elapsed().as_millis(),
         out_root.display()
     );
 }

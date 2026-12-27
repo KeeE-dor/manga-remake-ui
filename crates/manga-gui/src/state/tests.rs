@@ -76,7 +76,7 @@
     #[test]
     fn legacy_patch_mask_tab_alias_deserializes_to_remake() {
         let mut st = make_test_state();
-        st.apply_loaded_settings_json(r#"{"active_tab":"PatchMask"}"#);
+        st.apply_loaded_settings_json_with_capabilities(r#"{"active_tab":"PatchMask"}"#);
         assert_eq!(st.active_tab, ActiveTab::Remake);
     }
 
@@ -318,6 +318,7 @@
     }
 
     #[test]
+    #[ignore = "requires local models and Python runtime"]
     fn legacy_alignment_real_preview() {
         if manga_core::adapters::resolve_model_path("ctd.onnx", None).is_none()
             || manga_core::adapters::resolve_model_path("koharu.safetensors", None).is_none()
@@ -2302,6 +2303,7 @@
     }
 
     #[test]
+    #[ignore = "requires local models and Python runtime"]
     fn test_remake_current_editor_page_real_e2e_after_startup_empty_caps_race() {
         if manga_core::adapters::resolve_model_path("ctd.onnx", None).is_none()
             || manga_core::adapters::resolve_model_path("koharu.safetensors", None).is_none()
@@ -3762,13 +3764,13 @@
         assert_eq!(parsed_legacy.log_level, LogLevel::Info);
 
         let mut st = make_test_state();
-        st.apply_loaded_settings_json(&legacy_json);
+        st.apply_loaded_settings_json_with_capabilities(&legacy_json);
         assert_eq!(st.log_level, LogLevel::Info);
 
         // 2. Settings JSON with `"log_level": "debug"` deserializes and roundtrips.
         let debug_json =
             r#"{"theme":"Dark","active_tab":"Remake","drawer_open":false,"log_level":"debug"}"#;
-        st.apply_loaded_settings_json(debug_json);
+        st.apply_loaded_settings_json_with_capabilities(debug_json);
         assert_eq!(st.log_level, LogLevel::Debug);
 
         let payload = PersistedSettings {
@@ -3796,12 +3798,12 @@
             Some(&crate::shortcuts::KeyCombo::new("space", false, false, false))
         );
 
-        st.apply_loaded_settings_json(&legacy_sc_json);
+        st.apply_loaded_settings_json_with_capabilities(&legacy_sc_json);
         assert!(st.shortcuts.is_all_default());
 
         let custom_json =
             r#"{"theme":"Dark","active_tab":"Remake","drawer_open":false,"shortcuts":{"cycle_stage_layer":{"key":"v"}}}"#;
-        st.apply_loaded_settings_json(custom_json);
+        st.apply_loaded_settings_json_with_capabilities(custom_json);
         assert_eq!(
             st.shortcuts
                 .get(crate::shortcuts::ShortcutAction::CycleStageLayer),
@@ -3811,7 +3813,7 @@
             .shortcuts
             .is_default(crate::shortcuts::ShortcutAction::SavePage));
 
-        st.apply_loaded_settings_json(&legacy_sc_json);
+        st.apply_loaded_settings_json_with_capabilities(&legacy_sc_json);
         assert!(st.shortcuts.is_all_default());
 
         // 3. `set_log_level` immediately updates runtime level; restore Info afterwards.

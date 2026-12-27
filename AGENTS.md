@@ -17,13 +17,15 @@ Run inside `manga-remake-rs/`:
 
 - **Rust lint** (must pass cleanly):
   `cargo clippy --workspace --all-targets --locked -- -D warnings`
-- **Rust unit & integration tests** (skip `legacy_alignment_real_preview` in `crates/manga-gui/src/state/tests.rs` unless local fixture images are present):
-  `cargo test --workspace --locked -- --skip legacy_alignment_real_preview`
+- **Rust unit & integration tests** (fast default suite; heavy live-Python/model GUI tests are `#[ignore]`):
+  `cargo test --workspace --locked`
+- **Ignored live-model GUI E2E tests** (run when modifying editor preview/remake flow):
+  `cargo test -p manga-remake-ui --locked -- --ignored`
 - **Single crate / test**:
   `cargo test -p manga-core --locked <test_name>`
   `cargo test -p manga-remake-ui --locked <test_name>`
-- **Optional real-manga E2E bench** (`crates/manga-core/tests/real_manga_e2e.rs`, reads `MANGA_E2E_RAW_DIR`, `MANGA_E2E_TOP_DIR`, `MANGA_E2E_MAX_PAGES`):
-  `cargo test -p manga-core --test real_manga_e2e -- --ignored --nocapture`
+- **Real-manga E2E smoke / full bench** (`crates/manga-core/tests/real_manga_e2e.rs`, reads `MANGA_E2E_RAW_DIR`, `MANGA_E2E_TOP_DIR`, `MANGA_E2E_SMOKE=1`, `MANGA_E2E_MAX_PAGES`, `MANGA_E2E_USE_GPU`):
+  `cargo test --release -p manga-core --test real_manga_e2e --locked -- --ignored --nocapture`
 - **Release build** (Windows produces `target/release/manga-remake-ui.exe` + `DirectML.dll`):
   `cargo build --release --locked`
 - **Python verification** (use the configured manga Python env, e.g. `MANGA_LAYOUT_PYTHON` or `D:\Anaconda\envs\manga-env\python.exe` on Windows):
