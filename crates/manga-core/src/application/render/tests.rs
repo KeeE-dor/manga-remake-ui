@@ -761,12 +761,13 @@
         assert!(am.p95_reproj_error_px.is_none());
         assert!(am.max_displacement_px.is_none());
 
-        // When uses_patch_reg == false (no_mask = true), custom align_review_mae_threshold is applied.
+        // With no_mask = true the local patch-registration branch still runs, but for tiny
+        // images registration bails out and the custom align_review_mae_threshold is applied.
         let mut cfg_strict = make_base_config();
         cfg_strict.align.algorithm_id = ids::ALIGN_XFEAT_HOMOGRAPHY.to_string();
         cfg_strict.align.align_review_mae_threshold = 10.0;
         let mut mock_no_mask = BadXFeatMockAligner {
-            warped: bad_warped,
+            warped: RgbImage::from_pixel(64, 64, Rgb([25, 25, 25])),
             mae_after: 15.0,
         };
         let out_no_mask = align_stage::align_and_refine_stage(
@@ -779,6 +780,11 @@
             &ctx,
         )
         .expect("no_mask align succeeds");
+        assert_eq!(
+            out_no_mask.report.actual_algorithm,
+            ids::ALIGN_XFEAT_HOMOGRAPHY
+        );
+        assert!(out_no_mask.report.fallback_reason.is_none());
         let am_no_mask = out_no_mask
             .report
             .alignment_metrics
@@ -790,4 +796,100 @@
             .warning_codes
             .iter()
             .any(|w| w == WARN_ALIGN_NEEDS_REVIEW));
+    }
+
+    fn textured_shifted_pair(size: u32, dx: u32, dy: u32) -> (RgbImage, RgbImage) {
+        let base = RgbImage::from_fn(size, size, |x, y| {
+            let v = ((x.wrapping_mul(37) ^ y.wrapping_mul(91) ^ (x * y).wrapping_mul(13)) & 0xFF) as u8;
+            let v = v.clamp(24, 231);
+            Rgb([v, v, v])
+        });
+        let top = RgbImage::from_fn(size, size, |x, y| {
+            *base.get_pixel(x.saturating_sub(dx), y.saturating_sub(dy))
+        });
+        (base, top)
+    }
+
+    #[test]
+    fn manual_mode_no_mask_runs_patch_registration_and_degrades_without_roma() {
+        let (base, top) = textured_shifted_pair(480, 4, 3);
+        assert!(
+            crate::registration::register_with_metrics(&base, &top).is_some(),
+            "fixture must be registrable"
+        );
+        let plan = PagePlan {
+            raw: make_record("raw", PathBuf::from("01.png")),
+            matched: Some(make_record("cand", PathBuf::from("01.png"))),
+            decision: None,
+            no_mask: true,
+        };
+        let mut cfg = make_base_config();
+        cfg.mask.koharu_layout = true;
+        cfg.mask.roma_refine = true;
+        let mut engine = RenderEngine::with_direct_resize();
+        engine.layout_fallback_reason = Some("missing koharu.safetensors".to_string());
+
+        let layers = engine
+            .render_page(&base, &top, &plan, &cfg, &RunContext::new())
+            .expect("manual align degrades without RoMa/Python");
+
+        let align_report = layers
+            .reports
+            .iter()
+            .find(|r| r.stage == PipelineStage::Align)
+            .expect("align report present");
+        assert!(
+            align_report.actual_algorithm.contains("patch_homography"),
+            "expected local patch registration, got {}",
+            align_report.actual_algorithm
+        );
+        assert!(align_report.alignment_metrics.is_some());
+        assert_ne!(layers.top, top, "local patch registration must warp top");
+
+        let seg_report = layers
+            .reports
+            .iter()
+            .find(|r| r.stage == PipelineStage::Segment)
+            .expect("segment report present");
+        assert_eq!(seg_report.actual_algorithm, ids::MASK_BLANK_PROJECT);
+        assert_eq!(
+            seg_report.fallback_reason.as_deref(),
+            Some("missing koharu.safetensors")
+        );
+        let mask = layers.mask.expect("blank mask present");
+        assert!(mask.pixels().all(|p| p[0] == 0));
+        assert_eq!(layers.flattened, base);
+        assert!(engine.layout_fallback_reason.is_some());
+    }
+
+    #[test]
+    fn manual_mode_poor_alignment_skips_roma() {
+        let base = RgbImage::from_pixel(64, 64, Rgb([10, 10, 10]));
+        let top = RgbImage::from_pixel(64, 64, Rgb([200, 200, 200]));
+        let plan = PagePlan {
+            raw: make_record("raw", PathBuf::from("01.png")),
+            matched: Some(make_record("cand", PathBuf::from("01.png"))),
+            decision: None,
+            no_mask: true,
+        };
+        let mut cfg = make_base_config();
+        cfg.mask.koharu_layout = true;
+        cfg.mask.roma_refine = true;
+        let mut engine = RenderEngine::with_direct_resize();
+
+        let layers = engine
+            .render_page(&base, &top, &plan, &cfg, &RunContext::new())
+            .expect("poor alignment still returns blank project");
+
+        let seg_report = layers
+            .reports
+            .iter()
+            .find(|r| r.stage == PipelineStage::Segment)
+            .expect("segment report present");
+        assert_eq!(seg_report.actual_algorithm, ids::MASK_BLANK_PROJECT);
+        assert_eq!(seg_report.warning_codes, vec!["overlay.poor_alignment"]);
+        assert!(seg_report.fallback_reason.is_none());
+        assert!(layers.mask.expect("mask").pixels().all(|p| p[0] == 0));
+        assert_eq!(layers.flattened, base);
+        assert!(engine.layout_fallback_reason.is_none());
     }

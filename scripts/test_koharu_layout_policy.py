@@ -393,6 +393,42 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
         self.assertEqual(magic, b'KHL1')
         self.assertEqual(gpu_flag, 1)
 
+    def test_serve_align_only_skips_top_detect_and_compose(self):
+        w, h, flags = 2, 2, 3
+        payload = struct.pack('<III', w, h, flags) + bytes(w * h * 7)
+        writer = io.BytesIO()
+        detector = _FakeDetector(device='cpu')
+        detect_inputs = []
+        orig_detect = detector.detect
+
+        def _record_detect(rgb):
+            detect_inputs.append(rgb)
+            return orig_detect(rgb)
+
+        detector.detect = _record_detect
+        refined = np.full((h, w, 3), 77, dtype=np.uint8)
+        with mock.patch.object(kl, 'Detector', return_value=detector), \
+             mock.patch.object(kl, 'refine', return_value=refined) as refine_mock, \
+             mock.patch.object(kl, 'compose', side_effect=AssertionError('compose must not run')):
+            kl.serve(Path('.'), io.BytesIO(payload), writer)
+
+        self.assertEqual(refine_mock.call_count, 1)
+        self.assertEqual(len(detect_inputs), 1)
+        data = writer.getvalue()
+        magic, gpu_flag, raw_objs, top_objs = struct.unpack('<4sIII', data[:16])
+        self.assertEqual(magic, b'KHL1')
+        self.assertEqual(gpu_flag, 0)
+        self.assertEqual(raw_objs, 0)
+        self.assertEqual(top_objs, 0)
+        body = data[16:]
+        stride = w * h
+        out_top = np.frombuffer(body[:stride * 3], dtype=np.uint8).reshape(h, w, 3)
+        mask = np.frombuffer(body[stride * 3:stride * 4], dtype=np.uint8).reshape(h, w)
+        text = np.frombuffer(body[stride * 4:stride * 5], dtype=np.uint8).reshape(h, w)
+        np.testing.assert_array_equal(out_top, refined)
+        self.assertEqual(int(mask.sum()), 0)
+        self.assertEqual(int(text.sum()), 0)
+
     def test_structured_log_writes_valid_json_to_stderr_only(self):
         out_buf = io.StringIO()
         err_buf = io.StringIO()

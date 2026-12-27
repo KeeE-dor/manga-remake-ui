@@ -196,12 +196,25 @@ pub fn resolve_existing_project_path(raw_root: &Path, raw_page: &PageRef) -> Pat
     new_path
 }
 
-pub fn output_png_path_for_page(raw_root: &Path, raw_page: &PageRef) -> PathBuf {
+pub fn output_path_for_page_format(
+    raw_root: &Path,
+    raw_page: &PageRef,
+    format: crate::config::OutputFormat,
+) -> PathBuf {
+    let ext = match format {
+        crate::config::OutputFormat::Png => "png",
+        crate::config::OutputFormat::Jpg => "jpg",
+        crate::config::OutputFormat::Webp => "webp",
+    };
     raw_root
         .join(REMAKE_WORKSPACE_DIR)
         .join("remake_output")
         .join(rel_parent(raw_page))
-        .join(format!("{}.png", page_stem(raw_page)))
+        .join(format!("{}.{ext}", page_stem(raw_page)))
+}
+
+pub fn output_png_path_for_page(raw_root: &Path, raw_page: &PageRef) -> PathBuf {
+    output_path_for_page_format(raw_root, raw_page, crate::config::OutputFormat::Png)
 }
 
 fn encode_gray_png(img: &GrayImage) -> Result<Vec<u8>, CoreError> {

@@ -144,13 +144,6 @@ impl AppState {
             self.status_message = format!("错误：{msg}");
             return false;
         }
-        if no_mask && matches!(self.effective_output(), OutputMode::DirectImage) {
-            let msg = "空白蒙版工程不能导出普通图片，请改用 PSD 或分层包"
-                .to_string();
-            self.error_message = Some(msg.clone());
-            self.status_message = format!("错误：{msg}");
-            return false;
-        }
         let blockers = unavailable_render_capability_warnings_for_mode(
             &self.config,
             &self.runtime.capabilities,
@@ -353,7 +346,7 @@ impl AppState {
         self.status_message = if is_retry {
             format!("正在重试 {} 个失败页...", indexed_pages.len())
         } else if no_mask {
-            "正在批量重嵌（贴图蒙版）...".to_string()
+            "正在批量对齐（手动模式，不生成自动蒙版）...".to_string()
         } else {
             "正在批量重嵌...".to_string()
         };
@@ -424,6 +417,7 @@ impl AppState {
                     start,
                     ext,
                     cfg: cfg.clone(),
+                    no_mask,
                     plan: plan_for_worker.clone(),
                     persisted_path: persisted_path.clone(),
                     persisted,
@@ -745,6 +739,7 @@ pub(super) struct WriterContext {
     pub(super) start: Instant,
     pub(super) ext: &'static str,
     pub(super) cfg: RemakeConfig,
+    pub(super) no_mask: bool,
     pub(super) plan: JobPlan,
     pub(super) persisted_path: PathBuf,
     pub(super) persisted: PersistedJobRecord,
@@ -789,7 +784,7 @@ fn compute_batch_fingerprint_and_load_prior(
     persisted: &mut PersistedJobRecord,
 ) {
     let weights = if no_mask {
-        Some("blank".to_string())
+        Some("manual_align".to_string())
     } else {
         manga_core::adapters::resolve_model_path("ctd.onnx", None)
             .and_then(|p| manga_core::split::compute_file_fingerprint(&p).ok())
@@ -798,7 +793,7 @@ fn compute_batch_fingerprint_and_load_prior(
     if !matches!(cfg.align_mode, AlignMode::DirectResize) {
         files.extend(["xfeat_backbone.onnx", "xfeat_backbone.onnx.data"]);
     }
-    if !no_mask && cfg.koharu_layout {
+    if cfg.koharu_layout && (!no_mask || cfg.roma_refine) {
         files.push("koharu.safetensors");
         if cfg.roma_refine {
             files.push("roma.pt");
@@ -899,7 +894,8 @@ fn spawn_writer_thread(
     writer_rx: flume::Receiver<WriteTask>,
 ) -> std::thread::JoinHandle<BatchWriterResult> {
     std::thread::spawn(move || -> BatchWriterResult {
-        let exporter = manga_core::bootstrap::output_exporter(&ctx.cfg);
+        let exporter =
+            manga_core::bootstrap::output_exporter_for_mode(&ctx.cfg, ctx.no_mask);
         let run_ctx = RunContext::with_cancel(ctx.cancel.clone());
         let mut results = Vec::with_capacity(ctx.total);
         let mut outcomes = Vec::with_capacity(ctx.total);

@@ -151,8 +151,13 @@ impl AppState {
         }
     }
 
+    /// Editor single-page remake keeps automatic masking; only batch jobs honor manual mode.
     pub fn blank_patch(&self) -> bool {
         false
+    }
+
+    pub fn batch_manual_mode(&self) -> bool {
+        self.config.manual_mode
     }
 
     pub fn effective_output(&self) -> OutputMode {

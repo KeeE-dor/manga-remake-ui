@@ -31,8 +31,9 @@ use manga_core::ports::OutputPlan;
 use manga_core::ports::{FeatureExtractor, RunContext};
 use manga_core::project::{
     load_lightweight_project_layers, load_match_state,
-    output_png_path_for_page, project_path_for_page, resolve_existing_project_path,
-    save_lightweight_project, save_match_state, PersistedExcludedKey, PersistedMatchEntry,
+    output_path_for_page_format, output_png_path_for_page, project_path_for_page,
+    resolve_existing_project_path, save_lightweight_project, save_match_state,
+    PersistedExcludedKey, PersistedMatchEntry,
     PersistedMatchState, ProjectMeta,
 };
 use manga_core::rename::{execute_rename_pages, RenameItem, RenameReport};
@@ -146,6 +147,7 @@ pub(super) struct EditorSaveRequest {
     pub(super) row_idx: usize,
     pub(super) png_path: PathBuf,
     pub(super) mrp_path: PathBuf,
+    pub(super) jpeg_quality: u8,
     pub(super) meta: ProjectMeta,
     pub(super) base: Arc<image::RgbImage>,
     pub(super) top: Arc<image::RgbImage>,
@@ -809,6 +811,7 @@ const LEGACY_KNOWN_KEYS: &[&str] = &[
     "preserve_bubble_border",
     "enable_nonrigid_refine",
     "align_review_mae_threshold",
+    "manual_mode",
 ];
 
 /// Loads either a v2 ConfigV2 JSON object or a legacy v1 RemakeConfig JSON object,

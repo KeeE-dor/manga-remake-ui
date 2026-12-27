@@ -1372,47 +1372,71 @@ def serve(root,reader,writer):
         if not header: return
         t_page = time.perf_counter()
         w,h,flags=struct.unpack('<III',header)
+        run_roma = bool(flags & 1)
+        align_only = bool(flags & 2)
         if min(w,h)<1 or w*h>100_000_000: raise ValueError('invalid geometry')
         def receive(channels):
             return np.frombuffer(read_bytes(reader,w*h*channels),np.uint8).reshape(h,w,channels)
         base,top,prior=receive(3),receive(3),receive(1)[:,:,0]
-        t0 = time.perf_counter()
-        raw = detector.detect(base)
-        raw_ms = round((time.perf_counter() - t0) * 1000)
+        raw = []
+        raw_ms = 0
+        if not align_only or run_roma:
+            t0 = time.perf_counter()
+            raw = detector.detect(base)
+            raw_ms = round((time.perf_counter() - t0) * 1000)
         roma_ms = 0
-        if flags & 1:
+        if run_roma:
             t1 = time.perf_counter()
             top = refine(base, top, raw, root, detector=detector)
             roma_ms = round((time.perf_counter() - t1) * 1000)
-        t2 = time.perf_counter()
-        translated = detector.detect(top)
-        top_ms = round((time.perf_counter() - t2) * 1000)
-        t3 = time.perf_counter()
-        mask,text=compose(base,top,raw,translated,prior)
-        compose_ms = round((time.perf_counter() - t3) * 1000)
+        translated = None
+        top_ms = 0
+        compose_ms = 0
         raw_objs = sum(map(len,raw))
-        top_objs = sum(map(len,translated))
-        mask_px = int(np.count_nonzero(mask >= 128))
+        if align_only:
+            mask = np.zeros((h,w),dtype=np.uint8)
+            text = np.zeros((h,w),dtype=np.uint8)
+            top_objs = 0
+        else:
+            t2 = time.perf_counter()
+            translated = detector.detect(top)
+            top_ms = round((time.perf_counter() - t2) * 1000)
+            t3 = time.perf_counter()
+            mask,text=compose(base,top,raw,translated,prior)
+            compose_ms = round((time.perf_counter() - t3) * 1000)
+            top_objs = sum(map(len,translated))
         writer.write(struct.pack('<4sIII',b'KHL1',int(detector.device in ('cuda', 'mps')),raw_objs,top_objs))
         for a in (top,mask,text): writer.write(memoryview(np.ascontiguousarray(a)))
         writer.flush()
         total_ms = round((time.perf_counter() - t_page) * 1000)
-        _log(
-            'info',
-            'page_done',
-            w=w,
-            h=h,
-            roma=bool(flags & 1),
-            raw_ms=raw_ms,
-            roma_ms=roma_ms,
-            top_ms=top_ms,
-            compose_ms=compose_ms,
-            total_ms=total_ms,
-            raw_objs=raw_objs,
-            top_objs=top_objs,
-            mask_px=mask_px,
-            device=detector.device,
-        )
+        if align_only:
+            _log(
+                'info',
+                'koharu_align_only_done',
+                width=w,
+                height=h,
+                roma=run_roma,
+                raw_objs=raw_objs,
+                elapsed_ms=total_ms,
+            )
+        else:
+            mask_px = int(np.count_nonzero(mask >= 128))
+            _log(
+                'info',
+                'page_done',
+                w=w,
+                h=h,
+                roma=run_roma,
+                raw_ms=raw_ms,
+                roma_ms=roma_ms,
+                top_ms=top_ms,
+                compose_ms=compose_ms,
+                total_ms=total_ms,
+                raw_objs=raw_objs,
+                top_objs=top_objs,
+                mask_px=mask_px,
+                device=detector.device,
+            )
         del base,top,prior,raw,translated,mask,text
         if detector.device == 'cuda' and torch.cuda.is_available():
             try:

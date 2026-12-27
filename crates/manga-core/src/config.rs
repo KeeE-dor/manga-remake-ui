@@ -71,6 +71,9 @@ pub struct RemakeConfig {
 
     #[serde(default)]
     pub overwrite_existing_remake: bool,
+    /// Manual mode: batch jobs only align and leave the mask blank for hand painting.
+    #[serde(default)]
+    pub manual_mode: bool,
 }
 
 fn default_match_to_son() -> bool {
@@ -103,6 +106,7 @@ impl Default for RemakeConfig {
             jpeg_quality: 95,
             rename_copy: false,
             overwrite_existing_remake: false,
+            manual_mode: false,
         }
     }
 }

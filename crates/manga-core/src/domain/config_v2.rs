@@ -88,6 +88,8 @@ pub struct MaskConfig {
     pub tile_overlap: u32,
     pub roma_refine: bool,
     pub koharu_layout: bool,
+    #[serde(default)]
+    pub manual_mode: bool,
 }
 
 fn deserialize_blend_id<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -211,6 +213,7 @@ impl Default for MaskConfig {
             tile_overlap: d.tile_overlap,
             roma_refine: d.roma_refine,
             koharu_layout: d.koharu_layout,
+            manual_mode: d.manual_mode,
         }
     }
 }
@@ -306,6 +309,7 @@ impl ConfigV2 {
                 tile_overlap: legacy.tile_overlap,
                 roma_refine: legacy.roma_refine,
                 koharu_layout: legacy.koharu_layout,
+                manual_mode: legacy.manual_mode,
             },
             output: OutputConfig {
                 output_root: None,
@@ -366,6 +370,7 @@ impl ConfigV2 {
             jpeg_quality: self.output.jpeg_quality,
             rename_copy: self.output.rename_copy,
             overwrite_existing_remake: self.output.overwrite_existing_remake,
+            manual_mode: self.mask.manual_mode,
         }
     }
 

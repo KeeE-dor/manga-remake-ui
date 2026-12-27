@@ -61,7 +61,7 @@ pub(super) fn align_and_refine_stage(
     base: &RgbImage,
     top: &RgbImage,
     page_id: &PageId,
-    no_mask: bool,
+    _no_mask: bool,
     config: &ConfigV2,
     ctx: &RunContext,
 ) -> Result<AlignStageOutput, EngineError> {
@@ -91,11 +91,7 @@ pub(super) fn align_and_refine_stage(
     let mut poor_alignment = false;
     let mut prev_metrics = aligned.report.alignment_metrics.clone();
 
-    let uses_patch_reg = !no_mask
-        && !matches!(
-            config.mask.model_id.as_str(),
-            ids::MASK_BLANK_PROJECT | ids::MASK_FULL_TOP
-        );
+    let uses_patch_reg = config.mask.model_id.as_str() != ids::MASK_FULL_TOP;
 
     if uses_patch_reg {
         let mae = |im: &RgbImage| {

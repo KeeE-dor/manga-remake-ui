@@ -480,14 +480,22 @@ pub fn probe_capabilities(
     probe_capabilities_with_manager(&temp_manager, user_models_dir, prefer_gpu, run_smoke_probe)
 }
 
-pub fn output_exporter(cfg: &crate::config::RemakeConfig) -> Box<dyn crate::ports::Exporter> {
+pub fn output_exporter_for_mode(
+    cfg: &crate::config::RemakeConfig,
+    allow_blank_project: bool,
+) -> Box<dyn crate::ports::Exporter> {
     use crate::config::OutputMode;
-    let exporter_id = match cfg.output_mode {
-        OutputMode::DirectImage => ids::EXPORT_IMAGE,
-        OutputMode::LayeredFolder => ids::EXPORT_LAYERED_DIR,
-        OutputMode::NativePsd => ids::EXPORT_NATIVE_PSD,
-    };
-    make_exporter(exporter_id).expect("built-in exporter ID must be valid")
+    match cfg.output_mode {
+        OutputMode::DirectImage => {
+            Box::new(ImageExporter::new().allow_blank_project(allow_blank_project))
+        }
+        OutputMode::NativePsd => Box::new(NativePsdExporter::new()),
+        OutputMode::LayeredFolder => Box::new(LayeredDirExporter::new()),
+    }
+}
+
+pub fn output_exporter(cfg: &crate::config::RemakeConfig) -> Box<dyn crate::ports::Exporter> {
+    output_exporter_for_mode(cfg, false)
 }
 
 #[cfg(test)]

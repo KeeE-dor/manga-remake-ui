@@ -864,6 +864,18 @@ impl Worker {
         roma: bool,
         cancel: Option<&AtomicBool>,
     ) -> io::Result<Detection> {
+        self.run_with_options(base, top, prior, roma, false, cancel)
+    }
+
+    pub fn run_with_options(
+        &mut self,
+        base: &RgbImage,
+        top: &RgbImage,
+        prior: &GrayImage,
+        roma: bool,
+        align_only: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<Detection> {
         validate_input_dimensions(base, top, prior)?;
         if self.stdin.is_none() || self.stdout.is_none() {
             return Err(with_stderr_context(
@@ -906,7 +918,8 @@ impl Worker {
                 let (tx, rx) = mpsc::channel::<io::Result<Detection>>();
                 s.spawn(move || {
                     let res = (|| -> io::Result<Detection> {
-                        for n in [w, h, roma as u32] {
+                        let flags: u32 = (roma as u32) | ((align_only as u32) << 1);
+                        for n in [w, h, flags] {
                             input.write_all(&n.to_le_bytes())?;
                         }
                         input.write_all(base_raw)?;

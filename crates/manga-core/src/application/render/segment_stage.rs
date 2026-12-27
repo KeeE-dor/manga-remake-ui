@@ -164,6 +164,37 @@ pub(super) struct SegmentStageOutput {
     pub report: StageReport,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn blank_project_output(
+    raw_mask: GrayImage,
+    processed_top: RgbImage,
+    page_id: &PageId,
+    device: &str,
+    elapsed_ms: u128,
+    warning_codes: Vec<String>,
+    fallback_reason: Option<String>,
+    details: Option<String>,
+) -> SegmentStageOutput {
+    SegmentStageOutput {
+        raw_mask_opt: Some(raw_mask),
+        processed_top,
+        review_text: None,
+        report: StageReport {
+            page_id: page_id.clone(),
+            stage: PipelineStage::Segment,
+            requested_algorithm: ids::MASK_BLANK_PROJECT.to_string(),
+            actual_algorithm: ids::MASK_BLANK_PROJECT.to_string(),
+            device: device.to_string(),
+            elapsed_ms,
+            warning_codes,
+            fallback_reason,
+            align_metrics: None,
+            alignment_metrics: None,
+            details,
+        },
+    }
+}
+
 impl<'a> RenderEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_segment_stage(
@@ -177,27 +208,16 @@ impl<'a> RenderEngine<'a> {
         ctx: &RunContext,
     ) -> Result<SegmentStageOutput, EngineError> {
         ctx.check_cancelled(PipelineStage::Segment)?;
-        let base_dim = base.dimensions();
 
         match effective_mask_mode {
-            ids::MASK_BLANK_PROJECT => Ok(SegmentStageOutput {
-                raw_mask_opt: Some(GrayImage::new(base_dim.0, base_dim.1)),
+            ids::MASK_BLANK_PROJECT => self.run_blank_project_stage(
+                base,
                 processed_top,
-                review_text: None,
-                report: StageReport {
-                    page_id: page_id.clone(),
-                    stage: PipelineStage::Segment,
-                    requested_algorithm: ids::MASK_BLANK_PROJECT.to_string(),
-                    actual_algorithm: ids::MASK_BLANK_PROJECT.to_string(),
-                    device: "cpu".to_string(),
-                    elapsed_ms: 0,
-                    warning_codes: Vec::new(),
-                    fallback_reason: None,
-                    align_metrics: None,
-                    alignment_metrics: None,
-                    details: None,
-                },
-            }),
+                poor_alignment,
+                page_id,
+                config,
+                ctx,
+            ),
             ids::MASK_FULL_TOP => Ok(SegmentStageOutput {
                 raw_mask_opt: None,
                 processed_top,
@@ -224,6 +244,107 @@ impl<'a> RenderEngine<'a> {
                 config,
                 ctx,
             ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_blank_project_stage(
+        &mut self,
+        base: &RgbImage,
+        processed_top: RgbImage,
+        poor_alignment: bool,
+        page_id: &PageId,
+        config: &ConfigV2,
+        ctx: &RunContext,
+    ) -> Result<SegmentStageOutput, EngineError> {
+        let (w, h) = base.dimensions();
+        if poor_alignment {
+            tracing::warn!(
+                page = %page_id.relative_path.display(),
+                "manual_align_roma_skipped_poor_alignment"
+            );
+            return Ok(blank_project_output(
+                GrayImage::new(w, h),
+                processed_top,
+                page_id,
+                "cpu",
+                0,
+                vec!["overlay.poor_alignment".to_string()],
+                None,
+                Some("poor_alignment".to_string()),
+            ));
+        }
+        let want_roma = config.mask.koharu_layout
+            && config.mask.roma_refine
+            && self.layout_fallback_reason.is_none();
+        if !want_roma {
+            return Ok(blank_project_output(
+                GrayImage::new(w, h),
+                processed_top,
+                page_id,
+                "cpu",
+                0,
+                Vec::new(),
+                self.layout_fallback_reason.clone(),
+                None,
+            ));
+        }
+        let prior = GrayImage::new(w, h);
+        let start = Instant::now();
+        let res = self.run_koharu_sidecar_with_mode(
+            base,
+            &processed_top,
+            &prior,
+            true,
+            true,
+            page_id,
+            config,
+            ctx,
+        );
+        match res {
+            Ok(layout) => {
+                let elapsed_ms = start.elapsed().as_millis();
+                let device = if layout.cuda { "cuda" } else { "cpu" };
+                tracing::info!(
+                    page = %page_id.relative_path.display(),
+                    elapsed_ms,
+                    device,
+                    "manual_align_roma_done"
+                );
+                Ok(blank_project_output(
+                    GrayImage::new(w, h),
+                    layout.top,
+                    page_id,
+                    device,
+                    elapsed_ms,
+                    Vec::new(),
+                    None,
+                    Some("roma_align_only".to_string()),
+                ))
+            }
+            Err(err) if err.code == ErrorCode::Cancelled => Err(err),
+            Err(err) => {
+                let permanent = is_permanent_layout_error(&err);
+                if permanent {
+                    self.layout_fallback_reason = Some(err.message.clone());
+                }
+                tracing::warn!(
+                    page = %page_id.relative_path.display(),
+                    error = %err.message,
+                    permanent,
+                    "manual_align_roma_fallback_to_local"
+                );
+                Ok(blank_project_output(
+                    GrayImage::new(w, h),
+                    processed_top,
+                    page_id,
+                    "cpu",
+                    start.elapsed().as_millis(),
+                    Vec::new(),
+                    Some(err.message),
+                    None,
+                ))
+            }
         }
     }
 
@@ -438,6 +559,30 @@ impl<'a> RenderEngine<'a> {
         config: &ConfigV2,
         ctx: &RunContext,
     ) -> Result<Detection, EngineError> {
+        self.run_koharu_sidecar_with_mode(
+            base,
+            processed_top,
+            prior_for_layout,
+            config.mask.roma_refine,
+            false,
+            page_id,
+            config,
+            ctx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_koharu_sidecar_with_mode(
+        &mut self,
+        base: &RgbImage,
+        processed_top: &RgbImage,
+        prior_for_layout: &GrayImage,
+        roma_refine: bool,
+        align_only: bool,
+        page_id: &PageId,
+        config: &ConfigV2,
+        ctx: &RunContext,
+    ) -> Result<Detection, EngineError> {
         ctx.check_cancelled(PipelineStage::Segment)?;
         let want_gpu = config.resource.use_gpu_directml;
         if self.layout.as_ref().is_some_and(|w| w.uses_gpu() != want_gpu) {
@@ -464,11 +609,12 @@ impl<'a> RenderEngine<'a> {
             })?;
             self.layout = Some(worker);
         }
-        let result = self.layout.as_mut().unwrap().run_with_cancel(
+        let result = self.layout.as_mut().unwrap().run_with_options(
             base,
             processed_top,
             prior_for_layout,
-            config.mask.roma_refine,
+            roma_refine,
+            align_only,
             Some(ctx.cancel_flag()),
         );
         if result.is_err() {

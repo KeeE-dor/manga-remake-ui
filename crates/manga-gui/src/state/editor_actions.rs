@@ -1,5 +1,77 @@
 use super::*;
 
+fn save_flattened_image_atomic(
+    path: &Path,
+    img: &RgbImage,
+    jpeg_quality: u8,
+) -> Result<(), String> {
+    use image::ImageEncoder;
+    use std::io::Write;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("output");
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let encode = || -> Result<(), String> {
+        match ext.as_str() {
+            "jpg" | "jpeg" => {
+                let file = fs::File::create(&tmp)
+                    .map_err(|e| format!("创建成图临时文件失败: {e}"))?;
+                let mut writer = std::io::BufWriter::new(file);
+                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                    &mut writer,
+                    jpeg_quality.clamp(1, 100),
+                );
+                encoder
+                    .encode(
+                        img.as_raw(),
+                        img.width(),
+                        img.height(),
+                        image::ExtendedColorType::Rgb8,
+                    )
+                    .map_err(|e| format!("编码 JPG 失败: {e}"))?;
+                writer
+                    .flush()
+                    .map_err(|e| format!("写出 JPG 失败: {e}"))
+            }
+            "webp" => img
+                .save_with_format(&tmp, image::ImageFormat::WebP)
+                .map_err(|e| format!("编码 WebP 失败: {e}")),
+            _ => {
+                let file = fs::File::create(&tmp)
+                    .map_err(|e| format!("创建成图临时文件失败: {e}"))?;
+                let mut writer = std::io::BufWriter::new(file);
+                let encoder = image::codecs::png::PngEncoder::new_with_quality(
+                    &mut writer,
+                    image::codecs::png::CompressionType::Fast,
+                    image::codecs::png::FilterType::Adaptive,
+                );
+                encoder
+                    .write_image(
+                        img.as_raw(),
+                        img.width(),
+                        img.height(),
+                        image::ExtendedColorType::Rgb8,
+                    )
+                    .map_err(|e| format!("编码 PNG 失败: {e}"))?;
+                writer
+                    .flush()
+                    .map_err(|e| format!("写出 PNG 失败: {e}"))
+            }
+        }
+    };
+    if let Err(err) = encode() {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("替换成图文件失败: {e}")
+    })
+}
+
 impl AppState {
     pub fn run_preview_job(&mut self, row_idx: usize, no_mask: bool) {
         self.run_preview_job_inner(row_idx, no_mask, false, true);
@@ -1469,10 +1541,9 @@ impl AppState {
             .as_ref()
             .and_then(|p| p.editor.as_ref())
             .expect("editor checked above");
-        let png_path = editor
-            .saved_output_path
-            .clone()
-            .unwrap_or_else(|| output_png_path_for_page(&raw_root, &editor.raw_page));
+        let png_path = editor.saved_output_path.clone().unwrap_or_else(|| {
+            output_path_for_page_format(&raw_root, &editor.raw_page, self.config.output_format)
+        });
         let mrp_path = resolve_existing_project_path(&raw_root, &editor.raw_page);
         let (w, h) = editor.dimensions();
         let meta = ProjectMeta {
@@ -1514,9 +1585,12 @@ impl AppState {
                                 &req.top,
                                 &req.mask,
                             );
-                            flattened
-                                .save(&req.png_path)
-                                .map_err(|e| format!("保存成图失败: {e}"))?;
+                            save_flattened_image_atomic(
+                                &req.png_path,
+                                &flattened,
+                                req.jpeg_quality,
+                            )
+                            .map_err(|e| format!("保存成图失败: {e}"))?;
                             save_lightweight_project(
                                 &req.mrp_path,
                                 &meta,
@@ -1589,6 +1663,7 @@ impl AppState {
             row_idx,
             png_path: png_path.clone(),
             mrp_path: mrp_path.clone(),
+            jpeg_quality: self.config.jpeg_quality,
             meta,
             base,
             top,

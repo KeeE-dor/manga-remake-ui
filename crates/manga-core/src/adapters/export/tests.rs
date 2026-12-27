@@ -497,3 +497,116 @@
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_output_exporter_for_mode_allows_blank_project_across_all_export_modes() {
+        use crate::config::{OutputFormat, OutputMode, RemakeConfig};
+        let dir = make_temp_dir("manual_export");
+        let ctx = RunContext::new();
+        let mut blank = make_sample_layers();
+        blank.mask = Some(GrayImage::new(16, 16));
+        blank.flattened = blank.base.clone();
+        blank.reports.push(StageReport {
+            page_id: make_page_id("blank.png"),
+            stage: PipelineStage::Segment,
+            requested_algorithm: ids::MASK_BLANK_PROJECT.to_string(),
+            actual_algorithm: ids::MASK_BLANK_PROJECT.to_string(),
+            device: "cpu".to_string(),
+            elapsed_ms: 0,
+            warning_codes: Vec::new(),
+            fallback_reason: None,
+            align_metrics: None,
+            alignment_metrics: None,
+            details: Some("roma_align_only".to_string()),
+        });
+        assert!(is_blank_project(&blank));
+
+        for (fmt, ext) in [
+            (OutputFormat::Png, "png"),
+            (OutputFormat::Jpg, "jpg"),
+            (OutputFormat::Webp, "webp"),
+        ] {
+            let cfg = RemakeConfig {
+                output_mode: OutputMode::DirectImage,
+                output_format: fmt,
+                ..Default::default()
+            };
+            let plan = OutputPlan {
+                page_id: make_page_id("direct.png"),
+                output_root: dir.join(format!("direct_{ext}")),
+                relative_path: PathBuf::from("direct.png"),
+                format_ext: ext.to_string(),
+                jpeg_quality: 90,
+                conflict_policy: ConflictPolicy::FailOnConflict,
+            };
+            let manifest = crate::bootstrap::output_exporter_for_mode(&cfg, true)
+                .export(&blank, &plan, &ctx)
+                .expect("manual direct image export must allow blank project");
+            assert_eq!(manifest.written_files.len(), 1);
+            assert!(manifest.written_files[0].is_file());
+        }
+
+        let cfg_psd = RemakeConfig {
+            output_mode: OutputMode::NativePsd,
+            ..Default::default()
+        };
+        let plan_psd = OutputPlan {
+            page_id: make_page_id("psd.png"),
+            output_root: dir.join("psd"),
+            relative_path: PathBuf::from("psd.png"),
+            format_ext: "png".to_string(),
+            jpeg_quality: 90,
+            conflict_policy: ConflictPolicy::FailOnConflict,
+        };
+        let psd_manifest = crate::bootstrap::output_exporter_for_mode(&cfg_psd, true)
+            .export(&blank, &plan_psd, &ctx)
+            .expect("manual psd export");
+        let psd_bytes = fs::read(&psd_manifest.written_files[0]).expect("read psd");
+        assert_eq!(&psd_bytes[..4], b"8BPS");
+
+        let cfg_lay = RemakeConfig {
+            output_mode: OutputMode::LayeredFolder,
+            ..Default::default()
+        };
+        let plan_lay = OutputPlan {
+            page_id: make_page_id("lay.png"),
+            output_root: dir.join("layers"),
+            relative_path: PathBuf::from("lay.png"),
+            format_ext: "png".to_string(),
+            jpeg_quality: 90,
+            conflict_policy: ConflictPolicy::FailOnConflict,
+        };
+        let lay_manifest = crate::bootstrap::output_exporter_for_mode(&cfg_lay, true)
+            .export(&blank, &plan_lay, &ctx)
+            .expect("manual layered export");
+        let find_file = |name: &str| {
+            lay_manifest
+                .written_files
+                .iter()
+                .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(name))
+                .cloned()
+                .unwrap_or_else(|| panic!("missing {name} in {:?}", lay_manifest.written_files))
+        };
+        let mask_png = image::open(find_file("mask.png")).expect("open mask").to_luma8();
+        assert!(mask_png.pixels().all(|p| p[0] == 0));
+        let top_png = image::open(find_file("top.png")).expect("open top").to_rgb8();
+        assert_eq!(top_png, blank.top);
+        assert!(find_file("base.png").is_file());
+        assert!(find_file("preview.png").is_file());
+        assert!(find_file("manifest.json").is_file());
+
+        let cfg_default = RemakeConfig {
+            output_mode: OutputMode::DirectImage,
+            output_format: OutputFormat::Png,
+            ..Default::default()
+        };
+        let blocked_plan = OutputPlan {
+            output_root: dir.join("blocked"),
+            ..plan_psd
+        };
+        let err = crate::bootstrap::output_exporter(&cfg_default)
+            .export(&blank, &blocked_plan, &ctx)
+            .expect_err("default direct image exporter must still block blank projects");
+        assert_eq!(err.code, ErrorCode::InvalidConfig);
+        let _ = fs::remove_dir_all(&dir);
+    }

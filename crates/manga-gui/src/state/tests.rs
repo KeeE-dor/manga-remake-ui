@@ -101,6 +101,7 @@
         st.config.match_to_dir = raw.clone();
         st.config.match_from_dir = cand;
         st.config.use_gpu_directml = false;
+        st.config.koharu_layout = false;
         st.config.output_mode = OutputMode::LayeredFolder;
         st.run_by_order_match();
         assert_eq!(st.match_items[0].status(), MatchStatus::NeedsReview);
@@ -208,6 +209,7 @@
         st.config.match_to_dir = tmp.join("底图");
         st.config.match_from_dir = tmp.join("汉化");
         st.config.use_gpu_directml = false;
+        st.config.koharu_layout = false;
         st.config.output_mode = OutputMode::LayeredFolder;
         for (dir, v) in [
             (&st.config.match_to_dir, 30),
@@ -579,10 +581,19 @@
 
     #[test]
     fn test_new_p0_p1_settings_roundtrip_persistence() {
+        let default_cfg = RemakeConfig::default();
+        assert!(!default_cfg.manual_mode);
+        let default_v2 = ConfigV2::from_legacy(&default_cfg);
+        assert!(!default_v2.mask.manual_mode);
+        let default_parsed: ConfigV2 =
+            serde_json::from_str(&serde_json::to_string(&default_v2).unwrap()).unwrap();
+        assert!(!default_parsed.to_legacy().manual_mode);
+
         let cfg = RemakeConfig {
             segment_model: SegmentModel::HybridTextBubble,
             koharu_layout: true,
             roma_refine: true,
+            manual_mode: true,
             align_review_mae_threshold: 34.0,
             ..Default::default()
         };
@@ -595,6 +606,7 @@
         assert_eq!(roundtrip.segment_model, SegmentModel::HybridTextBubble);
         assert!(roundtrip.koharu_layout);
         assert!(roundtrip.roma_refine);
+        assert!(roundtrip.manual_mode);
         assert!((roundtrip.align_review_mae_threshold - 34.0).abs() < 1e-4);
     }
 
@@ -810,36 +822,84 @@
     }
 
     #[test]
-    fn test_run_batch_job_blocks_no_mask_direct_image() {
-        let mut state = make_test_state();
-        state.config.align_mode = AlignMode::DirectResize;
-        state.config.output_mode = OutputMode::DirectImage;
-        state.match_items.push(MatchItem {
-            raw_page: PageRef {
-                path: PathBuf::from("raw.png"),
-                region: CropRegion::Full,
-                display_name: "raw".to_string(),
-                source_root_id: "raw".to_string(),
-                relative_path: PathBuf::from("raw.png"),
-                content_fingerprint: None,
-            },
-            match_page: Some(PageRef {
-                path: PathBuf::from("cand.png"),
-                region: CropRegion::Full,
-                display_name: "cand".to_string(),
-                source_root_id: "cand".to_string(),
-                relative_path: PathBuf::from("cand.png"),
-                content_fingerprint: None,
-            }),
-            source: MatchSource::Manual,
-            similarity: None,
-            decision: None,
-        });
+    fn test_run_batch_job_manual_mode_direct_image_formats() {
+        for (format, ext) in [
+            (OutputFormat::Png, "png"),
+            (OutputFormat::Jpg, "jpg"),
+            (OutputFormat::Webp, "webp"),
+        ] {
+            let tmp = std::env::temp_dir().join(format!(
+                "remake-manual-mode-{}-{ext}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let raw = tmp.join("raw");
+            let cand = tmp.join("cand");
+            fs::create_dir_all(&raw).unwrap();
+            fs::create_dir_all(&cand).unwrap();
+            RgbImage::from_pixel(32, 64, image::Rgb([120, 130, 140]))
+                .save(raw.join("001.png"))
+                .unwrap();
+            RgbImage::from_pixel(32, 64, image::Rgb([120, 130, 140]))
+                .save(cand.join("001.png"))
+                .unwrap();
+            let mut state = make_test_state();
+            state.config.match_to_dir = raw.clone();
+            state.config.match_from_dir = cand;
+            state.config.use_gpu_directml = false;
+            state.config.manual_mode = true;
+            state.config.align_mode = AlignMode::DirectResize;
+            state.config.output_mode = OutputMode::DirectImage;
+            state.config.output_format = format;
+            state.config.koharu_layout = false;
+            state.config.roma_refine = false;
+            state.run_by_order_match();
+            assert_eq!(state.match_items.len(), 1);
+            assert!(state.batch_manual_mode());
+            assert!(!state.blank_patch());
 
-        state.run_batch_job(true);
-        assert!(!state.run_state.is_running);
-        let err = state.error_message.expect("must block no_mask DirectImage");
-        assert!(err.contains("空白蒙版"));
+            let manual = state.batch_manual_mode();
+            state.run_batch_job(manual);
+            assert!(state.run_state.is_running, "{:?}", state.error_message);
+            for _ in 0..1000 {
+                state.poll_events();
+                if !state.run_state.is_running {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!state.run_state.is_running, "batch timeout for {ext}");
+            let out = raw
+                .join("remake")
+                .join("remake_output")
+                .join(format!("001.{ext}"));
+            let mrp = raw
+                .join("remake")
+                .join("remake_projects")
+                .join("001.mrp");
+            assert!(out.is_file(), "missing {out:?}: {:?}", state.page_outcomes);
+            assert!(mrp.is_file(), "missing {mrp:?}");
+            assert_eq!(state.failed_page_count(), 0);
+            assert!(state
+                .page_outcomes
+                .values()
+                .any(|o| o.status == PageOutcomeStatus::Succeeded));
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[test]
+    fn manual_mode_toggle_controls_batch_only_not_editor_single_page() {
+        let mut st = make_test_state();
+        assert!(!st.config.manual_mode);
+        assert!(!st.batch_manual_mode());
+        assert!(!st.blank_patch());
+        st.config.manual_mode = true;
+        assert!(st.batch_manual_mode());
+        assert!(!st.blank_patch());
     }
 
     #[test]
@@ -2771,6 +2831,7 @@
             start: Instant::now(),
             ext: "png",
             cfg: st.config.clone(),
+            no_mask: false,
             plan,
             persisted_path: tmp.join(".manga_batch_state.json"),
             persisted,
@@ -4345,6 +4406,77 @@
         assert!(st.editor_save_failed_rows.contains(&0));
         assert!(!st.editor_row_has_saved_project(0));
         assert!(st.preview.as_ref().unwrap().editor.as_ref().unwrap().dirty);
+    }
+
+    fn save_test_editor_as(format: OutputFormat, quality: u8, ext: &str) -> (Vec<u8>, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!(
+            "manga-gui-editor-save-{}-{ext}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let mut st = make_test_state();
+        st.config.match_to_dir = tmp.clone();
+        st.config.output_format = format;
+        st.config.jpeg_quality = quality;
+        let mut raw = guard_test_page("raw", "01");
+        raw.path = tmp.join("01.png");
+        raw.relative_path = PathBuf::from("01.png");
+        let base = RgbImage::from_fn(64, 64, |x, y| {
+            image::Rgb([((x * 13 + y * 5) & 0xFF) as u8, ((y * 11) & 0xFF) as u8, 40])
+        });
+        let top = RgbImage::from_fn(64, 64, |x, y| {
+            image::Rgb([((x * 7) & 0xFF) as u8, ((y * 9 + 60) & 0xFF) as u8, 200])
+        });
+        let mut mask = GrayImage::new(64, 64);
+        for y in 16..48 {
+            for x in 16..48 {
+                mask.put_pixel(x, y, Luma([if (x + y) % 2 == 0 { 255 } else { 128 }]));
+            }
+        }
+        let session = EditorSession::new(0, raw.clone(), None, base, top, Some(mask), None, None)
+            .expect("editor session");
+        let mut preview = guard_test_preview(0, raw);
+        preview.width = 64;
+        preview.height = 64;
+        preview.editor = Some(session);
+        st.preview = Some(preview);
+        st.save_current_editor_page_async()
+            .expect("submit editor save");
+        let started = std::time::Instant::now();
+        while st.editor_save_in_flight > 0 && started.elapsed().as_secs() < 10 {
+            st.poll_channels();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(st.editor_save_in_flight, 0);
+        assert!(st.editor_save_failed_rows.is_empty());
+        let saved = st.editor_last_saved_path.clone().expect("saved path");
+        assert_eq!(saved.extension().and_then(|e| e.to_str()), Some(ext));
+        assert!(saved.is_file(), "missing {saved:?}");
+        assert!(tmp.join("remake").join("remake_projects").join("01.mrp").is_file());
+        let bytes = fs::read(&saved).unwrap();
+        let decoded = image::load_from_memory(&bytes).expect("decode saved image");
+        assert_eq!((decoded.width(), decoded.height()), (64, 64));
+        (bytes, tmp)
+    }
+
+    #[test]
+    fn editor_save_writes_jpg_with_quality_and_webp() {
+        let (low, low_dir) = save_test_editor_as(OutputFormat::Jpg, 10, "jpg");
+        let (high, high_dir) = save_test_editor_as(OutputFormat::Jpg, 95, "jpg");
+        assert!(
+            high.len() > low.len(),
+            "jpeg_quality should affect .jpg save: low={} high={}",
+            low.len(),
+            high.len()
+        );
+        let (_webp, webp_dir) = save_test_editor_as(OutputFormat::Webp, 90, "webp");
+        let _ = fs::remove_dir_all(low_dir);
+        let _ = fs::remove_dir_all(high_dir);
+        let _ = fs::remove_dir_all(webp_dir);
     }
 
     #[test]

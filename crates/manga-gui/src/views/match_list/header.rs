@@ -205,7 +205,8 @@ pub(super) fn render_header_row(
                             .on_mouse_down(MouseButton::Left, move |_ev, _win, cx| {
                                 ent_batch.update(cx, |this, cx| {
                                     if !this.state.batch_lifecycle.is_active() {
-                                        this.state.run_batch_job(false);
+                                        this.state
+                                            .run_batch_job(this.state.batch_manual_mode());
                                     }
                                     cx.notify();
                                 });
@@ -290,7 +291,8 @@ fn render_batch_controls(
             .child("批量重制")
             .on_mouse_down(MouseButton::Left, move |_ev, _win, cx| {
                 ent_batch.update(cx, |this, cx| {
-                    this.state.run_batch_job(false);
+                    this.state
+                        .run_batch_job(this.state.batch_manual_mode());
                     cx.notify();
                 });
             })
@@ -462,7 +464,9 @@ pub(super) fn render_tools_bar(
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 if !batch_active {
                                     ent_sel_batch.update(cx, |this, cx| {
-                                        this.state.run_batch_job_for_selected(false);
+                                        this.state.run_batch_job_for_selected(
+                                            this.state.batch_manual_mode(),
+                                        );
                                         cx.notify();
                                     });
                                 }

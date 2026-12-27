@@ -458,8 +458,8 @@ fn render_koharu_align_section(
                 "align_review_mae",
                 "对齐复核 MAE 阈值",
                 "误差超过此值会标记复核，严重错位时保留底图",
-                false,
-                entity,
+                true,
+                entity.clone(),
                 stepper_control(
                     pal,
                     format!("{:.1}", state.config.align_review_mae_threshold),
@@ -482,6 +482,25 @@ fn render_koharu_align_section(
                         });
                     },
                 ),
+            ),
+            setting_toggle_row_with_note(
+                state,
+                pal,
+                anim,
+                "manual_mode",
+                "手动模式",
+                Some("开启这个模式程序只做对齐不做自动蒙版"),
+                "开启这个模式程序只做对齐不做自动蒙版",
+                state.config.manual_mode,
+                false,
+                entity,
+                |this| {
+                    this.state.config.manual_mode = !this.state.config.manual_mode;
+                    tracing::info!(
+                        manual_mode = this.state.config.manual_mode,
+                        "setting_manual_mode_changed"
+                    );
+                },
             ),
         ],
     )
@@ -969,6 +988,33 @@ fn setting_row(
     entity: Entity<MangaRemakeApp>,
     control: AnyElement,
 ) -> AnyElement {
+    setting_row_with_note(
+        state,
+        pal,
+        anim,
+        row_id,
+        title,
+        None,
+        description,
+        has_divider,
+        entity,
+        control,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setting_row_with_note(
+    state: &AppState,
+    pal: &ThemePalette,
+    anim: &UiAnimations,
+    row_id: &'static str,
+    title: &str,
+    note: Option<&str>,
+    description: &str,
+    has_divider: bool,
+    entity: Entity<MangaRemakeApp>,
+    control: AnyElement,
+) -> AnyElement {
     let tooltip_visual = if state.open_settings_dropdown.is_none() {
         anim.tooltip_visual(row_id)
     } else {
@@ -991,8 +1037,7 @@ fn setting_row(
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .flex_row()
-                .items_center()
+                .flex_col()
                 .child(
                     div()
                         .id(row_id)
@@ -1015,7 +1060,15 @@ fn setting_row(
                             });
                         })
                         .child(title.to_string()),
-                ),
+                )
+                .when_some(note.map(str::to_string), |el, note_text| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.text_muted))
+                            .child(note_text),
+                    )
+                }),
         )
         .child(div().flex_shrink_0().child(control))
         .when_some(tooltip_visual, move |el, opacity| {
@@ -1056,6 +1109,35 @@ fn setting_toggle_row(
     entity: Entity<MangaRemakeApp>,
     toggle: impl Fn(&mut MangaRemakeApp) + 'static,
 ) -> AnyElement {
+    setting_toggle_row_with_note(
+        state,
+        pal,
+        anim,
+        row_id,
+        title,
+        None,
+        description,
+        on,
+        has_divider,
+        entity,
+        toggle,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setting_toggle_row_with_note(
+    state: &AppState,
+    pal: &ThemePalette,
+    anim: &UiAnimations,
+    row_id: &'static str,
+    title: &str,
+    note: Option<&str>,
+    description: &str,
+    on: bool,
+    has_divider: bool,
+    entity: Entity<MangaRemakeApp>,
+    toggle: impl Fn(&mut MangaRemakeApp) + 'static,
+) -> AnyElement {
     let ent_toggle = entity.clone();
     let switch = div()
         .w(px(40.0))
@@ -1084,12 +1166,13 @@ fn setting_toggle_row(
         })
         .into_any_element();
 
-    setting_row(
+    setting_row_with_note(
         state,
         pal,
         anim,
         row_id,
         title,
+        note,
         description,
         has_divider,
         entity,
