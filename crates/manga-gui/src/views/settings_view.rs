@@ -483,13 +483,12 @@ fn render_koharu_align_section(
                     },
                 ),
             ),
-            setting_toggle_row_with_note(
+            setting_toggle_row(
                 state,
                 pal,
                 anim,
                 "manual_mode",
                 "手动模式",
-                Some("开启这个模式程序只做对齐不做自动蒙版"),
                 "开启这个模式程序只做对齐不做自动蒙版",
                 state.config.manual_mode,
                 false,
@@ -988,33 +987,6 @@ fn setting_row(
     entity: Entity<MangaRemakeApp>,
     control: AnyElement,
 ) -> AnyElement {
-    setting_row_with_note(
-        state,
-        pal,
-        anim,
-        row_id,
-        title,
-        None,
-        description,
-        has_divider,
-        entity,
-        control,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn setting_row_with_note(
-    state: &AppState,
-    pal: &ThemePalette,
-    anim: &UiAnimations,
-    row_id: &'static str,
-    title: &str,
-    note: Option<&str>,
-    description: &str,
-    has_divider: bool,
-    entity: Entity<MangaRemakeApp>,
-    control: AnyElement,
-) -> AnyElement {
     let tooltip_visual = if state.open_settings_dropdown.is_none() {
         anim.tooltip_visual(row_id)
     } else {
@@ -1060,15 +1032,7 @@ fn setting_row_with_note(
                             });
                         })
                         .child(title.to_string()),
-                )
-                .when_some(note.map(str::to_string), |el, note_text| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(pal.text_muted))
-                            .child(note_text),
-                    )
-                }),
+                ),
         )
         .child(div().flex_shrink_0().child(control))
         .when_some(tooltip_visual, move |el, opacity| {
@@ -1109,35 +1073,6 @@ fn setting_toggle_row(
     entity: Entity<MangaRemakeApp>,
     toggle: impl Fn(&mut MangaRemakeApp) + 'static,
 ) -> AnyElement {
-    setting_toggle_row_with_note(
-        state,
-        pal,
-        anim,
-        row_id,
-        title,
-        None,
-        description,
-        on,
-        has_divider,
-        entity,
-        toggle,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn setting_toggle_row_with_note(
-    state: &AppState,
-    pal: &ThemePalette,
-    anim: &UiAnimations,
-    row_id: &'static str,
-    title: &str,
-    note: Option<&str>,
-    description: &str,
-    on: bool,
-    has_divider: bool,
-    entity: Entity<MangaRemakeApp>,
-    toggle: impl Fn(&mut MangaRemakeApp) + 'static,
-) -> AnyElement {
     let ent_toggle = entity.clone();
     let switch = div()
         .w(px(40.0))
@@ -1166,13 +1101,12 @@ fn setting_toggle_row_with_note(
         })
         .into_any_element();
 
-    setting_row_with_note(
+    setting_row(
         state,
         pal,
         anim,
         row_id,
         title,
-        note,
         description,
         has_divider,
         entity,
