@@ -409,6 +409,32 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
         self.assertIs(parsed['roma'], True)
         self.assertNotIn('skipped', parsed)
 
+    def test_refine_sets_highest_matmul_precision_on_cpu_and_mps(self):
+        base = np.zeros((16, 16, 3), dtype=np.uint8)
+        top = np.zeros((16, 16, 3), dtype=np.uint8)
+        raw = [[], [], [], []]
+
+        class _CheckingRoma:
+            def to(self, _dev):
+                return self
+
+            def match(self, _a, _b):
+                return {
+                    'warp_AB': kl.torch.zeros((4, 4, 2), dtype=kl.torch.float32),
+                    'overlap_AB': kl.torch.zeros((4, 4), dtype=kl.torch.float32),
+                }
+
+        for dev in ('cpu', 'mps'):
+            prec_mock = mock.MagicMock()
+            with mock.patch.object(kl, '_resolve_device', return_value=dev), \
+                 mock.patch.object(kl, 'load_roma', return_value=_CheckingRoma()), \
+                 mock.patch.object(kl, '_set_roma_device'), \
+                 mock.patch.object(kl, '_release_cuda'), \
+                 mock.patch.object(kl, '_apply_roma_warp', return_value=top), \
+                 mock.patch.object(kl.torch, 'set_float32_matmul_precision', prec_mock):
+                kl.refine(base, top, raw, Path('.'), detector=None)
+            prec_mock.assert_called_with('highest')
+
 
 @unittest.skipUnless(hasattr(kl.cv2, 'findContours'), 'requires real OpenCV')
 class ComposeGeometryTests(unittest.TestCase):

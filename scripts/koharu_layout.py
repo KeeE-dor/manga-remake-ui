@@ -1277,7 +1277,7 @@ def refine(base,top,raw,root,detector=None):
         detector.move_to('cpu')
     model = None
     try:
-        if use_cuda:
+        if hasattr(torch, 'set_float32_matmul_precision'):
             torch.set_float32_matmul_precision("highest")
         def _run_match():
             nonlocal model
@@ -1403,7 +1403,7 @@ def serve(root,reader,writer):
                     torch.cuda.empty_cache()
             except Exception:
                 pass
-        elif detector.device not in ('cuda', 'mps'):
+        else:
             _release_cuda()
 
 if __name__=='__main__':
