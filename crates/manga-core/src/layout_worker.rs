@@ -150,8 +150,33 @@ fn bundled_python_candidates(app_root: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
+fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut path_components = path.components();
+        for prefix_comp in prefix.components() {
+            let Some(path_comp) = path_components.next() else {
+                return false;
+            };
+            let eq = path_comp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&prefix_comp.as_os_str().to_string_lossy());
+            if !eq {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(prefix)
+    }
+}
+
 fn is_bundled_python_in(python: &Path, app_root: &Path) -> bool {
-    python.starts_with(app_root.join("python")) || python.starts_with(app_root.join("venv"))
+    path_starts_with(python, &app_root.join("python"))
+        || path_starts_with(python, &app_root.join("venv"))
 }
 
 fn is_bundled_python(python: &Path) -> bool {
@@ -160,7 +185,7 @@ fn is_bundled_python(python: &Path) -> bool {
 
 /// Applies hermetic environment settings to a Python child process: ignores host user
 /// site-packages, forces UTF-8 everywhere, and (for the bundled portable runtime) strips
-/// Conda/venv variables and prepends bundled DLL directories to `PATH`.
+/// Conda/venv variables and isolates `PATH` to bundled DLL and Windows system directories.
 fn configure_python_command_with_root(cmd: &mut Command, python: &Path, app_root: Option<&Path>) {
     cmd.env("PYTHONNOUSERSITE", "1")
         .env("PYTHONUTF8", "1")
@@ -181,16 +206,18 @@ fn configure_python_command_with_root(cmd: &mut Command, python: &Path, app_root
         if lib_bin.is_dir() {
             dirs.push(lib_bin);
         }
+        let system_root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        dirs.push(system_root.join("System32"));
+        dirs.push(system_root);
         let mut path = OsString::new();
         for dir in &dirs {
             if !path.is_empty() {
                 path.push(";");
             }
             path.push(dir.as_os_str());
-        }
-        if let Some(existing) = std::env::var_os("PATH").filter(|v| !v.is_empty()) {
-            path.push(";");
-            path.push(existing);
         }
         cmd.env("PATH", path);
     }
@@ -209,31 +236,50 @@ fn collect_conda_env_candidates(base_dir: &Path, env_name: &str, out: &mut Vec<P
     }
 }
 
+fn macos_app_resources_dir(exe_dir: &Path) -> Option<PathBuf> {
+    if exe_dir.file_name().is_some_and(|n| n == "MacOS") {
+        if let Some(contents) = exe_dir
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|n| n == "Contents"))
+        {
+            return Some(contents.join("Resources"));
+        }
+    }
+    None
+}
+
+fn has_bundled_runtime_dir(root: &Path) -> bool {
+    root.join("python").is_dir() || root.join("venv").is_dir()
+}
+
+fn push_unique_dir(out: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !out.iter().any(|r| r == &dir) {
+        out.push(dir);
+    }
+}
+
 fn resolve_layout_script_from_roots(exe_dir: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
     let mut roots = Vec::new();
+    let mut portable_locked = false;
     if let Some(exe_dir) = exe_dir {
         // Prefer standard macOS .app bundle location: Contents/MacOS -> Contents/Resources
-        if exe_dir.file_name().is_some_and(|n| n == "MacOS") {
-            if let Some(contents) = exe_dir.parent().filter(|p| {
-                p.file_name().is_some_and(|n| n == "Contents")
-            }) {
-                roots.push(contents.join("Resources"));
-            }
+        if let Some(res_dir) = macos_app_resources_dir(exe_dir) {
+            portable_locked |= has_bundled_runtime_dir(&res_dir);
+            roots.push(res_dir);
         }
-        roots.push(exe_dir.to_path_buf());
-        for ancestor in exe_dir.ancestors().skip(1).take(4) {
-            if !roots.iter().any(|r| r == ancestor) {
-                roots.push(ancestor.to_path_buf());
+        portable_locked |= has_bundled_runtime_dir(exe_dir);
+        push_unique_dir(&mut roots, exe_dir.to_path_buf());
+        if !portable_locked {
+            for ancestor in exe_dir.ancestors().skip(1).take(4) {
+                push_unique_dir(&mut roots, ancestor.to_path_buf());
             }
         }
     }
-    if let Some(cwd) = cwd {
-        if !roots.iter().any(|r| r == cwd) {
-            roots.push(cwd.to_path_buf());
-        }
-        for ancestor in cwd.ancestors().skip(1).take(4) {
-            if !roots.iter().any(|r| r == ancestor) {
-                roots.push(ancestor.to_path_buf());
+    if !portable_locked {
+        if let Some(cwd) = cwd {
+            push_unique_dir(&mut roots, cwd.to_path_buf());
+            for ancestor in cwd.ancestors().skip(1).take(4) {
+                push_unique_dir(&mut roots, ancestor.to_path_buf());
             }
         }
     }
@@ -1195,16 +1241,28 @@ mod tests {
         {
             let path = get("PATH")
                 .flatten()
-                .expect("bundled runtime must prepend PATH")
+                .expect("bundled runtime must isolate PATH")
                 .to_string_lossy()
-                .to_lowercase();
-            assert!(
-                path.starts_with(&py_dir.to_string_lossy().to_lowercase()),
-                "bundled python dir must be first in PATH: {path}"
-            );
-            assert!(path.contains(&py_dir.join("Scripts").to_string_lossy().to_lowercase()));
-            assert!(
-                path.contains(&py_dir.join("Library").join("bin").to_string_lossy().to_lowercase())
+                .into_owned();
+            let entries: Vec<String> = path.split(';').map(|s| s.to_lowercase()).collect();
+            let sys_root = std::env::var_os("SystemRoot")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+            let expected = vec![
+                py_dir.to_string_lossy().to_lowercase(),
+                py_dir.join("Scripts").to_string_lossy().to_lowercase(),
+                py_dir
+                    .join("Library")
+                    .join("bin")
+                    .to_string_lossy()
+                    .to_lowercase(),
+                sys_root.join("System32").to_string_lossy().to_lowercase(),
+                sys_root.to_string_lossy().to_lowercase(),
+            ];
+            assert_eq!(
+                entries, expected,
+                "bundled runtime PATH must contain only bundled and Windows system dirs: {path}"
             );
         }
         let _ = std::fs::remove_dir_all(&root);
@@ -1268,5 +1326,68 @@ mod tests {
             "bundled runtime must be the only candidate (no Conda/PATH fallback)"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_bundled_python_matches_case_insensitively_on_windows() {
+        let app_root = Path::new(r"D:\Manga\manga-remake-ui");
+        assert!(super::is_bundled_python_in(
+            Path::new(r"d:\manga\MANGA-REMAKE-UI\python\python.exe"),
+            app_root
+        ));
+        assert!(super::is_bundled_python_in(
+            Path::new(r"D:/manga/manga-remake-ui/VENV/Scripts/python.exe"),
+            app_root
+        ));
+        assert!(!super::is_bundled_python_in(
+            Path::new(r"d:\other\python\python.exe"),
+            app_root
+        ));
+    }
+
+    #[test]
+    fn portable_runtime_does_not_leak_script_lookup_to_ancestors_or_cwd() {
+        let base = std::env::temp_dir().join(format!(
+            "manga_portable_script_lock_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let app_root = base.join("release");
+        let cwd_dir = base.join("external_cwd");
+        let ancestor_script = base.join("scripts/koharu_layout.py");
+        let cwd_script = cwd_dir.join("scripts/koharu_layout.py");
+        let local_script = app_root.join("scripts/koharu_layout.py");
+        std::fs::create_dir_all(app_root.join("python")).unwrap();
+        std::fs::create_dir_all(ancestor_script.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(cwd_script.parent().unwrap()).unwrap();
+        std::fs::write(&ancestor_script, "# ancestor").unwrap();
+        std::fs::write(&cwd_script, "# cwd").unwrap();
+
+        // Locked portable package without its own script must fail rather than leak external scripts.
+        assert_eq!(
+            super::resolve_layout_script_from_roots(Some(&app_root), Some(&cwd_dir)),
+            None
+        );
+
+        // Once the portable package has its own script, it resolves that local file.
+        std::fs::create_dir_all(local_script.parent().unwrap()).unwrap();
+        std::fs::write(&local_script, "# local").unwrap();
+        let expected = local_script.canonicalize().unwrap_or(local_script);
+        assert_eq!(
+            super::resolve_layout_script_from_roots(Some(&app_root), Some(&cwd_dir)),
+            Some(expected)
+        );
+
+        // Dev mode (no bundled python/venv dir) still falls back to ancestor scripts.
+        std::fs::remove_dir_all(app_root.join("python")).unwrap();
+        std::fs::remove_file(app_root.join("scripts/koharu_layout.py")).unwrap();
+        let expected_ancestor = ancestor_script.canonicalize().unwrap_or(ancestor_script);
+        assert_eq!(
+            super::resolve_layout_script_from_roots(Some(&app_root), Some(&cwd_dir)),
+            Some(expected_ancestor)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

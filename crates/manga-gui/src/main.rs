@@ -48,9 +48,16 @@ fn init_logging(is_cli: bool) -> Option<manga_core::logging::LogGuard> {
 }
 
 fn main() {
-    let is_cli = std::env::args_os().any(|v| v == "--check-models");
+    let is_version = std::env::args_os().any(|v| v == "--version");
+    let is_check_models = std::env::args_os().any(|v| v == "--check-models");
+    let is_cli = is_version || is_check_models;
     let _log_guard = init_logging(is_cli);
-    if is_cli {
+    if is_version {
+        println!("manga-remake-ui {}", env!("CARGO_PKG_VERSION"));
+        manga_core::logging::flush_now();
+        return;
+    }
+    if is_check_models {
         if let Err(e) = check_models(
             std::env::args_os().any(|v| v == "--directml" || v == "--coreml" || v == "--gpu"),
         ) {

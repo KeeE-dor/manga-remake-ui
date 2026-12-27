@@ -52,6 +52,31 @@ function Invoke-NativeRaw {
     }
 }
 
+function Format-WindowsArg {
+    param([AllowEmptyString()][string]$Arg)
+    if ($Arg.Length -eq 0) { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $backslashes = 0
+    foreach ($ch in $Arg.ToCharArray()) {
+        if ($ch -eq '\') {
+            $backslashes++
+        } elseif ($ch -eq '"') {
+            if ($backslashes -gt 0) { [void]$sb.Append('\', $backslashes * 2) }
+            [void]$sb.Append('\"')
+            $backslashes = 0
+        } else {
+            if ($backslashes -gt 0) { [void]$sb.Append('\', $backslashes) }
+            [void]$sb.Append($ch)
+            $backslashes = 0
+        }
+    }
+    if ($backslashes -gt 0) { [void]$sb.Append('\', $backslashes * 2) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
 function Invoke-SandboxedProcess {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -64,11 +89,7 @@ function Invoke-SandboxedProcess {
     $psi.FileName = $FilePath
     $quoted = @()
     foreach ($arg in $Arguments) {
-        if ($arg -match '[\s"]') {
-            $quoted += ('"' + ($arg -replace '"', '\"') + '"')
-        } else {
-            $quoted += $arg
-        }
+        $quoted += (Format-WindowsArg -Arg $arg)
     }
     $psi.Arguments = ($quoted -join ' ')
     $psi.WorkingDirectory = $WorkingDirectory
@@ -115,11 +136,26 @@ function Invoke-SandboxedProcess {
 }
 
 function Assert-NoFilesInDir {
-    param([Parameter(Mandatory = $true)][string]$Dir, [Parameter(Mandatory = $true)][string]$Label)
+    param(
+        [Parameter(Mandatory = $true)][string]$Dir,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [string[]]$AllowedRelativePrefixes = @()
+    )
     if (-not (Test-Path -LiteralPath $Dir)) { return }
+    $baseDir = [IO.Path]::GetFullPath($Dir).TrimEnd('\', '/')
     $files = @(Get-ChildItem -LiteralPath $Dir -Recurse -Force -File -ErrorAction SilentlyContinue)
-    if ($files.Count -gt 0) {
-        throw "$Label 目录出现非预期写入（应为空）：$($files[0].FullName)"
+    foreach ($f in $files) {
+        $rel = $f.FullName.Substring($baseDir.Length).TrimStart('\', '/')
+        $allowed = $false
+        foreach ($prefix in $AllowedRelativePrefixes) {
+            if ($rel.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $allowed = $true
+                break
+            }
+        }
+        if (-not $allowed) {
+            throw "$Label 目录出现非预期写入（应为空）：$($f.FullName)"
+        }
     }
 }
 
@@ -312,7 +348,7 @@ if (-not $SkipPython) {
     if (-not (Test-Path -LiteralPath (Join-Path $destPython "PORTABLE_MANIFEST.json") -PathType Leaf)) {
         throw "发布目录缺少 python\PORTABLE_MANIFEST.json"
     }
-    $HashLines.Add("python/  # 详见 python/PORTABLE_MANIFEST.json 清单")
+    $HashLines.Add("# python/ 详见 python/PORTABLE_MANIFEST.json 清单")
 }
 
 $SumsPath = Join-Path $DistRoot "SHA256SUMS.txt"
@@ -339,9 +375,19 @@ try {
         if ($uiRes.ExitCode -ne 0) {
             throw "Packaged model smoke test failed: $($uiRes.ExitCode)"
         }
-        if (-not (Test-Path -LiteralPath (Join-Path $DistRoot "logs\app.log") -PathType Leaf)) {
-            throw "沙箱验收未在便携根目录生成 logs\app.log"
+    } else {
+        Write-Host "[package] 沙箱验收: manga-remake-ui.exe --version"
+        $uiRes = Invoke-SandboxedProcess -FilePath (Join-Path $DistRoot "manga-remake-ui.exe") `
+            -Arguments @('--version') `
+            -WorkingDirectory $DistRoot -DecoyRoot $SandboxRoot -TimeoutSeconds 60
+        if ($uiRes.StdOut) { Write-Host $uiRes.StdOut.TrimEnd() }
+        if ($uiRes.StdErr) { Write-Host $uiRes.StdErr.TrimEnd() }
+        if ($uiRes.ExitCode -ne 0) {
+            throw "Packaged executable --version smoke test failed: $($uiRes.ExitCode)"
         }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $DistRoot "logs\app.log") -PathType Leaf)) {
+        throw "沙箱验收未在便携根目录生成 logs\app.log"
     }
     if (-not $SkipPython) {
         Write-Host "[package] 沙箱验收: python\python.exe scripts\koharu_layout.py --check-deps"
@@ -356,7 +402,19 @@ try {
     }
     Assert-NoFilesInDir -Dir $decoyAppData -Label "APPDATA"
     Assert-NoFilesInDir -Dir $decoyLocal -Label "LOCALAPPDATA"
-    Write-Host "[package] 沙箱验收通过：零 AppData 写入（APPDATA / LOCALAPPDATA 均为空）。"
+    # Direct3D 12 / GPU drivers write OS shader caches under %USERPROFILE%\AppData\Local; allow only those OS paths.
+    Assert-NoFilesInDir -Dir $decoyProfile -Label "USERPROFILE" -AllowedRelativePrefixes @(
+        'appdata\local\D3DSCache\',
+        'appdata\local\NVIDIA\',
+        'appdata\local\AMD\DxCache\',
+        'appdata\local\Intel\ShaderCache\'
+    )
+    Write-Host "[package] 沙箱验收通过：零应用数据写入（APPDATA / LOCALAPPDATA 为空，USERPROFILE 仅允许系统 GPU 着色器缓存）。"
+    $distLogsDir = Join-Path $DistRoot "logs"
+    if (Test-Path -LiteralPath $distLogsDir) {
+        Get-ChildItem -LiteralPath $distLogsDir -Force -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-PathForce -Path $_.FullName }
+    }
 } finally {
     Remove-PathForce -Path $SandboxRoot
 }
@@ -375,6 +433,9 @@ try {
         Move-Item -LiteralPath $Backup -Destination $Release
     }
     throw
+}
+if (Test-Path -LiteralPath $Backup) {
+    Remove-PathForce -Path $Backup
 }
 
 if ($Archive -ne 'none') {
@@ -398,7 +459,7 @@ if ($Archive -ne 'none') {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [System.IO.Compression.ZipFile]::CreateFromDirectory(
             $Release, $archivePath,
-            [System.IO.Compression.CompressionLevel]::Optimal, $false)
+            [System.IO.Compression.CompressionLevel]::Optimal, $true)
     }
     Write-Host "[package] 压缩包已生成: $archivePath"
 }

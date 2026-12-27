@@ -43,7 +43,7 @@ The application links against open-source Rust crates (resolved in `Cargo.lock`)
 | **ndarray / nalgebra** | MIT / Apache-2.0 | Tensor and linear algebra operations |
 | **rayon** | MIT / Apache-2.0 | Parallel CPU processing |
 | **serde / serde_json** | MIT / Apache-2.0 | Configuration and project serialization |
-| **thiserror / sha2 / rfd / flume / directories / pathfinding** | MIT / Apache-2.0 | Error handling, SHA-256 verification, native file dialogs, channels, OS paths, and graph matching |
+| **thiserror / sha2 / rfd / flume / pathfinding** | MIT / Apache-2.0 | Error handling, SHA-256 verification, native file dialogs, channels, and graph matching |
 
 ---
 

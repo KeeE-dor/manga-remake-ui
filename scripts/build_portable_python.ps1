@@ -55,6 +55,31 @@ function Invoke-NativeRaw {
     }
 }
 
+function Format-WindowsArg {
+    param([AllowEmptyString()][string]$Arg)
+    if ($Arg.Length -eq 0) { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $backslashes = 0
+    foreach ($ch in $Arg.ToCharArray()) {
+        if ($ch -eq '\') {
+            $backslashes++
+        } elseif ($ch -eq '"') {
+            if ($backslashes -gt 0) { [void]$sb.Append('\', $backslashes * 2) }
+            [void]$sb.Append('\"')
+            $backslashes = 0
+        } else {
+            if ($backslashes -gt 0) { [void]$sb.Append('\', $backslashes) }
+            [void]$sb.Append($ch)
+            $backslashes = 0
+        }
+    }
+    if ($backslashes -gt 0) { [void]$sb.Append('\', $backslashes * 2) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
 function Invoke-IsolatedPython {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -66,11 +91,7 @@ function Invoke-IsolatedPython {
     $psi.FileName = $FilePath
     $quoted = @()
     foreach ($arg in $Arguments) {
-        if ($arg -match '[\s"]') {
-            $quoted += ('"' + ($arg -replace '"', '\"') + '"')
-        } else {
-            $quoted += $arg
-        }
+        $quoted += (Format-WindowsArg -Arg $arg)
     }
     $psi.Arguments = ($quoted -join ' ')
     $psi.WorkingDirectory = $WorkingDirectory
@@ -128,18 +149,24 @@ function Invoke-IsolatedPython {
 if (-not (Test-Path -LiteralPath $RequirementsPath -PathType Leaf)) {
     throw "缺少依赖清单: $RequirementsPath"
 }
+$RequirementsSha256 = (Get-FileHash -LiteralPath $RequirementsPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
 if ((Test-Path -LiteralPath $TargetDir) -and -not $Rebuild) {
     $cachedPy = Join-Path $TargetDir "python.exe"
     $cachedManifest = Join-Path $TargetDir $ManifestName
     if ((Test-Path -LiteralPath $cachedPy -PathType Leaf) -and (Test-Path -LiteralPath $cachedManifest -PathType Leaf)) {
         $manifest = Get-Content -LiteralPath $cachedManifest -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($manifest.backend -eq $Backend) {
-            Write-Host "[portable-python] 命中缓存: $TargetDir (backend=$Backend)"
+        if ($manifest.backend -ne $Backend) {
+            throw "缓存目录 $TargetDir 的 backend ($($manifest.backend)) 与请求 ($Backend) 不一致；请使用 -Rebuild 或不同 -TargetDir"
+        }
+        $cachedPyVer = [string]$manifest.python_version
+        $cachedReqHash = [string]$manifest.requirements_sha256
+        if ($cachedPyVer -eq $PythonVersion -and $cachedReqHash -eq $RequirementsSha256) {
+            Write-Host "[portable-python] 命中缓存: $TargetDir (backend=$Backend, python=$PythonVersion, requirements=$RequirementsSha256)"
             $global:LASTEXITCODE = 0
             return
         }
-        throw "缓存目录 $TargetDir 的 backend ($($manifest.backend)) 与请求 ($Backend) 不一致；请使用 -Rebuild 或不同 -TargetDir"
+        Write-Host "[portable-python] 缓存已过期，将自动重建（python_version: '$cachedPyVer' -> '$PythonVersion'，requirements_sha256: '$cachedReqHash' -> '$RequirementsSha256'）"
     }
 }
 
@@ -244,10 +271,11 @@ try {
         throw "uv pip freeze 失败，退出码: $($script:LastNativeExitCode)"
     }
     $manifest = [ordered]@{
-        python_version = $PythonVersion
-        backend        = $Backend
-        built_at_utc   = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-        packages       = @($freezeLines)
+        python_version      = $PythonVersion
+        backend             = $Backend
+        requirements_sha256 = $RequirementsSha256
+        built_at_utc        = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        packages            = @($freezeLines)
     }
     $manifestJson = $manifest | ConvertTo-Json -Depth 4
     [IO.File]::WriteAllText((Join-Path $StagePy $ManifestName), $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
