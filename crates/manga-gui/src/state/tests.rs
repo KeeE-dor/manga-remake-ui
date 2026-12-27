@@ -4523,7 +4523,9 @@
         ));
         st.resolve_unsaved_prompt_save();
         assert!(st.unsaved_prompt.is_none());
-        assert_eq!(st.quit_intent, Some(QuitIntent::SaveThenQuit));
+        // With failed snapshots present the button only submits a save; no auto-quit intent.
+        assert_eq!(st.quit_intent, None);
+        assert!(st.status_message.contains("不会自动退出"));
         assert!(!st.tick_quit_intent());
 
         let started = std::time::Instant::now();
@@ -4534,16 +4536,8 @@
         assert_eq!(st.editor_save_in_flight, 0);
         assert!(!st.has_unsaved_editor_edits());
         assert!(st.has_failed_save_snapshots());
-
-        // Current page saved fine, but the older failed snapshot still blocks quit.
-        assert!(!st.tick_quit_intent());
         assert!(!st.quit_confirmed);
-        assert!(st
-            .error_message
-            .as_deref()
-            .unwrap_or("")
-            .contains("保存失败"));
-        assert!(st.status_message.contains("保存失败"));
+        assert!(!st.tick_quit_intent());
 
         // Re-requesting quit and choosing save again refuses to close and keeps the prompt.
         assert!(!st.begin_quit_request());
@@ -4566,5 +4560,61 @@
         assert!(st.tick_quit_intent());
         assert!(st.quit_confirmed);
         assert!(st.runtime.editor_pending_saves.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_save_current_only_with_single_failed_current_page_does_not_quit() {
+        let tmp = std::env::temp_dir().join(format!(
+            "manga-gui-save-only-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let mut st = make_test_state();
+        st.config.match_to_dir = tmp.clone();
+        let mut raw = guard_test_page("raw", "01");
+        raw.path = tmp.join("01.png");
+        st.preview = Some(guard_test_preview(0, raw));
+        assert!(st.editor_begin_stroke(BrushStrokeMode::RevealTop, 2.0, 2.0).0);
+        let raw_page = st
+            .preview
+            .as_ref()
+            .unwrap()
+            .editor
+            .as_ref()
+            .unwrap()
+            .raw_page
+            .clone();
+        let current_mrp = resolve_existing_project_path(&tmp, &raw_page);
+        st.runtime
+            .editor_pending_saves
+            .lock()
+            .unwrap()
+            .insert(current_mrp, guard_test_failed_snapshot());
+        assert!(st.has_failed_save_snapshots());
+
+        assert!(!st.begin_quit_request());
+        st.resolve_unsaved_prompt_save();
+        assert!(st.unsaved_prompt.is_none());
+        // Even when the only failure is this page (soon overwritten by a successful resave),
+        // "save current only" must not arm quit.
+        assert_eq!(st.quit_intent, None);
+        let started = std::time::Instant::now();
+        while st.editor_save_in_flight > 0 && started.elapsed().as_secs() < 10 {
+            st.poll_channels();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(st.editor_save_in_flight, 0);
+        assert!(!st.has_unsaved_editor_edits());
+        assert!(!st.has_failed_save_snapshots());
+        assert!(!st.tick_quit_intent());
+        assert!(!st.quit_confirmed);
+
+        // The window stays open; a separate explicit quit request still works.
+        assert!(st.begin_quit_request());
         let _ = fs::remove_dir_all(&tmp);
     }

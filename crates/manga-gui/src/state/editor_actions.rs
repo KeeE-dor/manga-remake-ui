@@ -180,10 +180,11 @@ impl AppState {
         let Some(prompt) = self.unsaved_prompt.clone() else {
             return;
         };
+        // Capture before submitting: submitting a save for the current page replaces any
+        // failed snapshot keyed by the same .mrp path.
+        let had_failed_snapshots = self.has_failed_save_snapshots();
         if !self.has_unsaved_editor_edits() {
-            if matches!(prompt.action, PendingUnsavedAction::Quit)
-                && self.has_failed_save_snapshots()
-            {
+            if matches!(prompt.action, PendingUnsavedAction::Quit) && had_failed_snapshots {
                 let msg = "存在保存失败的页面，无法通过「保存并退出」关闭；请选择「放弃修改并退出」或先处理失败页面".to_string();
                 self.set_unsaved_prompt_error(msg);
                 return;
@@ -197,12 +198,13 @@ impl AppState {
                 let action_name = prompt.action.log_name();
                 match prompt.action {
                     PendingUnsavedAction::Quit => {
-                        self.quit_intent = Some(QuitIntent::SaveThenQuit);
-                        self.status_message = if self.has_failed_save_snapshots() {
-                            "正在保存当前页；存在保存失败的页面，完成后不会自动退出".into()
+                        if had_failed_snapshots {
+                            // "仅保存当前页" only submits the save; never arm auto-quit.
+                            self.status_message = "正在保存当前页，完成后不会自动退出".into();
                         } else {
-                            "正在保存当前编辑，完成后自动退出...".into()
-                        };
+                            self.quit_intent = Some(QuitIntent::SaveThenQuit);
+                            self.status_message = "正在保存当前编辑，完成后自动退出...".into();
+                        }
                     }
                     PendingUnsavedAction::ChangeFolder { raw, folder } => {
                         self.pending_folder_switch = Some((raw, folder));
