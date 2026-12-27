@@ -3199,6 +3199,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -3215,6 +3216,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

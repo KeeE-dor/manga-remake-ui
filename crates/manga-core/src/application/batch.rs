@@ -428,9 +428,17 @@ pub fn execute_resumable_batch<F>(
 where
     F: FnMut(&PagePlan, &RunContext) -> Result<(Vec<PathBuf>, Vec<StageReport>), EngineError>,
 {
+    let batch_start = Instant::now();
     let existing = persisted_path.and_then(|p| load_persisted_job_record(p).ok().flatten());
     let split = filter_pages_for_resume(plan, existing.as_ref());
     let skipped_count = split.skipped_verified.len();
+    tracing::info!(
+        job_id = %plan.job_id,
+        skipped = skipped_count,
+        to_run = split.to_run.len(),
+        total = plan.pages.len(),
+        "batch_started"
+    );
 
     let expected_sig = compute_algorithm_signature(&plan.config_snapshot, &plan.resolved_models);
     let expected_cfg_fp = compute_config_fingerprint(&plan.config_snapshot);
@@ -506,7 +514,7 @@ where
                 if let Some(p) = persisted_path {
                     if let Err(e) = save_persisted_job_record(p, &record) {
                         let warn = format!("保存断点记录失败: {e}");
-                        eprintln!("[batch] {warn} ({})", p.display());
+                        tracing::warn!(path = %p.display(), err = %e, "batch_checkpoint_save_failed");
                         ctx.record_diagnostic(warn.clone());
                         outcome.message = Some(warn);
                     }
@@ -549,7 +557,7 @@ where
                 if let Some(p) = persisted_path {
                     if let Err(save_err) = save_persisted_job_record(p, &record) {
                         let warn = format!("保存断点记录失败: {save_err}");
-                        eprintln!("[batch] {warn} ({})", p.display());
+                        tracing::warn!(path = %p.display(), err = %save_err, "batch_checkpoint_save_failed");
                         ctx.record_diagnostic(warn.clone());
                         outcome.message = Some(match outcome.message {
                             Some(m) => format!("{m}; {warn}"),
@@ -576,6 +584,15 @@ where
     } else {
         BatchLifecycleState::Completed
     };
+
+    tracing::info!(
+        job_id = %plan.job_id,
+        final_state = ?final_state,
+        executed = executed_count,
+        skipped = skipped_count,
+        elapsed_ms = batch_start.elapsed().as_millis() as u64,
+        "batch_finished"
+    );
 
     BatchExecutionReport {
         final_state,

@@ -399,6 +399,7 @@ pub fn probe_capabilities_with_manager(
     prefer_gpu: bool,
     run_smoke_probe: bool,
 ) -> CapabilityRegistry {
+    let t0 = std::time::Instant::now();
     let resnet_desc = matcher_resnet50_descriptor();
 
     let capabilities = vec![
@@ -447,6 +448,25 @@ pub fn probe_capabilities_with_manager(
             PipelineStage::Export,
         ),
     ];
+
+    let mut available_count = 0usize;
+    let mut unavailable_count = 0usize;
+    for cap in &capabilities {
+        if let CapabilityStatus::Unavailable { reason } = &cap.status {
+            unavailable_count += 1;
+            tracing::warn!(capability = %cap.id, reason = %reason, "capability_unavailable");
+        } else {
+            available_count += 1;
+        }
+    }
+    tracing::info!(
+        available = available_count,
+        unavailable = unavailable_count,
+        prefer_gpu,
+        run_smoke_probe,
+        elapsed_ms = t0.elapsed().as_millis() as u64,
+        "capabilities_probed"
+    );
 
     CapabilityRegistry::new(capabilities)
 }

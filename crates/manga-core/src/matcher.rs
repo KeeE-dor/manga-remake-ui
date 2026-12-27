@@ -327,6 +327,7 @@ impl FeatureExtractor for ResNet50FeatureExtractor {
             return Ok(Vec::new());
         }
 
+        let t0 = std::time::Instant::now();
         let ort_session_arc = {
             let guard = self.managed_session.lock().map_err(|e| {
                 EngineError::new(
@@ -366,6 +367,14 @@ impl FeatureExtractor for ResNet50FeatureExtractor {
                 EngineError::from(e)
             }
         })?;
+
+        tracing::info!(
+            model = self.id(),
+            total = pages.len(),
+            batch_size = self.batch_size,
+            elapsed_ms = t0.elapsed().as_millis() as u64,
+            "matcher_features_extracted"
+        );
 
         Ok(pages
             .iter()
@@ -800,6 +809,26 @@ fn top_k_candidates(
 /// Layers 3 & 4: Assign matches respecting manual locks, threshold gating, virtual unmatched slots,
 /// and review policy (Top-K candidates, second-best gap, status, and human-readable reasons).
 pub fn assign_matches(
+    raw_pages: &[PageRef],
+    candidate_pages: &[PageRef],
+    sim_matrix: &[Vec<Option<f32>>],
+    options: &AssignmentOptions,
+) -> Vec<MatchDecision> {
+    let t0 = std::time::Instant::now();
+    let decisions = assign_matches_inner(raw_pages, candidate_pages, sim_matrix, options);
+    let matched = decisions.iter().filter(|d| d.matched_page.is_some()).count();
+    tracing::info!(
+        strategy = ?options.strategy,
+        total = raw_pages.len(),
+        candidates = candidate_pages.len(),
+        matched,
+        elapsed_ms = t0.elapsed().as_millis() as u64,
+        "matches_assigned"
+    );
+    decisions
+}
+
+fn assign_matches_inner(
     raw_pages: &[PageRef],
     candidate_pages: &[PageRef],
     sim_matrix: &[Vec<Option<f32>>],

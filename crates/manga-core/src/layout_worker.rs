@@ -43,6 +43,49 @@ fn format_stderr_tail(tail: &StderrTail, max_lines: usize) -> String {
     lines.join("\n")
 }
 
+const KHL_LOG_PREFIX: &str = "@KHL_LOG ";
+
+fn emit_python_structured_log(level: &str, event: &str, fields: &str) {
+    match level {
+        "error" => tracing::error!(target: "manga_core::koharu_py", event = %event, fields = %fields, "koharu_py"),
+        "warn" | "warning" => tracing::warn!(target: "manga_core::koharu_py", event = %event, fields = %fields, "koharu_py"),
+        "debug" => tracing::debug!(target: "manga_core::koharu_py", event = %event, fields = %fields, "koharu_py"),
+        "trace" => tracing::trace!(target: "manga_core::koharu_py", event = %event, fields = %fields, "koharu_py"),
+        _ => tracing::info!(target: "manga_core::koharu_py", event = %event, fields = %fields, "koharu_py"),
+    }
+}
+
+fn forward_python_stderr_line(line: &str, tail: &StderrTail) {
+    if let Some(json_str) = line.strip_prefix(KHL_LOG_PREFIX) {
+        if let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(json_str) {
+            let level = map
+                .remove("level")
+                .and_then(|v| v.as_str().map(str::to_ascii_lowercase))
+                .unwrap_or_else(|| "info".to_string());
+            let event = map
+                .remove("event")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "py_event".to_string());
+            let fields = serde_json::Value::Object(map).to_string();
+            emit_python_structured_log(&level, &event, &fields);
+            return;
+        }
+        tracing::debug!(target: "manga_core::koharu_py", raw = %line, "unparsed_khl_log");
+        return;
+    }
+
+    push_stderr_line(tail, line.to_string());
+    let is_warn = line.contains("Traceback")
+        || line.contains("Error")
+        || line.contains("Exception")
+        || line.contains("Warning");
+    if is_warn {
+        tracing::warn!(target: "manga_core::koharu_py", stderr = %line, "python_stderr");
+    } else {
+        tracing::debug!(target: "manga_core::koharu_py", stderr = %line, "python_stderr");
+    }
+}
+
 fn with_stderr_context(err: io::Error, tail: &StderrTail) -> io::Error {
     let snippet = format_stderr_tail(tail, STDERR_ERROR_LINES);
     if snippet.is_empty() {
@@ -70,6 +113,7 @@ pub struct Worker {
 }
 impl Worker {
     fn shutdown(&mut self) {
+        tracing::debug!(use_gpu = self.use_gpu, "koharu_worker_shutdown");
         drop(self.req_tx.take());
         drop(self.resp_rx.take());
         let _ = self.child.kill();
@@ -397,10 +441,16 @@ pub fn check_environment_health() -> Result<PathBuf, String> {
 
 fn select_python_interpreter(candidates: Vec<PathBuf>, script: &Path) -> io::Result<PathBuf> {
     let start = Instant::now();
+    let total = candidates.len();
     let mut last_err = None;
     for candidate in candidates {
         let remaining = HEALTH_CHECK_TIMEOUT.saturating_sub(start.elapsed());
         if remaining.is_zero() {
+            tracing::warn!(
+                candidates = total,
+                timeout_s = HEALTH_CHECK_TIMEOUT.as_secs(),
+                "python_interpreter_selection_timeout"
+            );
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
@@ -411,10 +461,25 @@ fn select_python_interpreter(candidates: Vec<PathBuf>, script: &Path) -> io::Res
         }
         let budget = remaining.min(PREFLIGHT_TIMEOUT);
         match preflight_python_dependencies_with_timeout(&candidate, script, budget) {
-            Ok(()) => return Ok(candidate),
-            Err(err) => last_err = Some(err),
+            Ok(()) => {
+                tracing::info!(
+                    python = %candidate.display(),
+                    elapsed_ms = start.elapsed().as_millis() as u64,
+                    "python_interpreter_selected"
+                );
+                return Ok(candidate);
+            }
+            Err(err) => {
+                tracing::debug!(
+                    python = %candidate.display(),
+                    error = %err,
+                    "python_candidate_preflight_failed"
+                );
+                last_err = Some(err);
+            }
         }
     }
+    tracing::warn!(candidates = total, "python_interpreter_not_found");
     Err(last_err.unwrap_or_else(|| io::Error::other("未找到通过依赖预检的 Python 解释器")))
 }
 
@@ -505,11 +570,17 @@ impl Worker {
                 .name("koharu-stderr".into())
                 .spawn(move || {
                     for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                        push_stderr_line(&tail_clone, line);
+                        forward_python_stderr_line(&line, &tail_clone);
                     }
                 })
                 .ok()
         });
+        tracing::info!(
+            python = %python.display(),
+            use_gpu,
+            weights = %weights.display(),
+            "koharu_worker_started"
+        );
         let mut input = child
             .stdin
             .take()
@@ -602,6 +673,7 @@ impl Worker {
             roma,
         };
         if let Err(_e) = req_tx.send(req) {
+            tracing::error!("koharu_worker_broken_pipe");
             self.shutdown();
             return Err(with_stderr_context(
                 io::Error::new(io::ErrorKind::BrokenPipe, "模型进程已退出"),
@@ -611,6 +683,10 @@ impl Worker {
         let start = Instant::now();
         loop {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                tracing::warn!(
+                    elapsed_ms = start.elapsed().as_millis() as u64,
+                    "koharu_inference_cancelled"
+                );
                 self.shutdown();
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
@@ -618,6 +694,10 @@ impl Worker {
                 ));
             }
             if start.elapsed() >= INFERENCE_TIMEOUT {
+                tracing::warn!(
+                    timeout_s = INFERENCE_TIMEOUT.as_secs(),
+                    "koharu_inference_timeout"
+                );
                 self.shutdown();
                 return Err(with_stderr_context(
                     io::Error::new(
@@ -634,11 +714,13 @@ impl Worker {
             match wait_res {
                 Ok(Ok(det)) => return Ok(det),
                 Ok(Err(e)) => {
+                    tracing::error!(error = %e, "koharu_inference_io_error");
                     self.shutdown();
                     return Err(with_stderr_context(e, &self.stderr_tail));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    tracing::error!("koharu_worker_unexpected_eof");
                     self.shutdown();
                     return Err(with_stderr_context(
                         io::Error::new(io::ErrorKind::UnexpectedEof, "模型进程意外退出"),
@@ -775,5 +857,26 @@ mod tests {
             &GrayImage::new(4, 4),
         )
         .is_ok());
+    }
+
+    #[test]
+    fn forward_python_stderr_parses_khl_log_without_polluting_tail() {
+        let tail: StderrTail = Arc::new(Mutex::new(VecDeque::new()));
+        super::forward_python_stderr_line(
+            r#"@KHL_LOG {"level":"info","event":"page_done","w":800,"h":1200}"#,
+            &tail,
+        );
+        super::forward_python_stderr_line(
+            r#"@KHL_LOG {"level":"warn","event":"roma_oom_downgrade","device":"cuda"}"#,
+            &tail,
+        );
+        assert!(tail.lock().unwrap().is_empty());
+
+        super::forward_python_stderr_line("Traceback (most recent call last):", &tail);
+        super::forward_python_stderr_line("ValueError: bad input", &tail);
+        assert_eq!(tail.lock().unwrap().len(), 2);
+        let snippet = format_stderr_tail(&tail, 4);
+        assert!(snippet.contains("Traceback"));
+        assert!(snippet.contains("ValueError: bad input"));
     }
 }

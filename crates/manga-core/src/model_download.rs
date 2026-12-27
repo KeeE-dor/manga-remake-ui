@@ -241,6 +241,8 @@ pub fn download_model_verified(filename: &str, dest_dir: &Path) -> Result<PathBu
     let dest = dest_dir.join(filename);
     let mut last_err = String::new();
     let mut attempted_parts: Vec<PathBuf> = Vec::new();
+    let t0 = std::time::Instant::now();
+    tracing::info!(model = filename, mirrors = urls.len(), "model_download_start");
 
     for url in &urls {
         let part_path = part_path_for_url(dest_dir, filename, url);
@@ -256,32 +258,61 @@ pub fn download_model_verified(filename: &str, dest_dir: &Path) -> Result<PathBu
                             let _ = std::fs::remove_file(stale);
                         }
                     }
+                    tracing::info!(
+                        model = filename,
+                        url = %url,
+                        elapsed_ms = t0.elapsed().as_millis() as u64,
+                        "model_download_verified"
+                    );
                     return Ok(dest);
                 }
                 Ok(actual_sha) => {
                     last_err = format!(
                         "{filename} SHA-256 校验不通过（实际 {actual_sha}，预期 {expected_sha}）"
                     );
+                    tracing::warn!(
+                        model = filename,
+                        url = %url,
+                        actual_sha = %actual_sha,
+                        expected_sha = %expected_sha,
+                        "model_download_sha256_mismatch"
+                    );
                     let _ = std::fs::remove_file(&part_path);
                 }
                 Err(e) => {
                     last_err = format!("{filename} 读取哈希失败: {e}");
+                    tracing::warn!(model = filename, url = %url, err = %e, "model_download_hash_read_failed");
                     let _ = std::fs::remove_file(&part_path);
                 }
             },
             Ok(s) => {
                 last_err = format!("{filename} 下载失败（curl 退出码: {s}，地址: {url}）");
                 let part_len = std::fs::metadata(&part_path).ok().map(|m| m.len());
-                if should_remove_part_on_curl_failure(s.code(), part_len, expected_size) {
+                let removed_part = should_remove_part_on_curl_failure(s.code(), part_len, expected_size);
+                if removed_part {
                     let _ = std::fs::remove_file(&part_path);
                 }
+                tracing::warn!(
+                    model = filename,
+                    url = %url,
+                    exit_code = ?s.code(),
+                    removed_part,
+                    "model_download_mirror_failed"
+                );
             }
             Err(e) => {
                 last_err = format!("启动 curl 失败: {e}");
+                tracing::error!(model = filename, url = %url, err = %e, "model_download_curl_spawn_failed");
             }
         }
     }
 
+    tracing::error!(
+        model = filename,
+        elapsed_ms = t0.elapsed().as_millis() as u64,
+        err = %last_err,
+        "model_download_all_mirrors_failed"
+    );
     Err(if last_err.is_empty() {
         format!("{filename} 所有镜像下载失败")
     } else {

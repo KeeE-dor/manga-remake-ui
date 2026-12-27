@@ -32,6 +32,33 @@ impl Exporter for ImageExporter {
         target: &OutputPlan,
         ctx: &RunContext,
     ) -> Result<OutputManifest, EngineError> {
+        let t0 = std::time::Instant::now();
+        let res = self.export_inner(layers, target, ctx);
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        match &res {
+            Ok(_) => tracing::debug!(
+                page = %target.page_id.relative_path.display(),
+                elapsed_ms,
+                "direct_image_exported"
+            ),
+            Err(err) => tracing::error!(
+                page = %target.page_id.relative_path.display(),
+                elapsed_ms,
+                err = %err.message,
+                "direct_image_export_failed"
+            ),
+        }
+        res
+    }
+}
+
+impl ImageExporter {
+    fn export_inner(
+        &self,
+        layers: &PageLayers,
+        target: &OutputPlan,
+        ctx: &RunContext,
+    ) -> Result<OutputManifest, EngineError> {
         ctx.check_cancelled(PipelineStage::Export)?;
         layers.validate_geometry().map_err(|mut e| {
             e.page_id = Some(target.page_id.clone());

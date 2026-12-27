@@ -127,6 +127,8 @@ pub(super) fn align_and_refine_stage(
             let alt_res = crate::registration::register_with_metrics(base, &candidate);
             let alternative = alt_res.as_ref().map(|r| r.image.clone()).unwrap_or(candidate);
             if mae(&alternative) + 2. < mae(&processed_top) {
+                let mae_xfeat = mae(&processed_top);
+                let mae_alt = mae(&alternative);
                 processed_top = alternative;
                 aligned.report.actual_algorithm = if alt_res.is_some() {
                     "resize+patch_check".into()
@@ -135,6 +137,13 @@ pub(super) fn align_and_refine_stage(
                 };
                 aligned.report.fallback_reason =
                     Some("XFeat 校正误差偏高，已改用局部配准".into());
+                tracing::warn!(
+                    page = %page_id.relative_path.display(),
+                    actual_algorithm = %aligned.report.actual_algorithm,
+                    mae_xfeat,
+                    mae_alt,
+                    "align_xfeat_fallback_to_local"
+                );
                 prev_metrics = None;
                 aligned.report.align_metrics = None;
                 patch_res = alt_res;
@@ -218,6 +227,13 @@ pub(super) fn align_and_refine_stage(
                 .push(WARN_ALIGN_FALLBACK.to_string());
         }
         if over_threshold || hard_poor || aligned.report.fallback_reason.is_some() {
+            tracing::warn!(
+                page = %page_id.relative_path.display(),
+                quality_grade = ?quality_grade,
+                mae_after,
+                threshold = review_threshold,
+                "align_quality_warning"
+            );
             if !aligned
                 .report
                 .warning_codes

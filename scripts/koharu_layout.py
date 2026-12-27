@@ -49,6 +49,7 @@ if __name__=='__main__' and '--check-deps' in sys.argv[1:]:
 import json
 import hashlib
 import struct
+import time
 import contextlib
 import cv2
 import numpy as np
@@ -150,8 +151,31 @@ def _should_keep_both_on_cuda():
     except Exception:
         return False
 
+def _log(level, event, **fields):
+    payload = {'level': str(level).lower(), 'event': str(event)}
+    for k, v in fields.items():
+        if v is not None:
+            payload[k] = v
+    try:
+        sys.stderr.write('@KHL_LOG ' + json.dumps(payload, ensure_ascii=False, separators=(',', ':')) + '\n')
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _cuda_vram_mb():
+    if not torch.cuda.is_available():
+        return None, None
+    try:
+        free_b, total_b = torch.cuda.mem_get_info()
+        return round(free_b / (1024 * 1024)), round(total_b / (1024 * 1024))
+    except Exception:
+        return None, None
+
+
 class Detector:
     def __init__(self, weights):
+        t0 = time.perf_counter()
         verify_file_integrity(weights, WEIGHT_SIZE, WEIGHT_SHA)
 
         self.device = _resolve_device()
@@ -161,6 +185,13 @@ class Detector:
         self.net = build_model_from_config(cfg)
         self.net.load_state_dict(load_file(str(weights)), strict=True)
         self.net.eval().to(self.device)
+        _log(
+            'info',
+            'detector_loaded',
+            device=self.device,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000),
+            weights=str(weights),
+        )
 
     def move_to(self, target):
         if self._on_device != target:
@@ -795,6 +826,7 @@ def _set_roma_device(target_device):
 def load_roma(root):
     global _ROMA, _ROMA_DEVICE
     if _ROMA is None:
+        t0 = time.perf_counter()
         from unittest.mock import patch
         lib=root/'scripts/vision'
         sys.path.insert(0,str(lib/'roma/src'))
@@ -810,6 +842,15 @@ def load_roma(root):
             _ROMA=RoMaV2(RoMaV2.Cfg(setting="base")).eval()
         param = next(_ROMA.parameters(), None)
         _ROMA_DEVICE = param.device.type if param is not None else _resolve_device()
+        free_mb, total_mb = _cuda_vram_mb()
+        _log(
+            'info',
+            'roma_loaded',
+            device=_ROMA_DEVICE,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000),
+            vram_free_mb=free_mb,
+            vram_total_mb=total_mb,
+        )
     return _ROMA
 
 def _build_atomic_text_regions(raw, h, w):
@@ -960,6 +1001,7 @@ def _apply_roma_warp(base, top, raw, warp, confidence):
 @torch.inference_mode()
 def refine(base,top,raw,root,detector=None):
     global _KEEP_BOTH_OOM_DISABLED, _ROMA_DEVICE
+    t_roma = time.perf_counter()
     h,w=base.shape[:2]
     target_device = _resolve_device()
     use_cuda = target_device == 'cuda'
@@ -987,6 +1029,7 @@ def refine(base,top,raw,root,detector=None):
         except torch.cuda.OutOfMemoryError:
             if not keep_both:
                 raise
+            _log('warn', 'roma_oom_downgrade', device='cuda', reason='cuda_oom_offload_detector')
             _KEEP_BOTH_OOM_DISABLED = True
             keep_both = False
             if detector is not None and detector.device == 'cuda':
@@ -996,6 +1039,7 @@ def refine(base,top,raw,root,detector=None):
         except RuntimeError as _exc:
             if target_device != 'mps' or ('out of memory' not in str(_exc).lower() and 'mps' not in str(_exc).lower()):
                 raise
+            _log('warn', 'roma_oom_downgrade', device='mps', reason=str(_exc)[:200])
             if detector is not None and detector.device == 'mps':
                 detector.move_to('cpu')
             if model is not None:
@@ -1017,7 +1061,20 @@ def refine(base,top,raw,root,detector=None):
             _release_cuda()
     if warp.ndim!=3 or warp.shape[-1]!=2 or confidence.shape!=warp.shape[:2]:
         raise ValueError('unexpected RoMa shape')
-    return _apply_roma_warp(base, top, raw, warp, confidence)
+    roma_ms = round((time.perf_counter() - t_roma) * 1000)
+    t_warp = time.perf_counter()
+    warped = _apply_roma_warp(base, top, raw, warp, confidence)
+    warp_ms = round((time.perf_counter() - t_warp) * 1000)
+    free_mb, _ = _cuda_vram_mb()
+    _log(
+        'info',
+        'roma_refine',
+        roma_ms=roma_ms,
+        warp_ms=warp_ms,
+        keep_both=keep_both,
+        vram_free_mb=free_mb,
+    )
+    return warped
 
 def read_bytes(stream,n):
     data=stream.read(n)
@@ -1030,19 +1087,49 @@ def serve(root,reader,writer):
     while True:
         header=reader.read(12)
         if not header: return
+        t_page = time.perf_counter()
         w,h,flags=struct.unpack('<III',header)
         if min(w,h)<1 or w*h>100_000_000: raise ValueError('invalid geometry')
         def receive(channels):
             return np.frombuffer(read_bytes(reader,w*h*channels),np.uint8).reshape(h,w,channels)
         base,top,prior=receive(3),receive(3),receive(1)[:,:,0]
+        t0 = time.perf_counter()
         raw=detector.detect(base)
+        raw_ms = round((time.perf_counter() - t0) * 1000)
+        roma_ms = 0
         if flags&1:
+            t1 = time.perf_counter()
             top=refine(base,top,raw,root,detector=detector)
+            roma_ms = round((time.perf_counter() - t1) * 1000)
+        t2 = time.perf_counter()
         translated=detector.detect(top)
+        top_ms = round((time.perf_counter() - t2) * 1000)
+        t3 = time.perf_counter()
         mask,text=compose(base,top,raw,translated,prior)
-        writer.write(struct.pack('<4sIII',b'KHL1',int(detector.device in ('cuda', 'mps')),sum(map(len,raw)),sum(map(len,translated))))
+        compose_ms = round((time.perf_counter() - t3) * 1000)
+        raw_objs = sum(map(len,raw))
+        top_objs = sum(map(len,translated))
+        mask_px = int(np.count_nonzero(mask >= 128))
+        writer.write(struct.pack('<4sIII',b'KHL1',int(detector.device in ('cuda', 'mps')),raw_objs,top_objs))
         for a in (top,mask,text): writer.write(a.tobytes())
         writer.flush()
+        total_ms = round((time.perf_counter() - t_page) * 1000)
+        _log(
+            'info',
+            'page_done',
+            w=w,
+            h=h,
+            roma=bool(flags & 1),
+            raw_ms=raw_ms,
+            roma_ms=roma_ms,
+            top_ms=top_ms,
+            compose_ms=compose_ms,
+            total_ms=total_ms,
+            raw_objs=raw_objs,
+            top_objs=top_objs,
+            mask_px=mask_px,
+            device=detector.device,
+        )
         del base,top,prior,raw,translated,mask,text
         if detector.device in ('cuda', 'mps') and not _should_keep_both_on_cuda():
             detector.move_to('cpu')

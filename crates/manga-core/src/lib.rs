@@ -60,6 +60,7 @@ pub use split::{
 mod registration;
 
 pub mod layout_worker;
+pub mod logging;
 pub mod model_download;
 pub mod overlay_quality;
 pub mod project;

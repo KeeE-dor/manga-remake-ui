@@ -226,6 +226,12 @@ pub fn verify_weight_against(
         std::fs::metadata(path).map_err(|e| format!("{name} 读取文件元数据失败: {e}"))?;
     let actual_size = metadata.len();
     if actual_size != expected_size {
+        tracing::error!(
+            model = name,
+            actual_size,
+            expected_size,
+            "weight_size_mismatch"
+        );
         return Err(format!(
             "{name} 文件大小不符（实际 {actual_size} 字节，预期 {expected_size} 字节）"
         ));
@@ -233,6 +239,12 @@ pub fn verify_weight_against(
     let actual_hex = sha256_file(path)?;
     let expected_hex = expected_sha256.trim().to_ascii_lowercase();
     if actual_hex != expected_hex {
+        tracing::error!(
+            model = name,
+            actual_sha = %actual_hex,
+            expected_sha = %expected_hex,
+            "weight_sha256_mismatch"
+        );
         return Err(format!(
             "{name} SHA-256 校验失败（文件可能已损坏，实际 {actual_hex}，预期 {expected_hex}）"
         ));
@@ -572,6 +584,19 @@ pub fn validate_session_contracts(
     session: &Session,
     descriptor: &ModelDescriptor,
 ) -> Result<String, EngineError> {
+    validate_session_contracts_inner(session, descriptor).inspect_err(|err| {
+        tracing::error!(
+            model = %descriptor.id,
+            err = %err.message,
+            "session_contract_invalid"
+        );
+    })
+}
+
+fn validate_session_contracts_inner(
+    session: &Session,
+    descriptor: &ModelDescriptor,
+) -> Result<String, EngineError> {
     let input = session.inputs().first().ok_or_else(|| {
         EngineError::new(
             descriptor.stage,
@@ -737,6 +762,7 @@ impl SessionManager {
             .get(&key)
             .cloned()
         {
+            tracing::debug!(model = %descriptor.id, prefer_gpu = key.prefer_gpu, "onnx_session_cache_hit");
             return Ok(existing);
         }
 
@@ -751,19 +777,27 @@ impl SessionManager {
             .get(&key)
             .cloned()
         {
+            tracing::debug!(model = %descriptor.id, prefer_gpu = key.prefer_gpu, "onnx_session_cache_hit");
             return Ok(existing);
         }
 
+        let t0 = std::time::Instant::now();
         let (mut session, mut actual_device, mut device_warning) =
             build_ort_session_with_device(model_path, descriptor.stage, key.prefer_gpu)?;
         let contract_summary = validate_session_contracts(&session, descriptor)?;
         let is_gpu_ep = matches!(actual_device, ActualDevice::DirectMl | ActualDevice::CoreMl);
         if run_smoke_probe || descriptor.id == ids::MATCHER_DINOV2 || is_gpu_ep {
             if let Err(err)=run_smoke_inference(&mut session,descriptor){
-                if !is_gpu_ep { return Err(err); }
+                if !is_gpu_ep {
+                    tracing::error!(model = %descriptor.id, device = actual_device.as_str(), err = %err.message, "onnx_cpu_smoke_failed");
+                    return Err(err);
+                }
                 let failed_ep = actual_device.as_str();
+                tracing::warn!(model = %descriptor.id, failed_ep, err = %err.message, "onnx_gpu_smoke_fallback_to_cpu");
                 (session,actual_device,_)=build_ort_session_with_device(model_path,descriptor.stage,false)?;
-                run_smoke_inference(&mut session,descriptor)?;
+                run_smoke_inference(&mut session,descriptor).inspect_err(|cpu_err| {
+                    tracing::error!(model = %descriptor.id, device = "cpu", err = %cpu_err.message, "onnx_cpu_smoke_failed");
+                })?;
                 device_warning=Some(format!("{failed_ep} 试跑失败，已回退 CPU: {err}"));
             }
         }
@@ -778,6 +812,14 @@ impl SessionManager {
             *entry += 1;
             *entry
         };
+
+        tracing::info!(
+            model = %descriptor.id,
+            device = actual_device.as_str(),
+            init_count,
+            elapsed_ms = t0.elapsed().as_millis() as u64,
+            "onnx_session_loaded"
+        );
 
         let managed = Arc::new(Mutex::new(ManagedSession {
             key: key.clone(),

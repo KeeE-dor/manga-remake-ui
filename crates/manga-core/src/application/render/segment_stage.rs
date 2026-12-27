@@ -241,6 +241,10 @@ impl<'a> RenderEngine<'a> {
         let seg_start = Instant::now();
 
         if poor_alignment {
+            tracing::warn!(
+                page = %page_id.relative_path.display(),
+                "hybrid_segment_skipped_poor_alignment"
+            );
             return Ok(SegmentStageOutput {
                 raw_mask_opt: Some(GrayImage::new(base_dim.0, base_dim.1)),
                 processed_top,
@@ -351,13 +355,19 @@ impl<'a> RenderEngine<'a> {
                 let permanent = is_permanent_layout_error(&err);
                 let reason = err.message;
                 if permanent {
-                    eprintln!(
-                        "[segment] Koharu sidecar permanently unavailable, falling back to local CTD mask: {reason}"
+                    tracing::warn!(
+                        permanent = true,
+                        page = %page_id.relative_path.display(),
+                        reason = %reason,
+                        "koharu_fallback_to_ctd"
                     );
                     self.layout_fallback_reason = Some(reason.clone());
                 } else {
-                    eprintln!(
-                        "[segment] Koharu per-page inference failed, falling back to local CTD mask for this page only: {reason}"
+                    tracing::warn!(
+                        permanent = false,
+                        page = %page_id.relative_path.display(),
+                        reason = %reason,
+                        "koharu_fallback_to_ctd"
                     );
                 }
                 return Ok(ctd_fallback_output(

@@ -220,6 +220,7 @@ impl<'a> RenderEngine<'a> {
         ctx: &RunContext,
     ) -> Result<PageLayers, EngineError> {
         let page_id = plan.raw.page_id();
+        let t0 = Instant::now();
         let mut reports: Vec<StageReport> = Vec::new();
         let effective_mask_mode = if plan.no_mask {
             ids::MASK_BLANK_PROJECT
@@ -272,7 +273,20 @@ impl<'a> RenderEngine<'a> {
             config,
             ctx,
         )?;
+        let align_ms = reports.first().map(|r| r.elapsed_ms as u64).unwrap_or(0);
+        let segment_ms = reports.get(1).map(|r| r.elapsed_ms as u64).unwrap_or(0);
+        let seg_device = reports
+            .get(1)
+            .map(|r| r.device.clone())
+            .unwrap_or_else(|| "cpu".to_string());
+        let blend_ms = blend_report.elapsed_ms as u64;
         reports.push(blend_report);
+
+        let mask_px = final_mask
+            .as_ref()
+            .map(|m| m.as_raw().iter().filter(|&&v| v > 0).count())
+            .unwrap_or(0);
+        let warnings: usize = reports.iter().map(|r| r.warning_codes.len()).sum();
 
         // e) Assemble and validate PageLayers
         let layers = PageLayers {
@@ -284,9 +298,20 @@ impl<'a> RenderEngine<'a> {
             reports,
         };
         layers.validate_geometry().map_err(|mut e| {
-            e.page_id = Some(page_id);
+            e.page_id = Some(page_id.clone());
             e
         })?;
+        tracing::info!(
+            page = %page_id.relative_path.display(),
+            align_ms,
+            segment_ms,
+            blend_ms,
+            total_ms = t0.elapsed().as_millis() as u64,
+            device = %seg_device,
+            mask_px,
+            warnings,
+            "page_rendered"
+        );
         Ok(layers)
     }
 

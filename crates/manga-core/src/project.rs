@@ -376,6 +376,23 @@ pub fn save_lightweight_project(
     mask: &GrayImage,
     review_text: Option<&GrayImage>,
 ) -> Result<(), CoreError> {
+    let t0 = std::time::Instant::now();
+    let res = save_lightweight_project_inner(path, meta, top, mask, review_text);
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    match &res {
+        Ok(()) => tracing::debug!(path = %path.display(), elapsed_ms, "mrp_saved"),
+        Err(err) => tracing::error!(path = %path.display(), elapsed_ms, err = %err, "mrp_save_failed"),
+    }
+    res
+}
+
+fn save_lightweight_project_inner(
+    path: &Path,
+    meta: &ProjectMeta,
+    top: &RgbImage,
+    mask: &GrayImage,
+    review_text: Option<&GrayImage>,
+) -> Result<(), CoreError> {
     if top.dimensions() != (meta.width, meta.height)
         || mask.dimensions() != (meta.width, meta.height)
         || review_text.is_some_and(|rt| rt.dimensions() != (meta.width, meta.height))
@@ -559,6 +576,17 @@ pub fn compute_project_issue_pixels(path: &Path) -> Result<usize, CoreError> {
 }
 
 pub fn load_lightweight_project_layers(path: &Path) -> Result<LoadedProjectLayers, CoreError> {
+    let t0 = std::time::Instant::now();
+    let res = load_lightweight_project_layers_inner(path);
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    match &res {
+        Ok(_) => tracing::debug!(path = %path.display(), elapsed_ms, "mrp_loaded"),
+        Err(err) => tracing::error!(path = %path.display(), elapsed_ms, err = %err, "mrp_load_failed"),
+    }
+    res
+}
+
+fn load_lightweight_project_layers_inner(path: &Path) -> Result<LoadedProjectLayers, CoreError> {
     let bytes = fs::read(path)?;
     if bytes.len() < 4 || &bytes[..4] != MRP_MAGIC {
         return Err(CoreError::InvalidInput(format!(

@@ -291,6 +291,7 @@ fn collect_files(
 }
 
 pub fn scan_pages_with_options(dir: &Path, opts: &ScanOptions) -> Result<ScanResult, CoreError> {
+    let t0 = std::time::Instant::now();
     if !dir.exists() || !dir.is_dir() {
         return Err(CoreError::InvalidInput(format!(
             "Directory does not exist: {}",
@@ -372,6 +373,13 @@ pub fn scan_pages_with_options(dir: &Path, opts: &ScanOptions) -> Result<ScanRes
         });
     }
 
+    tracing::info!(
+        dir = %dir.display(),
+        recursive = opts.recursive,
+        pages = pages.len(),
+        elapsed_ms = t0.elapsed().as_millis() as u64,
+        "pages_scanned"
+    );
     Ok(ScanResult { pages, diagnostics })
 }
 

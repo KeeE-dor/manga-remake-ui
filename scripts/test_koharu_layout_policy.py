@@ -393,6 +393,22 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
         self.assertEqual(magic, b'KHL1')
         self.assertEqual(gpu_flag, 1)
 
+    def test_structured_log_writes_valid_json_to_stderr_only(self):
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            kl._log('INFO', 'page_done', w=800, h=1200, roma=True, skipped=None)
+        self.assertEqual(out_buf.getvalue(), '')
+        line = err_buf.getvalue().strip()
+        self.assertTrue(line.startswith('@KHL_LOG '))
+        parsed = kl.json.loads(line[len('@KHL_LOG '):])
+        self.assertEqual(parsed['level'], 'info')
+        self.assertEqual(parsed['event'], 'page_done')
+        self.assertEqual(parsed['w'], 800)
+        self.assertEqual(parsed['h'], 1200)
+        self.assertIs(parsed['roma'], True)
+        self.assertNotIn('skipped', parsed)
+
 
 @unittest.skipUnless(hasattr(kl.cv2, 'findContours'), 'requires real OpenCV')
 class ComposeGeometryTests(unittest.TestCase):
