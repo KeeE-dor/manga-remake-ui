@@ -182,6 +182,13 @@ def _cuda_vram_mb():
         return None, None
 
 
+def _load_koharu_weights(net, weights):
+    missing, unexpected = net.load_state_dict(load_file(str(weights)), strict=False)
+    allowed_missing = {k for k in missing if k == '_kp_active_mask' or k.endswith('._kp_active_mask')}
+    blocking = [k for k in missing if k not in allowed_missing]
+    if blocking or unexpected:
+        raise RuntimeError(f'incompatible koharu weights: missing={blocking[:5]} unexpected={list(unexpected)[:5]}')
+
 class Detector:
     def __init__(self, weights):
         t0 = time.perf_counter()
@@ -192,7 +199,7 @@ class Detector:
         cfg = RFDETRSeg2XLargeConfig(resolution=SIDE,positional_encoding_size=160,
                                     num_classes=4,pretrain_weights=None)
         self.net = build_model_from_config(cfg)
-        self.net.load_state_dict(load_file(str(weights)), strict=True)
+        _load_koharu_weights(self.net, weights)
         self.net.eval().to(self.device)
         _log(
             'info',

@@ -959,6 +959,27 @@ class CheckDependenciesTests(unittest.TestCase):
         self.assertIn("No module named 'cv2'", stderr_text)
 
 
+class KoharuWeightCompatTests(unittest.TestCase):
+    def test_load_weights_allows_missing_kp_active_mask_buffer(self):
+        class _Net:
+            def load_state_dict(self, _state, strict=True):
+                self.strict = strict
+                return ['backbone._kp_active_mask'], []
+
+        net = _Net()
+        with mock.patch.object(kl, 'load_file', return_value={'w': 1}):
+            kl._load_koharu_weights(net, 'koharu.safetensors')
+        self.assertFalse(net.strict)
+
+    def test_load_weights_rejects_unexpected_or_other_missing_keys(self):
+        class _Net:
+            def load_state_dict(self, _state, strict=True):
+                return ['backbone.weight'], ['extra.key']
+
+        with mock.patch.object(kl, 'load_file', return_value={}), self.assertRaises(RuntimeError):
+            kl._load_koharu_weights(_Net(), 'koharu.safetensors')
+
+
 class MpsFallbackAndRoMaDtypeTests(unittest.TestCase):
     def setUp(self):
         self._orig_roma_device = kl._ROMA_DEVICE
