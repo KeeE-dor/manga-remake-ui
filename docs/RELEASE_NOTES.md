@@ -23,6 +23,12 @@
 - **macOS 脚本/模型路径与自动下载链路加固**：
   - 独立 `resolve_layout_script()` 路径解析与显式模型环境变量支持；
   - 下载链路增加失败原因展示与 `.part` 临时文件隔离，避免半成品权重污染模型目录。
+- **Windows 始终强制便携（Always-Portable）独立分发版**：
+  - 配置（`config/settings.json`）、日志（`logs/app.log`、`logs/events.jsonl`）与模型（`models/`）永久绑定程序根目录（macOS 绑定 `.app` 所在父目录），彻底移除 `AppData` / `~/.config` 读写回退；旧 `%APPDATA%\MangaRemake\MangaRemakeGPUI\config\settings.json` 可手动复制到 `<app_root>\config\settings.json` 迁移；
+  - 推理子进程统一清洗宿主机 `PYTHONHOME`/`PYTHONPATH` 并注入 `PYTHONNOUSERSITE=1`/UTF-8，内置运行时额外清理 `CONDA_*`/`VIRTUAL_ENV` 并将 `<python>/Scripts` 前置 `PATH`；内置 `<app_root>\python\` 存在时强制锁定唯一解释器，损坏时明确报错不回退宿主机 Conda/PATH；
+  - 新增 `scripts/portable-requirements.txt` 与 `scripts/build_portable_python.ps1`（`uv` + python-build-standalone 3.12，支持 `-Backend cu130|cu128|cu126|cpu`，缓存于 `dist\python-cache\<backend>\`，保留 `Lib\unittest` 并裁剪 `include`/`libs`/`tcl`/`idlelib`/`tkinter` 等非运行期内容）；
+  - 扩展 `scripts/package_release.ps1`：`-SkipModels`、`-SkipPython`、`-PythonBackend`、`-RebuildPython`、`-Archive none|7z|zip`；自动打包 MSVC App-Local CRT DLL、`config/` 与 `logs/` 占位目录、内置 `python/`，并在隔离沙箱中验收 `--check-models --directml` 与 `--check-deps` 且断言零 AppData 写入；
+  - `koharu_layout.py --check-deps` 补全 `numpy` 预检项。
 
 ## v1.0.5（2026-12-25）
 

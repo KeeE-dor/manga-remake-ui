@@ -28,6 +28,9 @@ Run inside `manga-remake-rs/`:
   `cargo test --release -p manga-core --test real_manga_e2e --locked -- --ignored --nocapture`
 - **Release build** (Windows produces `target/release/manga-remake-ui.exe` + `DirectML.dll`):
   `cargo build --release --locked`
+- **Windows portable package** (`scripts/package_release.ps1`, flags `-SkipBuild`, `-SkipModels`, `-SkipPython`, `-PythonBackend cu130|cu128|cu126|cpu`, `-RebuildPython`, `-Archive none|7z|zip`):
+  - `scripts/build_portable_python.ps1` builds the standalone runtime into `dist/python-cache/<backend>/` via `uv` + python-build-standalone + `scripts/portable-requirements.txt` (default backend `cu130`).
+  - `package_release.ps1` bundles MSVC App-Local CRT DLLs, creates empty `config/` + `logs/` placeholders, copies `python/`, writes `SHA256SUMS.txt`, and sandbox-verifies the staged package with host `PATH`/`PYTHON*`/`CONDA_*` stripped and `APPDATA`/`LOCALAPPDATA`/`USERPROFILE` redirected to empty decoys.
 - **Python verification** (use the configured manga Python env, e.g. `MANGA_LAYOUT_PYTHON` or `D:\Anaconda\envs\manga-env\python.exe` on Windows):
   - `python -m py_compile scripts/koharu_layout.py scripts/test_koharu_layout_policy.py`
   - `python -m unittest scripts/test_koharu_layout_policy.py -v`
@@ -39,12 +42,12 @@ Run inside `manga-remake-rs/`:
 ## Architecture Invariants & Gotchas
 
 - **KHL1 binary IPC over `stdout`**: `scripts/koharu_layout.py` speaks binary `KHL1` framing over `sys.stdout` with `layout_worker.rs`. Never `print()` or write logs to `stdout` in Python; use `_log(level, event, **fields)` which writes `@KHL_LOG <json>` to `sys.stderr`.
-- **Worker environment contract**: `layout_worker.rs` resolves Python via `MANGA_LAYOUT_PYTHON` (plus bundled/conda/venv fallbacks), supports `MANGA_LAYOUT_FORCE_CPU`, and passes explicit weight paths via `MANGA_KOHARU_WEIGHTS`, `MANGA_ROMA_WEIGHTS`, and `MANGA_MODELS_DIR`. Keep `scripts/models_manifest.json`, `scripts/models.sha256`, and `manga-core` download lists in sync when changing models.
+- **Worker environment contract**: `layout_worker.rs` resolves Python via `MANGA_LAYOUT_PYTHON`, then the bundled portable runtime (`<app_root>/python/` or `venv/`, strictly locked with no host fallback when present), then dev-mode conda/venv/PATH fallbacks; it supports `MANGA_LAYOUT_FORCE_CPU`, strips host `PYTHON*`/`CONDA_*`/`VIRTUAL_ENV` for bundled Python, sets `PYTHONNOUSERSITE=1`/UTF-8, and passes explicit weight paths via `MANGA_KOHARU_WEIGHTS`, `MANGA_ROMA_WEIGHTS`, and `MANGA_MODELS_DIR`. Keep `scripts/models_manifest.json`, `scripts/models.sha256`, and `manga-core` download lists in sync when changing models.
 - **GPU/ORT resilience**: `ort_session.rs` must fall back to CPU with a warning if DirectML/CoreML EP initialization fails rather than hard-failing. Python CUDA/MPS VRAM residency and OOM downgrade rules are verified by `scripts/test_koharu_layout_policy.py`.
 - **Editor brush performance**: GPUI 0.2 `DirectXAtlas` reallocates GPU textures for `RenderImage` larger than `1024x1024`. Brush drag uses `256x256` single-pass composite `stroke_tiles` (`editor.rs` + `views/editor/canvas.rs`) and settles to full-page images on idle — do not revert to rebuilding full-page BGRA images per mouse-move event.
 - **Editor job & save synchronization**: single-page editor remakes run through a background FIFO queue (`dispatch_next_editor_remake`), guarded against stale overwrites by `preview_seq` and against concurrent jobs by `has_non_preview_running_job()`. Failed `PendingSaveSnapshot` entries must never head-of-line block queued remakes, and idle editor workers release VRAM when finished.
 - **Logging & hot-path red line**:
-  - Dual streams (`app.log` + `events.jsonl`) live under `%LOCALAPPDATA%\MangaRemake\MangaRemakeGPUI\data\logs\` on Windows (`ProjectDirs::from("com", "MangaRemake", "MangaRemakeGPUI")`).
+  - Always-portable layout: dual streams (`app.log` + `events.jsonl`) live under `<app_root>/logs/` (next to the executable, or next to the `.app` bundle on macOS), settings under `<app_root>/config/settings.json`, and models under `<app_root>/models/` (`manga_core::paths`). Never read/write `AppData` or `~/.config`; during development they resolve under `target/<profile>/`.
   - Never log inside UI frame render, `on_mouse_move`, brush capsule/tile loops, or per-pixel loops.
 
 ## Mandatory Project Rules

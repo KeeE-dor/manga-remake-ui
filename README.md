@@ -26,11 +26,28 @@
 
 ## 快速安装与运行
 
-### 方式一：下载 Release 发布包（Windows）
+### 方式一：下载 Release 发布包（Windows 独立便携版）
 
-1. 解压发布包到无写入限制的目录（避免 `C:\Program Files\`，支持中文与空格路径）。
-2. 将所需第三方模型文件放入程序同级的 `models\` 目录（见下方模型校验说明）。
-3. 双击 `start-rust.bat` 启动 `manga-remake-ui.exe`。
+> 当前版本采用**始终强制便携**（Always-Portable）布局：配置、日志、模型全部固定在程序根目录，不读写 `%APPDATA%` / `%LOCALAPPDATA%`，完整离线包内置独立 Python 3.12 推理运行时、MSVC App-Local CRT 与 DirectML。
+
+1. 将发布包解压到任意可写目录（避免 `C:\Program Files\`，支持中文与空格路径，拷贝到另一台无 Python / 无 Rust / 断网的 Windows 电脑即可直接使用）。
+2. 双击 `start-rust.bat` 启动 `manga-remake-ui.exe`。
+3. 便携根目录结构：
+
+```text
+manga-remake-ui/
+├── manga-remake-ui.exe         # 主程序
+├── DirectML.dll                # DirectML 运行时
+├── vcruntime140*.dll / msvcp140*.dll / concrt140.dll   # App-Local MSVC CRT
+├── start-rust.bat              # 启动入口
+├── python/                     # 内置独立 Python 3.12 推理运行时（含 PORTABLE_MANIFEST.json）
+├── models/                     # 7 个正式模型（约 1.46 GB，-SkipModels 时不打包）
+├── scripts/                    # koharu_layout.py + vision/ + models_manifest.json
+├── config/                     # 运行时写入 settings.json（默认仅空目录占位）
+├── logs/                       # 运行时写入 app.log 与 events.jsonl
+└── docs/                       # 发布说明与示例配置
+```
+
 4. 如需离线校验模型完整性与 ONNX 加载状态，可运行：
 
 ```bat
@@ -43,13 +60,15 @@ start-rust.bat --check-models
 start-rust.bat --check-models --directml
 ```
 
+> **旧 `AppData` 配置迁移**：启用强制便携后程序不再读取 `C:\Users\<用户名>\AppData\Roaming\MangaRemake\MangaRemakeGPUI\config\settings.json`。如需保留旧快捷键 / 主题 / 导出选项，请手动复制该文件到便携根目录的 `config\settings.json`。
+
 ### 方式二：下载 Release 发布包（macOS）
 
 1. 解压 `manga-remake-ui-v*-macos-arm64.zip`（Apple Silicon，要求 macOS 13.4+；Intel Mac 暂未提供预编译包）。
 2. 将 `manga-remake-ui.app` 拖入「应用程序」。
 3. 首次打开若被 Gatekeeper 拦截（二进制为 ad-hoc 签名，未做 Apple 公证），右键 App →「打开」，或执行：
    `xattr -dr com.apple.quarantine /Applications/manga-remake-ui.app`
-4. 首次启动会自动在后台下载缺失模型到 `~/.config/manga-remake-ui/models/`（不会写入 `.app` 包内）；Koharu/RoMa 需本机 Python（建议用 venv）：`python3 -m venv ~/manga-venv && ~/manga-venv/bin/pip install torch torchvision rfdetr safetensors opencv-python numpy einops rich`，然后 `export MANGA_LAYOUT_PYTHON=~/manga-venv/bin/python`。
+4. 首次启动会自动在后台下载缺失模型到 `.app` 所在目录的 `models/`（不会写入 `.app` 包内）；Koharu/RoMa 需本机 Python（建议用 venv）：`python3 -m venv ~/manga-venv && ~/manga-venv/bin/pip install torch torchvision rfdetr safetensors opencv-python-headless numpy einops rich`，然后 `export MANGA_LAYOUT_PYTHON=~/manga-venv/bin/python`。
 
 ### 方式三：下载 Release 发布包（Linux x64）
 
@@ -59,14 +78,15 @@ start-rust.bat --check-models --directml
 
 ### Python 推理环境（Koharu / RoMa V2）
 
-Koharu 布局检测与 RoMa V2 分镜精校准需要本机 Python 环境。程序按以下顺序自动解析解释器：
+Koharu 布局检测与 RoMa V2 分镜精校准需要 Python 环境。程序按以下优先级自动解析解释器：
 
 1. 环境变量 `MANGA_LAYOUT_PYTHON`
-2. 程序目录下的 `python\` 或 `venv\`
-3. 环境变量 `CONDA_PREFIX`
-4. 系统 `PATH`
+2. 程序目录下的内置便携运行时 `python/`（Windows 发布包自带；**一旦存在即强制锁定**，内置环境损坏时明确报错而不回退宿主机 Conda/PATH）
+3. 开发模式回退：程序目录 `venv/` → `CONDA_PREFIX` → Conda `manga-env` → 系统 `PATH`
 
-所需依赖：`torch`、`rfdetr`、`safetensors`、`cv2`（`opencv-python`）、`torchvision`、`numpy`、`einops`、`rich`。首次启动时会在后台执行非阻塞环境体检，如有缺失将在状态栏提示。
+所有推理子进程统一注入 `PYTHONNOUSERSITE=1`、`PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`，移除 `PYTHONHOME`/`PYTHONPATH`，内置运行时额外移除 `CONDA_PREFIX`/`CONDA_DEFAULT_ENV`/`VIRTUAL_ENV` 并将内置 `python/` 与 `python/Scripts` 置于 `PATH` 首位。
+
+所需依赖：`torch`、`rfdetr`、`safetensors`、`cv2`（`opencv-python-headless`）、`torchvision`、`numpy`、`einops`、`rich`（清单见 `scripts/portable-requirements.txt`）。首次启动时会在后台执行非阻塞环境体检，如有缺失将在状态栏提示。
 
 ## 模型目录与 SHA-256 校验
 
@@ -119,11 +139,22 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets -- -W dead_code -W unused_imports
 ```
 
-本地发布打包（Windows PowerShell）：
+本地发布打包（Windows PowerShell，需要 `uv`、Visual Studio C++ 生成工具与可选 `7z`）：
 
 ```powershell
+# 默认：cu130 全量离线便携包（7 模型 + 独立 Python + CRT + DirectML）
 powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
+
+# 按需切换 CUDA 后端 / 轻量骨架包 / 重新构建 Python / 压缩输出
+powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -PythonBackend cu128
+powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -SkipModels -SkipPython
+powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -PythonBackend cu130 -RebuildPython -Archive 7z
+
+# 单独构建/复用内置便携 Python 缓存（dist\python-cache\<backend>\）
+powershell -ExecutionPolicy Bypass -File scripts\build_portable_python.ps1 -Backend cu130
 ```
+
+`-PythonBackend` 支持 `cu130`（默认，对齐已验证的 PyTorch CUDA 13.0）、`cu128`、`cu126` 与 `cpu`；旧 NVIDIA 驱动机器建议改用 `cu128` / `cu126` 或 `cpu`。脚本会将 MSVC App-Local CRT DLL 打入程序根目录、创建空的 `config/` 与 `logs/` 占位目录，并在剥离宿主机 `PATH`/`CONDA_*`/`PYTHON*` 且重定向 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE` 的沙箱中完成验收。
 
 ## 目录结构
 
