@@ -80,7 +80,7 @@ fn ctd_direct_output(
     SegmentStageOutput {
         raw_mask_opt: Some(mask),
         processed_top,
-        review_text: Some(ctd_prior),
+        review_text: None,
         report,
     }
 }
@@ -140,7 +140,7 @@ fn ctd_fallback_output(
     SegmentStageOutput {
         raw_mask_opt: Some(fallback_mask),
         processed_top,
-        review_text: Some(ctd_prior),
+        review_text: None,
         report,
     }
 }
@@ -423,7 +423,7 @@ impl<'a> RenderEngine<'a> {
         Ok(SegmentStageOutput {
             raw_mask_opt: Some(layout.mask),
             processed_top: layout.top,
-            review_text: Some(layout.text),
+            review_text: None,
             report,
         })
     }
@@ -542,7 +542,7 @@ mod tests {
         assert_eq!(mask.get_pixel(12, 12)[0], 255);
         assert_eq!(mask.get_pixel(12 + CTD_FALLBACK_DILATE_RADIUS, 12)[0], 255);
         assert_eq!(mask.get_pixel(0, 0)[0], 0);
-        assert!(out.review_text.is_some());
+        assert!(out.review_text.is_none());
     }
 
     #[test]

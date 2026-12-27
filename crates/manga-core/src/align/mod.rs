@@ -7,7 +7,7 @@ use crate::domain::{
 use crate::ort_session::CoreError;
 use crate::ports::{AlignedPage, RunContext};
 use crate::split::CropRegion;
-use fast_image_resize::images::Image;
+use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{PixelType, Resizer};
 use image::{Rgb, RgbImage};
 use nalgebra::{DMatrix, DVector, Matrix3};
@@ -416,7 +416,7 @@ fn direct_resize_centered(ref_img: &RgbImage, top_img: &RgbImage) -> Result<RgbI
     let new_w = ((top_w as f32 * scale).round() as u32).clamp(1, ref_w);
     let new_h = ((top_h as f32 * scale).round() as u32).clamp(1, ref_h);
 
-    let src = Image::from_vec_u8(top_w, top_h, top_img.as_raw().clone(), PixelType::U8x3)
+    let src = ImageRef::new(top_w, top_h, top_img.as_raw(), PixelType::U8x3)
         .map_err(|e| CoreError::InvalidInput(format!("fast_image_resize src error: {e}")))?;
     let mut dst = Image::new(new_w, new_h, PixelType::U8x3);
     let mut resizer = Resizer::new();

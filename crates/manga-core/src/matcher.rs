@@ -5,7 +5,7 @@ use crate::domain::{
 use crate::ort_session::CoreError;
 use crate::ports::{Embedding, FeatureExtractor, RunContext};
 use crate::split::{load_page_rgb, PageRef};
-use fast_image_resize::images::Image;
+use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{PixelType, Resizer};
 use image::RgbImage;
 use ndarray::Array4;
@@ -13,6 +13,7 @@ use ort::session::Session;
 use ort::value::Tensor;
 use pathfinding::kuhn_munkres::kuhn_munkres;
 use pathfinding::matrix::Matrix;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -227,7 +228,7 @@ pub fn preprocess_image_for_matcher(img: &RgbImage, target_size: u32) -> Result<
     let new_w = ((src_w as f32 * scale).round() as u32).clamp(1, target_size);
     let new_h = ((src_h as f32 * scale).round() as u32).clamp(1, target_size);
 
-    let src_image = Image::from_vec_u8(src_w, src_h, img.as_raw().clone(), PixelType::U8x3)
+    let src_image = ImageRef::new(src_w, src_h, img.as_raw(), PixelType::U8x3)
         .map_err(|e| CoreError::InvalidInput(format!("fast_image_resize src error: {e}")))?;
     let mut dst_image = Image::new(new_w, new_h, PixelType::U8x3);
     let mut resizer = Resizer::new();
@@ -411,10 +412,18 @@ fn extract_features_batched_with_cancel(
                 return Err(CoreError::InvalidInput("匹配特征提取已取消".to_string()));
             }
         }
+        let chunk_tensors = chunk
+            .par_iter()
+            .map(|page| {
+                if ctx.is_some_and(|c| c.is_cancelled()) {
+                    return Err(CoreError::InvalidInput("匹配特征提取已取消".into()));
+                }
+                let rgb = load_page_rgb(page)?;
+                preprocess_image_for_matcher(&rgb, target_size)
+            })
+            .collect::<Result<Vec<Vec<f32>>, CoreError>>()?;
         let mut batch_data = Vec::with_capacity(chunk.len() * chw_len);
-        for page in chunk {
-            let rgb = load_page_rgb(page)?;
-            let tensor_chw = preprocess_image_for_matcher(&rgb, target_size)?;
+        for tensor_chw in chunk_tensors {
             batch_data.extend_from_slice(&tensor_chw);
         }
 

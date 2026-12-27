@@ -206,7 +206,11 @@ pub fn output_png_path_for_page(raw_root: &Path, raw_page: &PageRef) -> PathBuf 
 
 fn encode_gray_png(img: &GrayImage) -> Result<Vec<u8>, CoreError> {
     let mut buf = Vec::new();
-    let encoder = image::codecs::png::PngEncoder::new(&mut buf);
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut buf,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    );
     encoder.write_image(img.as_raw(), img.width(), img.height(), ColorType::L8.into())?;
     Ok(buf)
 }
@@ -403,12 +407,20 @@ fn save_lightweight_project_inner(
     }
 
     let meta_bytes = encode_meta(meta);
-    let mask_bytes = encode_gray_png(mask)?;
-    let review_bytes = match review_text {
-        Some(rt) => encode_gray_png(rt)?,
-        None => Vec::new(),
-    };
-    let top_bytes = encode_rgb_png(top)?;
+    let (top_res, (mask_res, review_res)) = rayon::join(
+        || encode_rgb_png(top),
+        || {
+            let mask_r = encode_gray_png(mask);
+            let review_r = match review_text {
+                Some(rt) => encode_gray_png(rt),
+                None => Ok(Vec::new()),
+            };
+            (mask_r, review_r)
+        },
+    );
+    let top_bytes = top_res?;
+    let mask_bytes = mask_res?;
+    let review_bytes = review_res?;
 
     let nonce = MRP_TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let ts = SystemTime::now()

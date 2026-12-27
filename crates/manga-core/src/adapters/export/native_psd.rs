@@ -1,6 +1,90 @@
 use super::*;
+use std::io::Read;
 
-fn verify_psd_structure_and_pixels(
+fn verify_psd_header_lightweight(
+    path: &Path,
+    expected_dim: (u32, u32),
+    page_id: &PageId,
+) -> Result<(), EngineError> {
+    let mut file = fs::File::open(path).map_err(|e| {
+        EngineError::new(
+            PipelineStage::Export,
+            ErrorCode::Io,
+            format!("轻量校验打开 PSD 失败 {}: {e}", path.display()),
+        )
+        .with_page_id(page_id.clone())
+        .with_source(e.to_string())
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| {
+            EngineError::new(
+                PipelineStage::Export,
+                ErrorCode::Io,
+                format!("读取 PSD 元数据失败 {}: {e}", path.display()),
+            )
+            .with_page_id(page_id.clone())
+            .with_source(e.to_string())
+        })?
+        .len();
+    if file_len <= 26 {
+        return Err(EngineError::new(
+            PipelineStage::Export,
+            ErrorCode::InvalidShape,
+            format!("PSD 文件长度异常: {file_len} 字节"),
+        )
+        .with_page_id(page_id.clone()));
+    }
+    let mut hdr = [0u8; 26];
+    file.read_exact(&mut hdr).map_err(|e| {
+        EngineError::new(
+            PipelineStage::Export,
+            ErrorCode::Io,
+            format!("读取 PSD 文件头失败 {}: {e}", path.display()),
+        )
+        .with_page_id(page_id.clone())
+        .with_source(e.to_string())
+    })?;
+    if &hdr[0..4] != b"8BPS" {
+        return Err(EngineError::new(
+            PipelineStage::Export,
+            ErrorCode::InvalidShape,
+            "PSD 魔数校验失败（期望 8BPS）",
+        )
+        .with_page_id(page_id.clone()));
+    }
+    let version = u16::from_be_bytes([hdr[4], hdr[5]]);
+    let channels = u16::from_be_bytes([hdr[12], hdr[13]]);
+    let height = u32::from_be_bytes([hdr[14], hdr[15], hdr[16], hdr[17]]);
+    let width = u32::from_be_bytes([hdr[18], hdr[19], hdr[20], hdr[21]]);
+    let depth = u16::from_be_bytes([hdr[22], hdr[23]]);
+    let color_mode = u16::from_be_bytes([hdr[24], hdr[25]]);
+    if version != 1 || channels != 3 || depth != 8 || color_mode != 3 {
+        return Err(EngineError::new(
+            PipelineStage::Export,
+            ErrorCode::InvalidShape,
+            format!(
+                "PSD 文件头参数异常: version={version}, channels={channels}, depth={depth}, color_mode={color_mode}"
+            ),
+        )
+        .with_page_id(page_id.clone()));
+    }
+    if (width, height) != expected_dim {
+        return Err(EngineError::new(
+            PipelineStage::Export,
+            ErrorCode::InvalidShape,
+            format!(
+                "PSD 尺寸不匹配: 实际 {width}x{height}, 期望 {}x{}",
+                expected_dim.0, expected_dim.1
+            ),
+        )
+        .with_page_id(page_id.clone()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn verify_psd_structure_and_pixels(
     path: &Path,
     expected_base: &RgbImage,
     expected_top: &RgbImage,
@@ -40,7 +124,7 @@ fn verify_psd_structure_and_pixels(
         .with_page_id(page_id.clone()));
     }
 
-    let expected_layers = if review { 4 } else { 2 };
+    let expected_layers = if review { 3 } else { 2 };
     if info.layer_count != expected_layers as i16 || info.layers.len() != expected_layers {
         return Err(EngineError::new(
             PipelineStage::Export,
@@ -72,11 +156,11 @@ fn verify_psd_structure_and_pixels(
             .iter()
             .map(|l| l.unicode_name.as_deref().unwrap_or(""))
             .collect();
-        if names != ["高清原图", "汉化覆盖蒙版", "汉化覆盖层", "检测参考"] {
+        if names != ["高清原图", "汉化覆盖蒙版", "汉化覆盖层"] {
             return Err(EngineError::new(
                 PipelineStage::Export,
                 ErrorCode::Other,
-                format!("PSD 四层名称校验失败: {names:?}"),
+                format!("PSD 三层名称校验失败: {names:?}"),
             )
             .with_page_id(page_id.clone()));
         }
@@ -113,16 +197,6 @@ fn verify_psd_structure_and_pixels(
             )
             .with_page_id(page_id.clone()));
         }
-
-        // Layer 3: hidden RGBA overlay (检测参考)
-        if info.layers[3..].iter().any(|l| l.visible || l.flags != 0x02 || l.channel_ids != [-1, 0, 1, 2]) {
-            return Err(EngineError::new(
-                PipelineStage::Export,
-                ErrorCode::Other,
-                "PSD 复核辅助图层（检测参考）可见性或通道校验失败",
-            )
-            .with_page_id(page_id.clone()));
-        }
     } else {
         let top_layer = &info.layers[1];
         if !top_layer.visible
@@ -141,9 +215,9 @@ fn verify_psd_structure_and_pixels(
     Ok(())
 }
 
-/// Exporter 3: writes unblended layers via `psd_writer::write_layered_psd` to a same-volume
-/// temp `.psd`, verifies full PSD structure, mask channel, and pixel integrity via
-/// `psd_writer::inspect_psd_bytes`, and commits according to `ConflictPolicy`.
+/// Exporter 3: writes 3-layer PackBits RLE PSD via `psd_writer::write_review_psd` (or 2-layer
+/// `write_layered_psd` when no mask is present) to a same-volume temp `.psd`, verifies the PSD
+/// header, and commits according to `ConflictPolicy`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativePsdExporter;
 
@@ -182,22 +256,13 @@ impl Exporter for NativePsdExporter {
         let tmp_path = make_same_volume_temp_path(&parent, &job_tag(&target.page_id), final_name);
         let mut guard = TempPathGuard::file(tmp_path.clone());
 
-        let has_mask = layers.mask.is_some();
         if let Some(mask) = layers.mask.as_ref() {
-            let zero_ref;
-            let reference = if let Some(ref_mask) = layers.review_text.as_ref() {
-                ref_mask
-            } else {
-                zero_ref = GrayImage::new(mask.width(), mask.height());
-                &zero_ref
-            };
             crate::psd_writer::write_review_psd(
                 &tmp_path,
                 &layers.base,
                 &layers.top,
                 mask,
                 &layers.flattened,
-                reference,
             )
         } else {
             write_layered_psd(&tmp_path, &layers.base, &layers.top, None)
@@ -205,14 +270,7 @@ impl Exporter for NativePsdExporter {
         .map_err(|e| EngineError::from(e).with_page_id(target.page_id.clone()))?;
 
         ctx.check_cancelled(PipelineStage::Export)?;
-        verify_psd_structure_and_pixels(
-            &tmp_path,
-            &layers.base,
-            &layers.top,
-            layers.mask.as_ref(),
-            has_mask,
-            &target.page_id,
-        )?;
+        verify_psd_header_lightweight(&tmp_path, layers.base.dimensions(), &target.page_id)?;
 
         commit_temp_path(&mut guard, &final_path, target.conflict_policy, &target.page_id)?;
 

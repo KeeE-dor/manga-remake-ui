@@ -2,6 +2,8 @@ use crate::ort_session::CoreError;
 use image::{GrayImage, RgbImage};
 #[cfg(test)]
 use image::Rgb;
+use rayon::prelude::*;
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -91,6 +93,7 @@ fn build_luni_block(unicode_name: &str) -> Result<Vec<u8>, CoreError> {
     Ok(block)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_layer_record(
     ascii_name: &str,
     unicode_name: &str,
@@ -99,8 +102,19 @@ fn build_layer_record(
     visible: bool,
     has_alpha: bool,
     has_mask: bool,
+    channel_lens: &[u32],
 ) -> Result<Vec<u8>, CoreError> {
-    build_layer_record_with_opacity(ascii_name, unicode_name, width, height, visible, 255, has_alpha, has_mask)
+    build_layer_record_with_opacity(
+        ascii_name,
+        unicode_name,
+        width,
+        height,
+        visible,
+        255,
+        has_alpha,
+        has_mask,
+        channel_lens,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -113,6 +127,7 @@ fn build_layer_record_with_opacity(
     opacity: u8,
     has_alpha: bool,
     has_mask: bool,
+    channel_lens: &[u32],
 ) -> Result<Vec<u8>, CoreError> {
     let mut rec = Vec::new();
     // Bounding rect: top, left, bottom, right
@@ -138,31 +153,44 @@ fn build_layer_record_with_opacity(
         .ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "PSD plane size overflow")
         })?;
-    let channel_len_u64 = 2u64.checked_add(plane_len).ok_or_else(|| {
+    let max_raw_channel_len = 2u64.checked_add(plane_len).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "PSD channel length overflow")
     })?;
-    let channel_len = u32::try_from(channel_len_u64).map_err(|_| {
+    let _ = u32::try_from(max_raw_channel_len).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("PSD channel length {channel_len_u64} exceeds u32::MAX"),
+            format!("PSD channel length {max_raw_channel_len} exceeds u32::MAX"),
         )
     })?;
     let channel_count: u16 = 3 + u16::from(has_alpha) + u16::from(has_mask);
+    if channel_lens.len() != channel_count as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "PSD channel_lens length mismatch: got {}, expected {channel_count}",
+                channel_lens.len()
+            ),
+        )
+        .into());
+    }
     write_u16_be(&mut rec, channel_count)?;
 
+    let mut ch_idx = 0usize;
     if has_alpha {
         let alpha_id: i16 = -1;
         rec.extend_from_slice(&alpha_id.to_be_bytes());
-        write_u32_be(&mut rec, channel_len)?;
+        write_u32_be(&mut rec, channel_lens[ch_idx])?;
+        ch_idx += 1;
     }
     for ch_id in [0i16, 1i16, 2i16] {
         rec.extend_from_slice(&ch_id.to_be_bytes());
-        write_u32_be(&mut rec, channel_len)?;
+        write_u32_be(&mut rec, channel_lens[ch_idx])?;
+        ch_idx += 1;
     }
     if has_mask {
         let mask_id: i16 = -2;
         rec.extend_from_slice(&mask_id.to_be_bytes());
-        write_u32_be(&mut rec, channel_len)?;
+        write_u32_be(&mut rec, channel_lens[ch_idx])?;
     }
 
     rec.extend_from_slice(b"8BIM");
@@ -215,25 +243,159 @@ fn build_layer_record_with_opacity(
     Ok(rec)
 }
 
-fn write_channel_raw<W: Write>(w: &mut W, data: &[u8]) -> Result<(), CoreError> {
-    write_u16_be(w, 0)?; // compression = 0 (Raw)
-    w.write_all(data)?;
-    Ok(())
-}
-
-fn resize_rgb_if_needed(img: &RgbImage, width: u32, height: u32) -> RgbImage {
-    if img.dimensions() == (width, height) {
-        img.clone()
-    } else {
-        image::imageops::resize(img, width, height, image::imageops::FilterType::Triangle)
+fn encode_packbits_row(row: &[u8], out: &mut Vec<u8>) {
+    let len = row.len();
+    let mut i = 0usize;
+    while i < len {
+        if i + 2 < len && row[i] == row[i + 1] && row[i] == row[i + 2] {
+            let val = row[i];
+            let max_run = (len - i).min(128);
+            let mut run_len = 3usize;
+            while run_len < max_run && row[i + run_len] == val {
+                run_len += 1;
+            }
+            let header = (1isize - run_len as isize) as i8;
+            out.push(header as u8);
+            out.push(val);
+            i += run_len;
+        } else {
+            let lit_start = i;
+            let max_end = (lit_start + 128).min(len);
+            i += 1;
+            while i < max_end {
+                if i + 2 < len && row[i] == row[i + 1] && row[i] == row[i + 2] {
+                    break;
+                }
+                i += 1;
+            }
+            let lit_len = i - lit_start;
+            out.push((lit_len - 1) as u8);
+            out.extend_from_slice(&row[lit_start..i]);
+        }
     }
 }
 
-fn resize_gray_if_needed(img: &GrayImage, width: u32, height: u32) -> GrayImage {
+fn decode_packbits_row(src: &[u8], expected_len: usize) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::with_capacity(expected_len);
+    let mut i = 0usize;
+    while i < src.len() {
+        let header = src[i] as i8;
+        i += 1;
+        if header == -128 {
+            continue;
+        } else if header >= 0 {
+            let count = (header as usize) + 1;
+            let end = i.checked_add(count).ok_or_else(|| {
+                CoreError::InvalidInput("PackBits literal length overflow".to_string())
+            })?;
+            if end > src.len() {
+                return Err(CoreError::InvalidInput(format!(
+                    "PackBits literal truncated (needed {count} bytes, remaining {})",
+                    src.len() - i
+                )));
+            }
+            if out.len() + count > expected_len {
+                return Err(CoreError::InvalidInput(format!(
+                    "PackBits literal overflows row (got {}, expected {expected_len})",
+                    out.len() + count
+                )));
+            }
+            out.extend_from_slice(&src[i..end]);
+            i = end;
+        } else {
+            let count = (1i32 - i32::from(header)) as usize;
+            if i >= src.len() {
+                return Err(CoreError::InvalidInput(
+                    "PackBits run truncated (missing repeat byte)".to_string(),
+                ));
+            }
+            let val = src[i];
+            i += 1;
+            if out.len() + count > expected_len {
+                return Err(CoreError::InvalidInput(format!(
+                    "PackBits run overflows row (got {}, expected {expected_len})",
+                    out.len() + count
+                )));
+            }
+            out.resize(out.len() + count, val);
+        }
+    }
+    if out.len() != expected_len {
+        return Err(CoreError::InvalidInput(format!(
+            "PackBits decoded row length mismatch (got {}, expected {expected_len})",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+fn encode_plane_rle_rows(plane: &[u8], w: usize, h: usize) -> Option<(Vec<u16>, Vec<u8>)> {
+    let mut row_lens = Vec::with_capacity(h);
+    let mut rle_body = Vec::with_capacity(plane.len() / 2);
+    for y in 0..h {
+        let row = &plane[y * w..(y + 1) * w];
+        let start = rle_body.len();
+        encode_packbits_row(row, &mut rle_body);
+        let rlen = rle_body.len() - start;
+        let rlen_u16 = u16::try_from(rlen).ok()?;
+        row_lens.push(rlen_u16);
+    }
+    Some((row_lens, rle_body))
+}
+
+fn encode_channel_rle_or_raw(plane: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let raw_total = 2 + plane.len();
+    if let Some((row_lens, rle_body)) = encode_plane_rle_rows(plane, w, h) {
+        let rle_total = 2 + h * 2 + rle_body.len();
+        if rle_total < raw_total {
+            let mut out = Vec::with_capacity(rle_total);
+            out.extend_from_slice(&1u16.to_be_bytes());
+            for rl in row_lens {
+                out.extend_from_slice(&rl.to_be_bytes());
+            }
+            out.extend_from_slice(&rle_body);
+            return out;
+        }
+    }
+    let mut out = Vec::with_capacity(raw_total);
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(plane);
+    out
+}
+
+fn channel_byte_len(encoded: &[u8]) -> Result<u32, CoreError> {
+    u32::try_from(encoded.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("PSD channel length {} exceeds u32::MAX", encoded.len()),
+        )
+        .into()
+    })
+}
+
+fn resize_rgb_if_needed(img: &RgbImage, width: u32, height: u32) -> Cow<'_, RgbImage> {
     if img.dimensions() == (width, height) {
-        img.clone()
+        Cow::Borrowed(img)
     } else {
-        image::imageops::resize(img, width, height, image::imageops::FilterType::Nearest)
+        Cow::Owned(image::imageops::resize(
+            img,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        ))
+    }
+}
+
+fn resize_gray_if_needed(img: &GrayImage, width: u32, height: u32) -> Cow<'_, GrayImage> {
+    if img.dimensions() == (width, height) {
+        Cow::Borrowed(img)
+    } else {
+        Cow::Owned(image::imageops::resize(
+            img,
+            width,
+            height,
+            image::imageops::FilterType::Nearest,
+        ))
     }
 }
 
@@ -306,10 +468,47 @@ fn write_psd_file(
     out.write_all(layer_info_buf)?;
     write_u32_be(&mut out, global_mask_len)?;
 
-    // e) Image Data Section (plane-interleaved raw RGB preview)
-    write_u16_be(&mut out, 0)?; // compression = 0 (Raw)
-    for plane in comp_planes {
-        out.write_all(plane)?;
+    // e) Image Data Section (PackBits RLE preferred, fallback to Raw)
+    let wu = width as usize;
+    let hu = height as usize;
+    let raw_total = 2usize
+        .saturating_add(comp_planes[0].len())
+        .saturating_add(comp_planes[1].len())
+        .saturating_add(comp_planes[2].len());
+    let encoded_comp: Vec<Option<(Vec<u16>, Vec<u8>)>> = comp_planes
+        .par_iter()
+        .map(|plane| encode_plane_rle_rows(plane, wu, hu))
+        .collect();
+    let rle_comp = if encoded_comp.iter().all(Option::is_some) {
+        let parts: Vec<(Vec<u16>, Vec<u8>)> = encoded_comp.into_iter().flatten().collect();
+        let body_len: usize = parts.iter().map(|(_, b)| b.len()).sum();
+        let rle_total = 2usize
+            .saturating_add(hu.saturating_mul(3).saturating_mul(2))
+            .saturating_add(body_len);
+        if rle_total < raw_total {
+            Some(parts)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(parts) = rle_comp {
+        write_u16_be(&mut out, 1)?; // compression = 1 (PackBits RLE)
+        for (row_lens, _) in &parts {
+            for &rl in row_lens {
+                write_u16_be(&mut out, rl)?;
+            }
+        }
+        for (_, body) in &parts {
+            out.write_all(body)?;
+        }
+    } else {
+        write_u16_be(&mut out, 0)?; // compression = 0 (Raw)
+        for plane in comp_planes {
+            out.write_all(plane)?;
+        }
     }
 
     out.flush()?;
@@ -354,44 +553,93 @@ pub fn write_layered_psd_with_preview(
 
     let bg_planes = extract_rgb_planes(bg);
     let top_planes = extract_rgb_planes(&top_resized);
-    let mask_plane: Option<Vec<u8>> = mask_resized.as_ref().map(|m| m.as_raw().clone());
+    let wu = w as usize;
+    let hu = h as usize;
+
+    let mut raw_planes: Vec<&[u8]> = Vec::with_capacity(7);
+    for p in &bg_planes {
+        raw_planes.push(p.as_slice());
+    }
+    for p in &top_planes {
+        raw_planes.push(p.as_slice());
+    }
+    if let Some(ref m) = mask_resized {
+        raw_planes.push(m.as_raw().as_slice());
+    }
+    let encoded_planes: Vec<Vec<u8>> = raw_planes
+        .par_iter()
+        .map(|p| encode_channel_rle_or_raw(p, wu, hu))
+        .collect();
+
+    let bg_lens = [
+        channel_byte_len(&encoded_planes[0])?,
+        channel_byte_len(&encoded_planes[1])?,
+        channel_byte_len(&encoded_planes[2])?,
+    ];
+    let bg_rec = build_layer_record("Background", "背景图层", w, h, true, false, false, &bg_lens)?;
+
+    let (top_rec, mask_rec) = if let Some(enc_mask) = encoded_planes.get(6) {
+        let m_len = channel_byte_len(enc_mask)?;
+        let top_lens = [
+            channel_byte_len(&encoded_planes[3])?,
+            channel_byte_len(&encoded_planes[4])?,
+            channel_byte_len(&encoded_planes[5])?,
+            m_len,
+        ];
+        let mask_lens = [m_len, m_len, m_len];
+        (
+            build_layer_record("Top", "上层图层", w, h, true, false, true, &top_lens)?,
+            Some(build_layer_record(
+                "MaskRef",
+                "mask",
+                w,
+                h,
+                false,
+                false,
+                false,
+                &mask_lens,
+            )?),
+        )
+    } else {
+        let top_lens = [
+            channel_byte_len(&encoded_planes[3])?,
+            channel_byte_len(&encoded_planes[4])?,
+            channel_byte_len(&encoded_planes[5])?,
+        ];
+        (
+            build_layer_record("Top", "上层图层", w, h, true, false, false, &top_lens)?,
+            None,
+        )
+    };
+
+    let channels_total: usize = encoded_planes[..6].iter().map(Vec::len).sum::<usize>()
+        + encoded_planes.get(6).map_or(0, |m| m.len() * 4);
+    let recs_total = bg_rec.len() + top_rec.len() + mask_rec.as_ref().map_or(0, Vec::len);
+    let exact_cap = 2 + recs_total + channels_total + 1;
 
     // Build Layer Info directly (NO duplicate inner length prefix!)
-    let mut layer_info_buf = Vec::new();
-    let layer_count: i16 = if mask_plane.is_some() { 3 } else { 2 };
+    let mut layer_info_buf = Vec::with_capacity(exact_cap);
+    let layer_count: i16 = if mask_rec.is_some() { 3 } else { 2 };
     layer_info_buf.extend_from_slice(&layer_count.to_be_bytes());
-
-    let bg_rec = build_layer_record("Background", "背景图层", w, h, true, false, false)?;
-    let top_rec = build_layer_record(
-        "Top",
-        "上层图层",
-        w,
-        h,
-        true,
-        false,
-        mask_plane.is_some(),
-    )?;
     layer_info_buf.extend_from_slice(&bg_rec);
     layer_info_buf.extend_from_slice(&top_rec);
-
-    if mask_plane.is_some() {
-        let mask_rec = build_layer_record("MaskRef", "mask", w, h, false, false, false)?;
-        layer_info_buf.extend_from_slice(&mask_rec);
+    if let Some(ref m_rec) = mask_rec {
+        layer_info_buf.extend_from_slice(m_rec);
     }
 
     // Channel Image Data strictly in layer order and channel order
-    for plane in &bg_planes {
-        write_channel_raw(&mut layer_info_buf, plane)?;
+    for ch in &encoded_planes[0..3] {
+        layer_info_buf.extend_from_slice(ch);
     }
-    for plane in &top_planes {
-        write_channel_raw(&mut layer_info_buf, plane)?;
+    for ch in &encoded_planes[3..6] {
+        layer_info_buf.extend_from_slice(ch);
     }
-    if let Some(ref m_plane) = mask_plane {
+    if let Some(enc_mask) = encoded_planes.get(6) {
         // Layer 1 channel -2 (User supplied layer mask)
-        write_channel_raw(&mut layer_info_buf, m_plane)?;
+        layer_info_buf.extend_from_slice(enc_mask);
         // Layer 2 (hidden reference layer): grayscale mask replicated to R, G, B
         for _ in 0..3 {
-            write_channel_raw(&mut layer_info_buf, m_plane)?;
+            layer_info_buf.extend_from_slice(enc_mask);
         }
     }
 
@@ -400,30 +648,31 @@ pub fn write_layered_psd_with_preview(
         layer_info_buf.push(0);
     }
 
-    let composite = match preview_flattened {
+    let composite: Cow<'_, RgbImage> = match preview_flattened {
         Some(prev) => resize_rgb_if_needed(prev, w, h),
-        None => crate::blend::blend_soft_alpha_opt(bg, &top_resized, mask_resized.as_ref()),
+        None => Cow::Owned(crate::blend::blend_soft_alpha_opt(
+            bg,
+            &top_resized,
+            mask_resized.as_deref(),
+        )),
     };
     let comp_planes = extract_rgb_planes(&composite);
 
     write_psd_file(path, w, h, &layer_info_buf, &comp_planes)
 }
 
-/// Writes a 4-layer review PSD (Version 1, 8-bit RGB, Big-Endian) ordered bottom-to-top:
+/// Writes a 3-layer review PSD (Version 1, 8-bit RGB, Big-Endian, PackBits RLE) ordered bottom-to-top:
 /// 0. `高清原图` (visible, `opacity = 255`, full HD original RGB)
 /// 1. `汉化覆盖蒙版` (visible, `opacity = 0`, mask replicated to R/G/B + editable `-2` mask channel)
 /// 2. `汉化覆盖层` (visible, `opacity = 255`, full aligned translated RGB + editable `-2` mask channel)
-/// 3. `检测参考` (hidden, `flags = 0x02`, `opacity = 255`, blue RGBA with `-1` alpha = `reference`)
 ///
-/// The composite preview image data is written directly from `preview` without
-/// blending the hidden overlay layer.
+/// The composite preview image data is written directly from `preview`.
 pub fn write_review_psd(
     path: &Path,
     bg: &RgbImage,
     top: &RgbImage,
     mask: &GrayImage,
     preview: &RgbImage,
-    reference: &GrayImage,
 ) -> Result<(), CoreError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -438,57 +687,106 @@ pub fn write_review_psd(
         ));
     }
 
-    let plane_len = (w as usize)
+    let _plane_len = (w as usize)
         .checked_mul(h as usize)
         .ok_or_else(|| CoreError::InvalidInput("PSD dimensions overflow".to_string()))?;
 
     let top_resized = resize_rgb_if_needed(top, w, h);
     let mask_resized = resize_gray_if_needed(mask, w, h);
     let preview_resized = resize_rgb_if_needed(preview, w, h);
-    let reference_resized = resize_gray_if_needed(reference, w, h);
 
     let bg_planes = extract_rgb_planes(bg);
     let top_planes = extract_rgb_planes(&top_resized);
     let comp_planes = extract_rgb_planes(&preview_resized);
 
-    let zero_plane = vec![0u8; plane_len];
-    let full_plane = vec![255u8; plane_len];
+    let wu = w as usize;
+    let hu = h as usize;
+    let raw_planes: [&[u8]; 7] = [
+        bg_planes[0].as_slice(),
+        bg_planes[1].as_slice(),
+        bg_planes[2].as_slice(),
+        top_planes[0].as_slice(),
+        top_planes[1].as_slice(),
+        top_planes[2].as_slice(),
+        mask_resized.as_raw().as_slice(),
+    ];
+    let encoded_planes: Vec<Vec<u8>> = raw_planes
+        .par_iter()
+        .map(|p| encode_channel_rle_or_raw(p, wu, hu))
+        .collect();
 
-    let mut layer_info_buf = Vec::new();
-    let layer_count: i16 = 4;
+    let bg_lens = [
+        channel_byte_len(&encoded_planes[0])?,
+        channel_byte_len(&encoded_planes[1])?,
+        channel_byte_len(&encoded_planes[2])?,
+    ];
+    let mask_ch_len = channel_byte_len(&encoded_planes[6])?;
+    let mask_lens = [mask_ch_len, mask_ch_len, mask_ch_len, mask_ch_len];
+    let top_lens = [
+        channel_byte_len(&encoded_planes[3])?,
+        channel_byte_len(&encoded_planes[4])?,
+        channel_byte_len(&encoded_planes[5])?,
+        mask_ch_len,
+    ];
+
+    let bg_rec = build_layer_record_with_opacity(
+        "OriginalHD",
+        "高清原图",
+        w,
+        h,
+        true,
+        255,
+        false,
+        false,
+        &bg_lens,
+    )?;
+    let mask_rec = build_layer_record_with_opacity(
+        "OverlayMask",
+        "汉化覆盖蒙版",
+        w,
+        h,
+        true,
+        0,
+        false,
+        true,
+        &mask_lens,
+    )?;
+    let top_rec = build_layer_record_with_opacity(
+        "TranslatedOverlay",
+        "汉化覆盖层",
+        w,
+        h,
+        true,
+        255,
+        false,
+        true,
+        &top_lens,
+    )?;
+
+    let channels_total = encoded_planes[0..6].iter().map(Vec::len).sum::<usize>()
+        + encoded_planes[6].len() * 5;
+    let exact_cap = 2 + bg_rec.len() + mask_rec.len() + top_rec.len() + channels_total + 1;
+
+    let mut layer_info_buf = Vec::with_capacity(exact_cap);
+    let layer_count: i16 = 3;
     layer_info_buf.extend_from_slice(&layer_count.to_be_bytes());
-
-    let bg_rec = build_layer_record_with_opacity("OriginalHD", "高清原图", w, h, true, 255, false, false)?;
-    let mask_rec = build_layer_record_with_opacity("OverlayMask", "汉化覆盖蒙版", w, h, true, 0, false, true)?;
-    let top_rec = build_layer_record_with_opacity("TranslatedOverlay", "汉化覆盖层", w, h, true, 255, false, true)?;
-    let ref_rec = build_layer_record_with_opacity("DetectionRef", "检测参考", w, h, false, 255, true, false)?;
-
     layer_info_buf.extend_from_slice(&bg_rec);
     layer_info_buf.extend_from_slice(&mask_rec);
     layer_info_buf.extend_from_slice(&top_rec);
-    layer_info_buf.extend_from_slice(&ref_rec);
 
     // Layer 0: 高清原图 (R, G, B)
-    for plane in &bg_planes {
-        write_channel_raw(&mut layer_info_buf, plane)?;
+    for ch in &encoded_planes[0..3] {
+        layer_info_buf.extend_from_slice(ch);
     }
     // Layer 1: 汉化覆盖蒙版 (R, G, B = mask grayscale, -2 = mask, opacity = 0)
-    for _ in 0..3 {
-        write_channel_raw(&mut layer_info_buf, mask_resized.as_raw())?;
+    for _ in 0..4 {
+        layer_info_buf.extend_from_slice(&encoded_planes[6]);
     }
-    write_channel_raw(&mut layer_info_buf, mask_resized.as_raw())?;
-
     // Layer 2: 汉化覆盖层 (R, G, B = top, -2 = mask, opacity = 255)
-    for plane in &top_planes {
-        write_channel_raw(&mut layer_info_buf, plane)?;
+    for ch in &encoded_planes[3..6] {
+        layer_info_buf.extend_from_slice(ch);
     }
-    write_channel_raw(&mut layer_info_buf, mask_resized.as_raw())?;
-
-    // Layer 3: 检测参考 (-1 alpha, R=0, G=0, B=255, hidden)
-    write_channel_raw(&mut layer_info_buf, reference_resized.as_raw())?;
-    write_channel_raw(&mut layer_info_buf, &zero_plane)?;
-    write_channel_raw(&mut layer_info_buf, &zero_plane)?;
-    write_channel_raw(&mut layer_info_buf, &full_plane)?;
+    layer_info_buf.extend_from_slice(&encoded_planes[6]);
 
     // Pad layer_info to even (2-byte) boundary
     if layer_info_buf.len() % 2 != 0 {
@@ -553,6 +851,70 @@ impl<'a> ByteCursor<'a> {
     fn skip(&mut self, n: usize) -> Result<(), CoreError> {
         let _ = self.read_bytes(n)?;
         Ok(())
+    }
+}
+
+fn decode_channel_plane(
+    c: &mut ByteCursor<'_>,
+    ch_len: usize,
+    width: usize,
+    height: usize,
+    ctx_label: &str,
+) -> Result<Vec<u8>, CoreError> {
+    if ch_len < 2 {
+        return Err(CoreError::InvalidInput(format!(
+            "{ctx_label}: channel length {ch_len} too small"
+        )));
+    }
+    let plane_len = width
+        .checked_mul(height)
+        .ok_or_else(|| CoreError::InvalidInput("PSD plane length overflow".to_string()))?;
+    let payload_len = ch_len - 2;
+    let compression = c.read_u16()?;
+    match compression {
+        0 => {
+            if payload_len != plane_len {
+                return Err(CoreError::InvalidInput(format!(
+                    "{ctx_label}: raw channel length mismatch (got {ch_len}, expected {})",
+                    plane_len + 2
+                )));
+            }
+            Ok(c.read_bytes(plane_len)?.to_vec())
+        }
+        1 => {
+            let table_bytes = height.checked_mul(2).ok_or_else(|| {
+                CoreError::InvalidInput(format!("{ctx_label}: RLE table length overflow"))
+            })?;
+            if table_bytes > payload_len {
+                return Err(CoreError::InvalidInput(format!(
+                    "{ctx_label}: RLE row table ({table_bytes}) exceeds payload ({payload_len})"
+                )));
+            }
+            let mut row_lens = Vec::with_capacity(height);
+            let mut rle_total = 0usize;
+            for _ in 0..height {
+                let rl = c.read_u16()? as usize;
+                rle_total = rle_total.checked_add(rl).ok_or_else(|| {
+                    CoreError::InvalidInput(format!("{ctx_label}: RLE row sum overflow"))
+                })?;
+                row_lens.push(rl);
+            }
+            if table_bytes.checked_add(rle_total) != Some(payload_len) {
+                return Err(CoreError::InvalidInput(format!(
+                    "{ctx_label}: RLE payload length mismatch (table={table_bytes}, data={rle_total}, payload={payload_len})"
+                )));
+            }
+            let mut plane = Vec::with_capacity(plane_len);
+            for rl in row_lens {
+                let row_src = c.read_bytes(rl)?;
+                let decoded = decode_packbits_row(row_src, width)?;
+                plane.extend_from_slice(&decoded);
+            }
+            Ok(plane)
+        }
+        other => Err(CoreError::InvalidInput(format!(
+            "{ctx_label}: unsupported compression {other} (expected 0 raw or 1 PackBits RLE)"
+        ))),
     }
 }
 
@@ -816,10 +1178,10 @@ pub fn inspect_psd_bytes(bytes: &[u8]) -> Result<PsdInspection, CoreError> {
 
             // Read Channel Image Data strictly in layer/channel order
             for (i, meta) in metas.into_iter().enumerate() {
-                let mut r_plane: Option<&[u8]> = None;
-                let mut g_plane: Option<&[u8]> = None;
-                let mut b_plane: Option<&[u8]> = None;
-                let mut m_plane: Option<&[u8]> = None;
+                let mut r_plane: Option<Vec<u8>> = None;
+                let mut g_plane: Option<Vec<u8>> = None;
+                let mut b_plane: Option<Vec<u8>> = None;
+                let mut m_plane: Option<Vec<u8>> = None;
                 let mut channel_ids = Vec::with_capacity(meta.channels.len());
 
                 for (ch_id, ch_len) in meta.channels {
@@ -832,21 +1194,13 @@ pub fn inspect_psd_bytes(bytes: &[u8]) -> Result<PsdInspection, CoreError> {
                             "Layer {i} ch {ch_id}: exceeds layer_info ({ch_end} > {layer_info_end})"
                         )));
                     }
-                    let compression = c.read_u16()?;
-                    if compression != 0 {
-                        return Err(CoreError::InvalidInput(format!(
-                            "Layer {i} ch {ch_id}: unsupported compression {compression} (expected 0 raw)"
-                        )));
-                    }
-                    let expected_ch_len = 2usize.checked_add(plane_len).ok_or_else(|| {
-                        CoreError::InvalidInput("PSD channel length overflow".to_string())
-                    })?;
-                    if ch_len as usize != expected_ch_len {
-                        return Err(CoreError::InvalidInput(format!(
-                            "Layer {i} ch {ch_id}: channel length mismatch (got {ch_len}, expected {expected_ch_len})"
-                        )));
-                    }
-                    let data = c.read_bytes(plane_len)?;
+                    let data = decode_channel_plane(
+                        &mut c,
+                        ch_len as usize,
+                        width as usize,
+                        height as usize,
+                        &format!("Layer {i} ch {ch_id}"),
+                    )?;
                     match ch_id {
                         0 => r_plane = Some(data),
                         1 => g_plane = Some(data),
@@ -862,9 +1216,9 @@ pub fn inspect_psd_bytes(bytes: &[u8]) -> Result<PsdInspection, CoreError> {
                         "Layer {i}: missing RGB channel planes (found {channel_ids:?})"
                     )));
                 };
-                let rgb_image = reconstruct_rgb_from_planes(width, height, r, g, b)?;
+                let rgb_image = reconstruct_rgb_from_planes(width, height, &r, &g, &b)?;
                 let mask_image = match m_plane {
-                    Some(m) => Some(GrayImage::from_raw(width, height, m.to_vec()).ok_or_else(
+                    Some(m) => Some(GrayImage::from_raw(width, height, m).ok_or_else(
                         || CoreError::InvalidInput(format!("Layer {i}: failed to reconstruct mask")),
                     )?),
                     None => None,
@@ -911,15 +1265,43 @@ pub fn inspect_psd_bytes(bytes: &[u8]) -> Result<PsdInspection, CoreError> {
     // e) Image Data Section (composite preview)
     let image_data_offset = c.pos;
     let img_compression = c.read_u16()?;
-    if img_compression != 0 {
-        return Err(CoreError::InvalidInput(format!(
-            "Unsupported Image Data compression: {img_compression} (expected 0 raw)"
-        )));
-    }
-    let comp_r = c.read_bytes(plane_len)?;
-    let comp_g = c.read_bytes(plane_len)?;
-    let comp_b = c.read_bytes(plane_len)?;
-    let preview_image = reconstruct_rgb_from_planes(width, height, comp_r, comp_g, comp_b)?;
+    let preview_image = match img_compression {
+        0 => {
+            let comp_r = c.read_bytes(plane_len)?;
+            let comp_g = c.read_bytes(plane_len)?;
+            let comp_b = c.read_bytes(plane_len)?;
+            reconstruct_rgb_from_planes(width, height, comp_r, comp_g, comp_b)?
+        }
+        1 => {
+            let hu = height as usize;
+            let wu = width as usize;
+            let total_rows = hu.checked_mul(3).ok_or_else(|| {
+                CoreError::InvalidInput("PSD composite RLE row count overflow".to_string())
+            })?;
+            let mut row_lens = Vec::with_capacity(total_rows);
+            for _ in 0..total_rows {
+                row_lens.push(c.read_u16()? as usize);
+            }
+            let mut planes = [
+                Vec::with_capacity(plane_len),
+                Vec::with_capacity(plane_len),
+                Vec::with_capacity(plane_len),
+            ];
+            for (plane_idx, plane) in planes.iter_mut().enumerate() {
+                for &rl in &row_lens[plane_idx * hu..(plane_idx + 1) * hu] {
+                    let row_src = c.read_bytes(rl)?;
+                    let decoded = decode_packbits_row(row_src, wu)?;
+                    plane.extend_from_slice(&decoded);
+                }
+            }
+            reconstruct_rgb_from_planes(width, height, &planes[0], &planes[1], &planes[2])?
+        }
+        other => {
+            return Err(CoreError::InvalidInput(format!(
+                "Unsupported Image Data compression: {other} (expected 0 raw or 1 PackBits RLE)"
+            )));
+        }
+    };
 
     Ok(PsdInspection {
         version,
@@ -1002,7 +1384,10 @@ mod tests {
 
     fn extract_layer_alpha_planes(bytes: &[u8]) -> Result<Vec<Option<Vec<u8>>>, CoreError> {
         let mut c = ByteCursor::new(bytes);
-        c.skip(26)?; // File header
+        c.skip(14)?; // sig + version + reserved + channels
+        let height = c.read_u32()? as usize;
+        let width = c.read_u32()? as usize;
+        c.skip(4)?; // depth + color_mode
         let color_mode_len = c.read_u32()? as usize;
         c.skip(color_mode_len)?;
         let resources_len = c.read_u32()? as usize;
@@ -1028,14 +1413,18 @@ mod tests {
         }
 
         let mut alphas = Vec::with_capacity(layer_count);
-        for ch_infos in layer_channels {
+        for (i, ch_infos) in layer_channels.into_iter().enumerate() {
             let mut alpha = None;
             for (ch_id, ch_len) in ch_infos {
-                let compression = c.read_u16()?;
-                assert_eq!(compression, 0);
-                let data = c.read_bytes(ch_len as usize - 2)?;
+                let data = decode_channel_plane(
+                    &mut c,
+                    ch_len as usize,
+                    width,
+                    height,
+                    &format!("extract_alpha layer {i} ch {ch_id}"),
+                )?;
                 if ch_id == -1 {
-                    alpha = Some(data.to_vec());
+                    alpha = Some(data);
                 }
             }
             alphas.push(alpha);
@@ -1065,15 +1454,7 @@ mod tests {
             }
         }
 
-        let mut reference = GrayImage::new(w, h);
-        for y in 1..6 {
-            for x in 1..8 {
-                reference.put_pixel(x, y, image::Luma([128]));
-            }
-        }
-
-        write_review_psd(&psd_path, &bg, &top, &mask, &preview, &reference)
-            .expect("write review psd");
+        write_review_psd(&psd_path, &bg, &top, &mask, &preview).expect("write review psd");
         let bytes = fs::read(&psd_path).expect("read review psd");
         let info = inspect_psd_bytes(&bytes).expect("inspect review psd");
 
@@ -1082,8 +1463,8 @@ mod tests {
         assert_eq!((info.width, info.height), (w, h));
         assert_eq!(info.depth, 8);
         assert_eq!(info.color_mode, 3);
-        assert_eq!(info.layer_count, 4);
-        assert_eq!(info.layers.len(), 4);
+        assert_eq!(info.layer_count, 3);
+        assert_eq!(info.layers.len(), 3);
         assert_eq!(info.layer_info_len % 2, 0);
         assert_eq!(
             info.layer_and_mask_len,
@@ -1095,10 +1476,7 @@ mod tests {
             .iter()
             .map(|l| l.unicode_name.as_deref().unwrap_or(""))
             .collect();
-        assert_eq!(
-            names,
-            vec!["高清原图", "汉化覆盖蒙版", "汉化覆盖层", "检测参考"]
-        );
+        assert_eq!(names, vec!["高清原图", "汉化覆盖蒙版", "汉化覆盖层"]);
 
         // Layer 0: 高清原图 (visible, opacity=255)
         assert_eq!(info.layers[0].ascii_name, "OriginalHD");
@@ -1140,25 +1518,10 @@ mod tests {
             assert!(m.as_raw().contains(&255));
         }
 
-        // Layer 3: 检测参考 (hidden, blue RGBA)
-        assert_eq!(info.layers[3].ascii_name, "DetectionRef");
-        assert!(!info.layers[3].visible);
-        assert_eq!(info.layers[3].opacity, 255);
-        assert_eq!(info.layers[3].flags, 0x02);
-        assert_eq!(info.layers[3].channel_ids, vec![-1, 0, 1, 2]);
-        assert!(!info.layers[3].has_mask_data);
-        assert_eq!(
-            info.layers[3].rgb_image,
-            RgbImage::from_pixel(w, h, Rgb([0, 0, 255]))
-        );
-
-        // Verify alpha (-1) plane matches reference exactly
+        // Verify no layer carries a -1 alpha plane in 3-layer review PSD
         let alphas = extract_layer_alpha_planes(&bytes).expect("extract alpha planes");
-        assert_eq!(alphas.len(), 4);
-        assert!(alphas[0].is_none());
-        assert!(alphas[1].is_none());
-        assert!(alphas[2].is_none());
-        assert_eq!(alphas[3].as_deref(), Some(reference.as_raw().as_slice()));
+        assert_eq!(alphas.len(), 3);
+        assert!(alphas.iter().all(Option::is_none));
 
         // Hiding 汉化覆盖层 (index 2) leaves only 高清原图 (opacity=255) and 汉化覆盖蒙版 (opacity=0)
         // so visible composite equals 100% 高清原图.
@@ -1183,9 +1546,19 @@ mod tests {
         assert_eq!(edited_mask.get_pixel(4, 4)[0], 255);
         edited_mask.put_pixel(0, 0, image::Luma([255]));
         edited_mask.put_pixel(4, 4, image::Luma([0]));
-        let edited_comp = crate::blend::blend_soft_alpha_opt(&info.layers[0].rgb_image, &info.layers[2].rgb_image, Some(&edited_mask));
-        assert_eq!(edited_comp.get_pixel(0, 0), info.layers[2].rgb_image.get_pixel(0, 0));
-        assert_eq!(edited_comp.get_pixel(4, 4), info.layers[0].rgb_image.get_pixel(4, 4));
+        let edited_comp = crate::blend::blend_soft_alpha_opt(
+            &info.layers[0].rgb_image,
+            &info.layers[2].rgb_image,
+            Some(&edited_mask),
+        );
+        assert_eq!(
+            edited_comp.get_pixel(0, 0),
+            info.layers[2].rgb_image.get_pixel(0, 0)
+        );
+        assert_eq!(
+            edited_comp.get_pixel(4, 4),
+            info.layers[0].rgb_image.get_pixel(4, 4)
+        );
 
         // Composite preview must remain unchanged (strictly equal to `preview`)
         assert_eq!(info.preview_image, preview);
@@ -1194,9 +1567,85 @@ mod tests {
     }
 
     #[test]
+    fn test_packbits_rle_roundtrip_and_compression_ratio() {
+        // 1. Solid runs (including >128 bytes), gradients, pseudo-random noise, and odd widths
+        let solid_short = vec![42u8; 17];
+        let solid_long = vec![0xAAu8; 300];
+        let gradient: Vec<u8> = (0..131).map(|i| (i * 7 % 256) as u8).collect();
+        let mut noise = Vec::with_capacity(257);
+        let mut state: u32 = 0x1234_5678;
+        for _ in 0..257 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            noise.push((state >> 24) as u8);
+        }
+        let mixed: Vec<u8> = [
+            vec![1, 2],
+            vec![9; 5],
+            vec![3, 4, 5],
+            vec![255; 129],
+            vec![7],
+        ]
+        .concat();
+
+        for sample in [
+            vec![0u8],
+            vec![1u8, 1u8],
+            vec![1u8, 1u8, 1u8],
+            solid_short,
+            solid_long,
+            gradient,
+            noise,
+            mixed,
+        ] {
+            let mut enc = Vec::new();
+            encode_packbits_row(&sample, &mut enc);
+            let dec = decode_packbits_row(&enc, sample.len()).expect("decode packbits row");
+            assert_eq!(dec, sample);
+        }
+
+        // 2. Full 3-layer review PSD on a 129x65 compressible manga-like canvas: lossless & much smaller than raw
+        let (w, h) = (129u32, 65u32);
+        let bg = RgbImage::from_fn(w, h, |x, y| {
+            if (x + y) % 32 < 24 {
+                Rgb([255, 255, 255])
+            } else {
+                Rgb([20, 20, 20])
+            }
+        });
+        let top = RgbImage::from_fn(w, h, |x, _| Rgb([(x % 16) as u8 * 16, 240, 240]));
+        let mut mask = GrayImage::new(w, h);
+        for y in 10..55 {
+            for x in 15..110 {
+                mask.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        let preview = crate::blend::blend_soft_alpha_opt(&bg, &top, Some(&mask));
+
+        let psd_path = temp_psd_path("rle_ratio_odd_width.psd");
+        write_review_psd(&psd_path, &bg, &top, &mask, &preview).expect("write rle psd");
+        let bytes = fs::read(&psd_path).expect("read rle psd");
+        let raw_pixel_bytes = (w as usize) * (h as usize) * (3 + 4 + 4 + 3);
+        assert!(
+            bytes.len() < raw_pixel_bytes / 2,
+            "expected RLE PSD ({}) to be < 50% of raw pixel size ({raw_pixel_bytes})",
+            bytes.len()
+        );
+
+        let info = inspect_psd_bytes(&bytes).expect("inspect rle psd");
+        assert_eq!(info.layer_count, 3);
+        assert_eq!(info.layers[0].rgb_image, bg);
+        assert_eq!(info.layers[1].mask_image.as_ref(), Some(&mask));
+        assert_eq!(info.layers[2].rgb_image, top);
+        assert_eq!(info.layers[2].mask_image.as_ref(), Some(&mask));
+        assert_eq!(info.preview_image, preview);
+
+        let _ = fs::remove_dir_all(psd_path.parent().unwrap());
+    }
+
+    #[test]
     fn test_psd_writer_rejects_oversized_dimensions_and_malformed_section_bounds() {
         // 1. Oversized plane length exceeding u32::MAX must return InvalidInput error, not truncate
-        let err = build_layer_record("Big", "Big", 70_000, 70_000, true, false, false)
+        let err = build_layer_record("Big", "Big", 70_000, 70_000, true, false, false, &[0, 0, 0])
             .expect_err("oversized layer record must error");
         assert!(matches!(err, CoreError::Io(_)));
 

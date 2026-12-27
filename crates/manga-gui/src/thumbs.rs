@@ -1,4 +1,4 @@
-use fast_image_resize::images::Image;
+use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use gpui::RenderImage;
 use image::Frame;
@@ -303,7 +303,7 @@ pub fn resize_page_to_thumb_rgba(page: &PageRef) -> Option<RgbaImage> {
     let dst_w = ((w as f32 * scale).round() as u32).clamp(1, THUMB_W);
     let dst_h = ((h as f32 * scale).round() as u32).clamp(1, THUMB_H);
 
-    let src = Image::from_vec_u8(w, h, rgb.as_raw().clone(), PixelType::U8x3).ok()?;
+    let src = ImageRef::new(w, h, rgb.as_raw(), PixelType::U8x3).ok()?;
     let mut dst = Image::new(dst_w, dst_h, PixelType::U8x3);
     let mut resizer = Resizer::new();
     let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));

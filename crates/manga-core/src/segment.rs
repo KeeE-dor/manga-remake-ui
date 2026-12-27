@@ -1,11 +1,10 @@
 use crate::config::RemakeConfig;
 use crate::ort_session::CoreError;
-use fast_image_resize::images::Image;
+use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::{GrayImage, Luma, RgbImage};
-use ndarray::Array4;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 
@@ -16,7 +15,7 @@ fn resize_rgb(img: &RgbImage, dst_w: u32, dst_h: u32, alg: ResizeAlg) -> Result<
             "Image dimensions must be > 0 for resize".to_string(),
         ));
     }
-    let src = Image::from_vec_u8(w, h, img.as_raw().clone(), PixelType::U8x3)
+    let src = ImageRef::new(w, h, img.as_raw(), PixelType::U8x3)
         .map_err(|e| CoreError::InvalidInput(format!("resize src error: {e}")))?;
     let mut dst = Image::new(dst_w, dst_h, PixelType::U8x3);
     let mut resizer = Resizer::new();
@@ -59,16 +58,19 @@ impl ComicTextDetectorOnnx {
             .session
             .lock()
             .map_err(|e| CoreError::Ort(format!("Failed to lock detector session: {e}")))?;
+        let mut input_buf = vec![0.0f32; 3 * 1024 * 1024];
         if img.width().max(img.height()) > 1024 {
-            let global = detect_text_prob_map(&mut session,img)?;
-            let local=tiled_inference_prob(img,1024,192,|tile|detect_text_prob_map(&mut session,tile))?;
-            Ok(union_gray_masks(&global,&local))
+            let global = detect_text_prob_map(&mut session, img, &mut input_buf)?;
+            let local = tiled_inference_prob(img, 1024, 192, |tile| {
+                detect_text_prob_map(&mut session, tile, &mut input_buf)
+            })?;
+            Ok(union_gray_masks(&global, &local))
         } else if config.tiled_inference {
             tiled_inference_prob(img, config.tile_size, config.tile_overlap, |tile| {
-                detect_text_prob_map(&mut session, tile)
+                detect_text_prob_map(&mut session, tile, &mut input_buf)
             })
         } else {
-            detect_text_prob_map(&mut session, img)
+            detect_text_prob_map(&mut session, img, &mut input_buf)
         }
     }
 
@@ -91,6 +93,16 @@ impl ComicTextDetectorOnnx {
 
 pub fn union_gray_masks(a: &GrayImage, b: &GrayImage) -> GrayImage {
     let (w, h) = a.dimensions();
+    if (w, h) == b.dimensions() {
+        let raw: Vec<u8> = a
+            .as_raw()
+            .iter()
+            .zip(b.as_raw())
+            .map(|(&av, &bv)| av.max(bv))
+            .collect();
+        return GrayImage::from_raw(w, h, raw)
+            .expect("union_gray_masks dimensions match raw buffer");
+    }
     let mut out = GrayImage::new(w, h);
     for y in 0..h {
         for x in 0..w {
@@ -113,7 +125,7 @@ fn resize_gray_bilinear(img: &GrayImage, dst_w: u32, dst_h: u32) -> Result<GrayI
             "Gray image dimensions must be > 0".to_string(),
         ));
     }
-    let src = Image::from_vec_u8(w, h, img.as_raw().clone(), PixelType::U8)
+    let src = ImageRef::new(w, h, img.as_raw(), PixelType::U8)
         .map_err(|e| CoreError::InvalidInput(format!("gray resize src error: {e}")))?;
     let mut dst = Image::new(dst_w, dst_h, PixelType::U8);
     let mut resizer = Resizer::new();
@@ -126,7 +138,11 @@ fn resize_gray_bilinear(img: &GrayImage, dst_w: u32, dst_h: u32) -> Result<GrayI
 }
 
 // ComicTextDetector uses RGB /255 and its `seg` output [1,1,1024,1024], clamped to [0, 1] -> 0..=255.
-fn detect_text_prob_map(session: &mut Session, img: &RgbImage) -> Result<GrayImage, CoreError> {
+fn detect_text_prob_map(
+    session: &mut Session,
+    img: &RgbImage,
+    input_buf: &mut [f32],
+) -> Result<GrayImage, CoreError> {
     let (w, h) = img.dimensions();
     let side = 1024u32;
     let scale = side as f32 / w.max(h) as f32;
@@ -134,14 +150,42 @@ fn detect_text_prob_map(session: &mut Session, img: &RgbImage) -> Result<GrayIma
         ((w as f32 * scale).round() as u32).clamp(1, side),
         ((h as f32 * scale).round() as u32).clamp(1, side),
     );
-    let resized = resize_rgb(img, rw, rh, ResizeAlg::Convolution(FilterType::Bilinear))?;
-    let mut x = Array4::<f32>::zeros((1, 3, 1024, 1024));
-    for (u, v, p) in resized.enumerate_pixels() {
-        for c in 0..3 {
-            x[[0, c, v as usize, u as usize]] = p[c] as f32 / 255.0;
+    let owned_resized;
+    let src_img: &RgbImage = if rw == w && rh == h {
+        img
+    } else {
+        owned_resized = resize_rgb(img, rw, rh, ResizeAlg::Convolution(FilterType::Bilinear))?;
+        &owned_resized
+    };
+
+    if rw < side || rh < side {
+        input_buf.fill(0.0);
+    }
+    let side_usize = side as usize;
+    let plane_size = side_usize * side_usize;
+    let (r_plane, rest) = input_buf.split_at_mut(plane_size);
+    let (g_plane, b_plane) = rest.split_at_mut(plane_size);
+    let src_raw = src_img.as_raw();
+    let rw_usize = rw as usize;
+    let rh_usize = rh as usize;
+    const INV_255: f32 = 1.0 / 255.0;
+    for y in 0..rh_usize {
+        let dst_row = y * side_usize;
+        let src_row = y * rw_usize * 3;
+        let r_row = &mut r_plane[dst_row..dst_row + rw_usize];
+        let g_row = &mut g_plane[dst_row..dst_row + rw_usize];
+        let b_row = &mut b_plane[dst_row..dst_row + rw_usize];
+        let src_slice = &src_raw[src_row..src_row + rw_usize * 3];
+        for x in 0..rw_usize {
+            let idx = x * 3;
+            r_row[x] = src_slice[idx] as f32 * INV_255;
+            g_row[x] = src_slice[idx + 1] as f32 * INV_255;
+            b_row[x] = src_slice[idx + 2] as f32 * INV_255;
         }
     }
-    let input = Tensor::from_array(x).map_err(|e| CoreError::Ort(e.to_string()))?;
+
+    let input = TensorRef::from_array_view(([1usize, 3, 1024, 1024], &*input_buf))
+        .map_err(|e| CoreError::Ort(e.to_string()))?;
     let outputs = session
         .run(ort::inputs![input])
         .map_err(|e| CoreError::Ort(e.to_string()))?;
@@ -157,7 +201,11 @@ fn detect_text_prob_map(session: &mut Session, img: &RgbImage) -> Result<GrayIma
         let p = data[(py * side + px) as usize].clamp(0.0, 1.0);
         Luma([(p * 255.0).round() as u8])
     });
-    resize_gray_bilinear(&mask, w, h)
+    if rw == w && rh == h {
+        Ok(mask)
+    } else {
+        resize_gray_bilinear(&mask, w, h)
+    }
 }
 
 fn tiled_inference_prob<F>(
@@ -205,8 +253,9 @@ where
     }
 
     let total_pixels = (w * h) as usize;
-    let mut accum_val = vec![0.0f64; total_pixels];
-    let mut accum_weight = vec![0.0f64; total_pixels];
+    let mut accum_val = vec![0.0f32; total_pixels];
+    let mut accum_weight = vec![0.0f32; total_pixels];
+    let w_usize = w as usize;
     for &ty in &ys {
         for &tx in &xs {
             let cw = tile_w.min(w - tx);
@@ -217,26 +266,53 @@ where
             let has_right = tx + cw < w;
             let has_top = ty > 0;
             let has_bottom = ty + ch < h;
-            for py in 0..ch {
-                let wy = if ch > 1 && overlap > 0 {
-                    let top_w = if has_top { ((py as f64 + 1.0) / overlap as f64).min(1.0) } else { 1.0 };
-                    let bot_w = if has_bottom { (((ch - 1 - py) as f64 + 1.0) / overlap as f64).min(1.0) } else { 1.0 };
-                    top_w.min(bot_w)
-                } else {
-                    1.0
-                };
-                for px in 0..cw {
-                    let wx = if cw > 1 && overlap > 0 {
-                        let left_w = if has_left { ((px as f64 + 1.0) / overlap as f64).min(1.0) } else { 1.0 };
-                        let right_w = if has_right { (((cw - 1 - px) as f64 + 1.0) / overlap as f64).min(1.0) } else { 1.0 };
+            let wx_lut: Vec<f32> = (0..cw)
+                .map(|px| {
+                    if cw > 1 && overlap > 0 {
+                        let left_w = if has_left {
+                            ((px as f32 + 1.0) / overlap as f32).min(1.0)
+                        } else {
+                            1.0
+                        };
+                        let right_w = if has_right {
+                            (((cw - 1 - px) as f32 + 1.0) / overlap as f32).min(1.0)
+                        } else {
+                            1.0
+                        };
                         left_w.min(right_w)
                     } else {
                         1.0
-                    };
+                    }
+                })
+                .collect();
+            let wy_lut: Vec<f32> = (0..ch)
+                .map(|py| {
+                    if ch > 1 && overlap > 0 {
+                        let top_w = if has_top {
+                            ((py as f32 + 1.0) / overlap as f32).min(1.0)
+                        } else {
+                            1.0
+                        };
+                        let bot_w = if has_bottom {
+                            (((ch - 1 - py) as f32 + 1.0) / overlap as f32).min(1.0)
+                        } else {
+                            1.0
+                        };
+                        top_w.min(bot_w)
+                    } else {
+                        1.0
+                    }
+                })
+                .collect();
+            let pred_raw = pred.as_raw();
+            let cw_usize = cw as usize;
+            for (py, &wy) in wy_lut.iter().enumerate() {
+                let pred_row = &pred_raw[py * cw_usize..(py + 1) * cw_usize];
+                let dst_row_start = (ty as usize + py) * w_usize + tx as usize;
+                for (px, (&wx, &p_val)) in wx_lut.iter().zip(pred_row.iter()).enumerate() {
                     let weight = (wx * wy).max(1e-3);
-                    let val = f64::from(pred.get_pixel(px, py)[0]);
-                    let idx = ((ty + py) * w + (tx + px)) as usize;
-                    accum_val[idx] += val * weight;
+                    let idx = dst_row_start + px;
+                    accum_val[idx] += f32::from(p_val) * weight;
                     accum_weight[idx] += weight;
                 }
             }

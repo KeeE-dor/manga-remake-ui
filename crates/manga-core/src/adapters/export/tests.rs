@@ -282,8 +282,8 @@
     }
 
     #[test]
-    fn test_native_psd_exporter_four_layers_without_models() {
-        let dir = make_temp_dir("native_psd_4layers");
+    fn test_native_psd_exporter_three_layers_without_models() {
+        let dir = make_temp_dir("native_psd_3layers");
         let layers = make_sample_layers(); // review_text = None, mask = Some(...)
         let exporter = NativePsdExporter::new();
         let plan = OutputPlan {
@@ -296,24 +296,29 @@
         };
         let manifest = exporter
             .export(&layers, &plan, &RunContext::new())
-            .expect("NativePsdExporter must export 4-layer PSD without any model");
+            .expect("NativePsdExporter must export 3-layer PSD without any model");
         assert_eq!(manifest.written_files.len(), 1);
+        native_psd::verify_psd_structure_and_pixels(
+            &manifest.written_files[0],
+            &layers.base,
+            &layers.top,
+            layers.mask.as_ref(),
+            true,
+            &plan.page_id,
+        )
+        .expect("3-layer RLE PSD pixel verification must pass");
         let bytes = fs::read(&manifest.written_files[0]).expect("read psd");
-        let info = inspect_psd_bytes(&bytes).expect("inspect 4-layer psd");
+        let info = inspect_psd_bytes(&bytes).expect("inspect 3-layer psd");
 
         let names: Vec<&str> = info
             .layers
             .iter()
             .map(|l| l.unicode_name.as_deref().unwrap_or(""))
             .collect();
-        assert_eq!(
-            names,
-            vec!["高清原图", "汉化覆盖蒙版", "汉化覆盖层", "检测参考"]
-        );
+        assert_eq!(names, vec!["高清原图", "汉化覆盖蒙版", "汉化覆盖层"]);
         assert!(info.layers[0].visible && info.layers[0].opacity == 255);
         assert!(info.layers[1].visible && info.layers[1].opacity == 0);
         assert!(info.layers[2].visible && info.layers[2].opacity == 255);
-        assert!(!info.layers[3].visible && info.layers[3].flags == 0x02);
 
         // Both -2 mask channels contain valid 0 and 255 values
         for idx in [1, 2] {
@@ -326,6 +331,32 @@
         // Preview image equals flattened pixel-for-pixel
         assert_eq!(info.preview_image, layers.flattened);
         assert!(!has_temp_entries(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_image_exporter_strict_verify_passes_for_png_jpeg_webp() {
+        let dir = make_temp_dir("image_strict_verify");
+        let layers = make_sample_layers();
+        let exporter = ImageExporter::default().with_strict_verify(true);
+        let ctx = RunContext::new();
+
+        for (ext, rel) in [("png", "01.png"), ("jpg", "01.jpg"), ("webp", "01.webp")] {
+            let plan = OutputPlan {
+                page_id: make_page_id(rel),
+                output_root: dir.clone(),
+                relative_path: PathBuf::from(rel),
+                format_ext: ext.to_string(),
+                jpeg_quality: 95,
+                conflict_policy: ConflictPolicy::FailOnConflict,
+            };
+            let manifest = exporter
+                .export(&layers, &plan, &ctx)
+                .unwrap_or_else(|e| panic!("strict verify {ext} export failed: {e}"));
+            assert_eq!(manifest.written_files.len(), 1);
+            assert!(manifest.written_files[0].is_file());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,5 +1,6 @@
 use crate::ort_session::CoreError;
 use image::{DynamicImage, GenericImageView, RgbImage};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -232,7 +233,7 @@ pub fn compute_file_fingerprint(path: &Path) -> Result<String, CoreError> {
 
     let mut file = File::open(path)?;
     let mut hash = FNV_OFFSET_BASIS;
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 65536];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -322,55 +323,74 @@ pub fn scan_pages_with_options(dir: &Path, opts: &ScanOptions) -> Result<ScanRes
     files.sort_by(|a, b| natural_path_cmp(&a.0, &b.0));
 
     let total_files = files.len();
-    let mut pages = Vec::new();
-    for (idx, (relative_path, path)) in files.into_iter().enumerate() {
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("page")
-            .to_string();
-        let fingerprint = compute_file_fingerprint(&path)?;
+    let per_file = files
+        .into_par_iter()
+        .enumerate()
+        .map(|(idx, (relative_path, path))| -> Result<(Vec<PageRef>, Option<String>), CoreError> {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("page")
+                .to_string();
+            let fingerprint = compute_file_fingerprint(&path)?;
 
-        let keep_as_cover = opts.preserve_single_cover && idx == 0 && total_files > 1;
-        if opts.split_spreads && !keep_as_cover {
-            let (width, height) = image::ImageReader::open(&path)?
-                .with_guessed_format()?
-                .into_dimensions()?;
-            if width > height {
-                let (first_region, second_region) = match opts.reading_direction {
-                    ReadingDirection::RightToLeft => (CropRegion::RightHalf, CropRegion::LeftHalf),
-                    ReadingDirection::LeftToRight => (CropRegion::LeftHalf, CropRegion::RightHalf),
-                };
-                pages.push(PageRef {
-                    path: path.clone(),
-                    region: first_region,
-                    display_name: format!("{stem}_1"),
-                    source_root_id: opts.source_root_id.clone(),
-                    relative_path: relative_path.clone(),
-                    content_fingerprint: Some(fingerprint.clone()),
-                });
-                pages.push(PageRef {
+            let keep_as_cover = opts.preserve_single_cover && idx == 0 && total_files > 1;
+            let mut diag = None;
+            if opts.split_spreads && !keep_as_cover {
+                let (width, height) = image::ImageReader::open(&path)?
+                    .with_guessed_format()?
+                    .into_dimensions()?;
+                if width > height {
+                    let (first_region, second_region) = match opts.reading_direction {
+                        ReadingDirection::RightToLeft => (CropRegion::RightHalf, CropRegion::LeftHalf),
+                        ReadingDirection::LeftToRight => (CropRegion::LeftHalf, CropRegion::RightHalf),
+                    };
+                    return Ok((
+                        vec![
+                            PageRef {
+                                path: path.clone(),
+                                region: first_region,
+                                display_name: format!("{stem}_1"),
+                                source_root_id: opts.source_root_id.clone(),
+                                relative_path: relative_path.clone(),
+                                content_fingerprint: Some(fingerprint.clone()),
+                            },
+                            PageRef {
+                                path,
+                                region: second_region,
+                                display_name: format!("{stem}_2"),
+                                source_root_id: opts.source_root_id.clone(),
+                                relative_path,
+                                content_fingerprint: Some(fingerprint),
+                            },
+                        ],
+                        None,
+                    ));
+                }
+            } else if opts.split_spreads && keep_as_cover {
+                diag = Some(format!("已保留单页封面: {}", relative_path.display()));
+            }
+
+            Ok((
+                vec![PageRef {
                     path,
-                    region: second_region,
-                    display_name: format!("{stem}_2"),
+                    region: CropRegion::Full,
+                    display_name: stem,
                     source_root_id: opts.source_root_id.clone(),
                     relative_path,
                     content_fingerprint: Some(fingerprint),
-                });
-                continue;
-            }
-        } else if opts.split_spreads && keep_as_cover {
-            diagnostics.push(format!("已保留单页封面: {}", relative_path.display()));
-        }
+                }],
+                diag,
+            ))
+        })
+        .collect::<Result<Vec<_>, CoreError>>()?;
 
-        pages.push(PageRef {
-            path,
-            region: CropRegion::Full,
-            display_name: stem,
-            source_root_id: opts.source_root_id.clone(),
-            relative_path,
-            content_fingerprint: Some(fingerprint),
-        });
+    let mut pages = Vec::with_capacity(total_files);
+    for (file_pages, diag) in per_file {
+        pages.extend(file_pages);
+        if let Some(d) = diag {
+            diagnostics.push(d);
+        }
     }
 
     tracing::info!(
@@ -407,7 +427,7 @@ pub fn load_page_rgb(page: &PageRef) -> Result<RgbImage, CoreError> {
         CropRegion::LeftHalf => img.crop_imm(0, 0, mid, h),
         CropRegion::RightHalf => img.crop_imm(mid, 0, w - mid, h),
     };
-    Ok(cropped.to_rgb8())
+    Ok(cropped.into_rgb8())
 }
 
 #[cfg(test)]

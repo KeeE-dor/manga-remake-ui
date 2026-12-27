@@ -51,12 +51,11 @@
             .collect();
         assert_eq!(
             names,
-            vec!["高清原图", "汉化覆盖蒙版", "汉化覆盖层", "检测参考"]
+            vec!["高清原图", "汉化覆盖蒙版", "汉化覆盖层"]
         );
         assert!(psd.layers[0].visible && psd.layers[0].opacity == 255);
         assert!(psd.layers[1].visible && psd.layers[1].opacity == 0);
         assert!(psd.layers[2].visible && psd.layers[2].opacity == 255);
-        assert!(!psd.layers[3].visible);
         let top = &psd.layers[2];
         assert!(top.channel_ids.contains(&-2));
         let mask = top.mask_image.as_ref().unwrap();

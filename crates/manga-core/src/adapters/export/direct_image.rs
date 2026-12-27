@@ -1,22 +1,28 @@
 use super::*;
 use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::ImageEncoder;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ImageExporter {
     allow_blank_project: bool,
+    strict_verify: bool,
 }
 
 impl ImageExporter {
     pub fn new() -> Self {
-        Self {
-            allow_blank_project: false,
-        }
+        Self::default()
     }
 
     pub fn allow_blank_project(mut self, allow: bool) -> Self {
         self.allow_blank_project = allow;
+        self
+    }
+
+    pub fn with_strict_verify(mut self, strict: bool) -> Self {
+        self.strict_verify = strict;
         self
     }
 }
@@ -103,7 +109,49 @@ impl ImageExporter {
 
         let img = &layers.flattened;
         match img_fmt {
-            ImageFormat::Png | ImageFormat::WebP => {
+            ImageFormat::Png => {
+                let file = File::create(&tmp_path).map_err(|e| {
+                    EngineError::new(
+                        PipelineStage::Export,
+                        ErrorCode::Io,
+                        format!("创建临时 PNG 文件失败: {e}"),
+                    )
+                    .with_page_id(target.page_id.clone())
+                    .with_source(e.to_string())
+                })?;
+                let mut writer = BufWriter::new(file);
+                let encoder = PngEncoder::new_with_quality(
+                    &mut writer,
+                    CompressionType::Fast,
+                    FilterType::Adaptive,
+                );
+                encoder
+                    .write_image(
+                        img.as_raw(),
+                        img.width(),
+                        img.height(),
+                        image::ExtendedColorType::Rgb8,
+                    )
+                    .map_err(|e| {
+                        EngineError::new(
+                            PipelineStage::Export,
+                            ErrorCode::Io,
+                            format!("编码 png 失败: {e}"),
+                        )
+                        .with_page_id(target.page_id.clone())
+                        .with_source(e.to_string())
+                    })?;
+                writer.flush().map_err(|e| {
+                    EngineError::new(
+                        PipelineStage::Export,
+                        ErrorCode::Io,
+                        format!("刷新 PNG 缓冲失败: {e}"),
+                    )
+                    .with_page_id(target.page_id.clone())
+                    .with_source(e.to_string())
+                })?;
+            }
+            ImageFormat::WebP => {
                 img.save_with_format(&tmp_path, img_fmt).map_err(|e| {
                     EngineError::new(
                         PipelineStage::Export,
@@ -158,12 +206,17 @@ impl ImageExporter {
 
         ctx.check_cancelled(PipelineStage::Export)?;
 
-        match img_fmt {
-            ImageFormat::Png => verify_png_rgb_exact(&tmp_path, img, &target.page_id)?,
-            ImageFormat::Jpeg | ImageFormat::WebP => {
-                let _ = verify_decoded_image(&tmp_path, img_fmt, img.dimensions(), &target.page_id)?;
+        if self.strict_verify {
+            match img_fmt {
+                ImageFormat::Png => verify_png_rgb_exact(&tmp_path, img, &target.page_id)?,
+                ImageFormat::Jpeg | ImageFormat::WebP => {
+                    let _ =
+                        verify_decoded_image(&tmp_path, img_fmt, img.dimensions(), &target.page_id)?;
+                }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
+        } else {
+            verify_image_header_lightweight(&tmp_path, img_fmt, img.dimensions(), &target.page_id)?;
         }
 
         commit_temp_path(&mut guard, &final_path, target.conflict_policy, &target.page_id)?;

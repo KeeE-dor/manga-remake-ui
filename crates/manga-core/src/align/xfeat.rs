@@ -16,7 +16,7 @@ pub(super) fn extract_xfeat(
     let in_w = (((orig_w as f32 * scale) / 32.0).round() as u32 * 32).max(32);
     let in_h = (((orig_h as f32 * scale) / 32.0).round() as u32 * 32).max(32);
 
-    let src = Image::from_vec_u8(orig_w, orig_h, img.as_raw().clone(), PixelType::U8x3)
+    let src = ImageRef::new(orig_w, orig_h, img.as_raw(), PixelType::U8x3)
         .map_err(|e| CoreError::InvalidInput(format!("xfeat resize src error: {e}")))?;
     let mut dst = Image::new(in_w, in_h, PixelType::U8x3);
     let mut resizer = Resizer::new();

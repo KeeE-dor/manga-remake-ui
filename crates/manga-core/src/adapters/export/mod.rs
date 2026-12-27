@@ -2,7 +2,9 @@ use crate::domain::{
     ids, ConflictPolicy, EngineError, ErrorCode, PageId, PageLayers, PipelineStage,
 };
 use crate::ports::{Exporter, OutputManifest, OutputPlan, RunContext};
-use crate::psd_writer::{inspect_psd_bytes, write_layered_psd};
+#[cfg(test)]
+use crate::psd_writer::inspect_psd_bytes;
+use crate::psd_writer::write_layered_psd;
 use crate::split::CropRegion;
 use image::{GrayImage, ImageFormat, ImageReader, RgbImage};
 use std::ffi::OsString;
@@ -346,6 +348,89 @@ fn job_tag(page_id: &PageId) -> String {
     } else {
         page_id.source_root_id.clone()
     }
+}
+
+fn verify_image_header_lightweight(
+    path: &Path,
+    expected_format: ImageFormat,
+    expected_dim: (u32, u32),
+    page_id: &PageId,
+) -> Result<(), EngineError> {
+    let meta = fs::metadata(path).map_err(|e| {
+        EngineError::new(
+            PipelineStage::Export,
+            ErrorCode::Io,
+            format!("轻量校验读取元数据失败 {}: {e}", path.display()),
+        )
+        .with_page_id(page_id.clone())
+        .with_source(e.to_string())
+    })?;
+    if meta.len() == 0 {
+        return Err(EngineError::new(
+            PipelineStage::Export,
+            ErrorCode::InvalidShape,
+            format!("导出图像为空文件: {}", path.display()),
+        )
+        .with_page_id(page_id.clone()));
+    }
+
+    let reader = ImageReader::open(path)
+        .map_err(|e| {
+            EngineError::new(
+                PipelineStage::Export,
+                ErrorCode::Io,
+                format!("轻量校验打开失败 {}: {e}", path.display()),
+            )
+            .with_page_id(page_id.clone())
+            .with_source(e.to_string())
+        })?
+        .with_guessed_format()
+        .map_err(|e| {
+            EngineError::new(
+                PipelineStage::Export,
+                ErrorCode::Io,
+                format!("轻量校验格式识别失败 {}: {e}", path.display()),
+            )
+            .with_page_id(page_id.clone())
+            .with_source(e.to_string())
+        })?;
+
+    if reader.format() != Some(expected_format) {
+        return Err(EngineError::new(
+            PipelineStage::Export,
+            ErrorCode::InvalidShape,
+            format!(
+                "轻量校验图像格式不匹配：期望 {:?}，实际 {:?}",
+                expected_format,
+                reader.format()
+            ),
+        )
+        .with_page_id(page_id.clone()));
+    }
+
+    let actual_dim = reader.into_dimensions().map_err(|e| {
+        EngineError::new(
+            PipelineStage::Export,
+            ErrorCode::Io,
+            format!("轻量校验读取图像尺寸失败 {}: {e}", path.display()),
+        )
+        .with_page_id(page_id.clone())
+        .with_source(e.to_string())
+    })?;
+
+    if actual_dim != expected_dim {
+        return Err(EngineError::new(
+            PipelineStage::Export,
+            ErrorCode::InvalidShape,
+            format!(
+                "轻量校验图像尺寸不匹配：期望 {:?}，实际 {:?}",
+                expected_dim, actual_dim
+            ),
+        )
+        .with_page_id(page_id.clone()));
+    }
+
+    Ok(())
 }
 
 fn verify_decoded_image(
