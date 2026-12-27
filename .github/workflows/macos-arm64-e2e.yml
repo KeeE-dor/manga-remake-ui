@@ -57,10 +57,14 @@ jobs:
         run: |
           set -o pipefail
           ./target/release/manga-remake-ui --check-models --coreml | tee coreml_check.log
-          grep -q "coreml" coreml_check.log || {
-            echo "CoreML execution provider was not used" >&2
-            exit 1
-          }
+          for model in matcher_resnet50.onnx ctd.onnx xfeat_backbone.onnx dinov2_vits14.onnx; do
+            grep -q "${model} CoreMl None" coreml_check.log || {
+              echo "${model} did not run on CoreML without fallback" >&2
+              exit 1
+            }
+          done
+          grep -q "koharu.safetensors SHA256 OK" coreml_check.log
+          grep -q "roma.pt SHA256 OK" coreml_check.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -108,6 +112,11 @@ jobs:
         run: |
           "$HOME/manga-venv/bin/python" scripts/ci/gen_synthetic_manga_pages.py \
             --out target/ci_e2e_pages --pages 10
+      - name: Probe Koharu/RoMa MPS worker
+        run: |
+          "$HOME/manga-venv/bin/python" scripts/ci/probe_koharu_mps.py \
+            --python "$HOME/manga-venv/bin/python" --repo "$PWD" \
+            --raw target/ci_e2e_pages/raw/002.png --top target/ci_e2e_pages/top/002.png
       - name: Run real_manga_e2e on Apple Silicon
         run: |
           set -o pipefail
@@ -116,6 +125,10 @@ jobs:
           export MANGA_E2E_TOP_DIR="$PWD/target/ci_e2e_pages/top"
           export MANGA_E2E_MAX_PAGES=3
           cargo test -p manga-core --test real_manga_e2e --locked -- --ignored --nocapture | tee e2e.log
+          if grep -q "segment.koharu_fallback_ctd" e2e.log; then
+            echo "Koharu fell back to CTD on Apple Silicon" >&2
+            exit 1
+          fi
       - name: Check E2E artifacts
         run: |
           test -d target/e2e_real_manga_test/psd_out
@@ -128,5 +141,6 @@ jobs:
           name: macos-arm64-e2e-output
           path: |
             e2e.log
+            koharu_worker_probe.stderr.log
             target/e2e_real_manga_test
           if-no-files-found: ignore
