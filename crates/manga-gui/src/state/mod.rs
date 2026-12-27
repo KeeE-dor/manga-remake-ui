@@ -67,6 +67,7 @@ pub enum SettingsSection {
     Models,
     AlignSegment,
     ExportRename,
+    Shortcuts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -329,6 +330,8 @@ struct PersistedSettings {
     editor_auto_save_on_switch: bool,
     #[serde(default)]
     pub log_level: manga_core::logging::LogLevel,
+    #[serde(default)]
+    pub shortcuts: crate::shortcuts::ShortcutBindings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -358,6 +361,9 @@ pub struct AppState {
     pub active_tab: ActiveTab,
     pub theme: ThemeMode,
     pub log_level: manga_core::logging::LogLevel,
+    pub shortcuts: crate::shortcuts::ShortcutBindings,
+    pub recording_shortcut: Option<crate::shortcuts::ShortcutAction>,
+    pub shortcut_feedback: Option<String>,
     pub raw_pages: Vec<PageRef>,
     pub candidate_pages: Vec<PageRef>,
     pub match_items: Vec<MatchItem>,
@@ -451,6 +457,9 @@ impl AppState {
             active_tab: ActiveTab::Remake,
             theme: ThemeMode::Dark,
             log_level: manga_core::logging::LogLevel::Info,
+            shortcuts: crate::shortcuts::ShortcutBindings::default(),
+            recording_shortcut: None,
+            shortcut_feedback: None,
             raw_pages: Vec::new(),
             candidate_pages: Vec::new(),
             match_items: Vec::new(),

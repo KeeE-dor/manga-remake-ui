@@ -681,7 +681,7 @@ impl AppState {
                         if items.is_empty() {
                             self.excluded.clear();
                             self.editor_saved_rows.clear();
-                            self.status_message = "就绪 · 点击「匹配」开始配对".to_string();
+                            self.status_message = "就绪 · 点击「算法匹配」开始配对".to_string();
                             self.env_health_status_active = true;
                         } else {
                             let matched_cnt = items.iter().filter(|i| i.match_page.is_some()).count();

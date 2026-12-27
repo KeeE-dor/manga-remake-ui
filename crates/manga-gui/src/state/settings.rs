@@ -61,6 +61,18 @@ impl AppState {
                 manga_core::logging::set_level(level);
             }
         }
+        if let Some(shortcuts_val) = obj.get("shortcuts") {
+            match serde_json::from_value::<crate::shortcuts::ShortcutBindings>(shortcuts_val.clone())
+            {
+                Ok(bindings) => self.shortcuts = bindings,
+                Err(err) => {
+                    tracing::warn!(error = %err, "shortcuts_json_parse_failed");
+                    self.shortcuts = crate::shortcuts::ShortcutBindings::default();
+                }
+            }
+        } else {
+            self.shortcuts = crate::shortcuts::ShortcutBindings::default();
+        }
 
         let cfg_raw = if let Some(cfg_val) = obj.get("config") {
             cfg_val.to_string()
@@ -125,6 +137,7 @@ impl AppState {
         self.drawer_open = saved.drawer_open;
         self.editor_auto_save_on_switch = saved.editor_auto_save_on_switch;
         self.log_level = saved.log_level;
+        self.shortcuts = saved.shortcuts;
 
         let warnings = unavailable_capability_warnings(&self.config);
         if !warnings.is_empty() {
@@ -229,6 +242,7 @@ impl AppState {
             drawer_open: self.drawer_open,
             editor_auto_save_on_switch: self.editor_auto_save_on_switch,
             log_level: self.log_level,
+            shortcuts: self.shortcuts.clone(),
         };
         match serde_json::to_string_pretty(&payload) {
             Ok(json) => {
@@ -246,6 +260,74 @@ impl AppState {
         self.log_level = level;
         manga_core::logging::set_level(level);
         tracing::info!(level = level.as_str(), "log_level_changed");
+        self.save_settings();
+    }
+
+    pub fn update_shortcut(
+        &mut self,
+        action: crate::shortcuts::ShortcutAction,
+        combo: crate::shortcuts::KeyCombo,
+    ) -> Result<(), crate::shortcuts::ShortcutAction> {
+        let label = combo.display_label();
+        match self.shortcuts.set(action, Some(combo)) {
+            Ok(()) => {
+                self.recording_shortcut = None;
+                self.shortcut_feedback = Some(format!(
+                    "已将「{}」设置为 {}",
+                    action.label_zh(),
+                    label
+                ));
+                tracing::info!(
+                    action = action.id(),
+                    key = %label,
+                    "shortcut_updated"
+                );
+                self.save_settings();
+                Ok(())
+            }
+            Err(conflict) => {
+                self.shortcut_feedback = Some(format!(
+                    "按键 {} 已被「{}」占用，请换一个按键",
+                    label,
+                    conflict.label_zh()
+                ));
+                tracing::warn!(
+                    action = action.id(),
+                    conflict = conflict.id(),
+                    key = %label,
+                    "shortcut_conflict"
+                );
+                Err(conflict)
+            }
+        }
+    }
+
+    pub fn reset_shortcut(&mut self, action: crate::shortcuts::ShortcutAction) {
+        let unbound = self.shortcuts.reset_action(action);
+        self.recording_shortcut = None;
+        let def_label = action.default_combo().display_label();
+        self.shortcut_feedback = Some(match unbound {
+            Some(other) => format!(
+                "已恢复「{}」为默认 {}，并解绑冲突项「{}」",
+                action.label_zh(),
+                def_label,
+                other.label_zh()
+            ),
+            None => format!("已恢复「{}」为默认 {}", action.label_zh(), def_label),
+        });
+        tracing::info!(
+            action = action.id(),
+            unbound = unbound.map(|a| a.id()),
+            "shortcuts_reset"
+        );
+        self.save_settings();
+    }
+
+    pub fn reset_all_shortcuts(&mut self) {
+        self.shortcuts.reset_all();
+        self.recording_shortcut = None;
+        self.shortcut_feedback = Some("已恢复全部默认快捷键".to_string());
+        tracing::info!(scope = "all", "shortcuts_reset");
         self.save_settings();
     }
 

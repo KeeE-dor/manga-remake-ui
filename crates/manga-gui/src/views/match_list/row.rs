@@ -129,27 +129,32 @@ pub(super) fn render_match_row(
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
+                    .child({
+                        let hover_border = pal.checkbox_border_hover;
                         div()
-                            .w(px(14.0))
-                            .h(px(14.0))
+                            .w(px(16.0))
+                            .h(px(16.0))
                             .flex_shrink_0()
-                            .rounded(px(3.0))
+                            .rounded(px(4.0))
                             .border_1()
                             .border_color(rgb(if is_multi_selected {
                                 pal.accent
                             } else {
-                                pal.border
+                                pal.checkbox_border
                             }))
-                            .bg(if is_multi_selected {
-                                rgb(pal.accent)
+                            .bg(rgb(if is_multi_selected {
+                                pal.accent
                             } else {
-                                rgba(0x00000000)
+                                pal.checkbox_bg
+                            }))
+                            .when(!is_multi_selected, |el| {
+                                el.hover(move |s| s.border_color(rgb(hover_border)))
                             })
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
                             .text_color(rgb(pal.accent_text))
                             .cursor_pointer()
                             .when(is_multi_selected, |el| el.child("✓"))
@@ -159,8 +164,8 @@ pub(super) fn render_match_row(
                                     this.state.toggle_row_checkbox(idx);
                                     cx.notify();
                                 });
-                            }),
-                    )
+                            })
+                    })
                     .text_xs()
                     .font_family(crate::ui::theme::MONO_FONT)
                     .text_color(rgb(pal.text_subtle))

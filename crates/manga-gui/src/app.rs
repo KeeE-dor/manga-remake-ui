@@ -24,6 +24,8 @@ pub struct MangaRemakeApp {
     pub last_thumb_folder_key: (PathBuf, PathBuf),
     pub editor_focus: FocusHandle,
     pub editor_needs_focus: bool,
+    pub settings_focus: FocusHandle,
+    pub settings_needs_focus: bool,
     pub editor_canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub editor_left_viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub editor_right_viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -53,6 +55,7 @@ pub fn settings_tab_index(sec: SettingsSection) -> usize {
         SettingsSection::Models => 0,
         SettingsSection::AlignSegment => 1,
         SettingsSection::ExportRename => 2,
+        SettingsSection::Shortcuts => 3,
     }
 }
 
@@ -71,6 +74,8 @@ impl MangaRemakeApp {
             last_thumb_folder_key,
             editor_focus: cx.focus_handle(),
             editor_needs_focus,
+            settings_focus: cx.focus_handle(),
+            settings_needs_focus: false,
             editor_canvas_bounds: Rc::new(Cell::new(Bounds::default())),
             editor_left_viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             editor_right_viewport_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -225,14 +230,26 @@ impl Render for MangaRemakeApp {
                         entity.clone(),
                     ))
             }
-            ActiveTab::Settings => div()
+            ActiveTab::Settings => {
+                if self.settings_needs_focus {
+                    self.settings_needs_focus = false;
+                    window.focus(&self.settings_focus);
+                }
+                div()
                 .flex_1()
                 .h_full()
                 .p(px(20.0))
                 .bg(rgb(pal.bg_app))
                 .overflow_hidden()
                 .flex()
-                .child(render_settings_view(&self.state, &pal, &self.anim, entity.clone())),
+                .child(render_settings_view(
+                    &self.state,
+                    &pal,
+                    &self.anim,
+                    self.settings_focus.clone(),
+                    entity.clone(),
+                ))
+            }
             ActiveTab::Remake => {
                 let match_list = render_match_list(
                     &self.state,
@@ -710,39 +727,42 @@ pub fn handle_editor_key_down(
     if app.state.active_tab != ActiveTab::Editor {
         return;
     }
-    let key = ev.keystroke.key.as_str();
-    let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
-    let alt = ev.keystroke.modifiers.alt;
-    match key {
-        "left" | "up" if !ctrl && !alt => {
+    let Some(combo) = crate::shortcuts::KeyCombo::from_keystroke(&ev.keystroke) else {
+        return;
+    };
+    let Some(action) = app.state.shortcuts.action_for_combo(&combo) else {
+        return;
+    };
+    match action {
+        crate::shortcuts::ShortcutAction::PrevPage => {
             if let Some(pos) = app.state.editor_step_page(-1) {
                 app.editor_queue_scroll
                     .scroll_to_item(pos, gpui::ScrollStrategy::Center);
                 cx.notify();
             }
         }
-        "right" | "down" if !ctrl && !alt => {
+        crate::shortcuts::ShortcutAction::NextPage => {
             if let Some(pos) = app.state.editor_step_page(1) {
                 app.editor_queue_scroll
                     .scroll_to_item(pos, gpui::ScrollStrategy::Center);
                 cx.notify();
             }
         }
-        "[" => {
+        crate::shortcuts::ShortcutAction::BrushSmaller => {
             app.state.editor_adjust_brush(-4);
             cx.notify();
         }
-        "]" => {
+        crate::shortcuts::ShortcutAction::BrushLarger => {
             app.state.editor_adjust_brush(4);
             cx.notify();
         }
-        "s" | "S" if ctrl => {
+        crate::shortcuts::ShortcutAction::SavePage => {
             if let Err(e) = app.state.save_current_editor_page_async() {
                 app.state.error_message = Some(e);
             }
             cx.notify();
         }
-        "z" | "Z" if ctrl => {
+        crate::shortcuts::ShortcutAction::Undo => {
             let (undone, dropped) = app.state.editor_undo();
             for old in dropped {
                 let _ = win.drop_image(old);
@@ -751,24 +771,51 @@ pub fn handle_editor_key_down(
                 cx.notify();
             }
         }
-        "\\" => {
+        crate::shortcuts::ShortcutAction::ToggleMaskOverlay => {
             for old in app.state.editor_toggle_mask_overlay() {
                 let _ = win.drop_image(old);
             }
             cx.notify();
         }
-        "0" => {
+        crate::shortcuts::ShortcutAction::ResetView => {
             app.state.editor_reset_view();
             cx.notify();
         }
-        "v" | "V" if !ctrl => {
+        crate::shortcuts::ShortcutAction::CycleStageLayer => {
             app.state.editor_cycle_stage_layer();
             cx.notify();
         }
-        "escape" => {
+        crate::shortcuts::ShortcutAction::CloseEditor => {
             app.state.close_editor();
             cx.notify();
         }
-        _ => {}
     }
+}
+
+pub fn handle_settings_key_down(
+    app: &mut MangaRemakeApp,
+    ev: &KeyDownEvent,
+    cx: &mut Context<MangaRemakeApp>,
+) {
+    if app.state.active_tab != ActiveTab::Settings
+        || app.state.settings_section != SettingsSection::Shortcuts
+    {
+        return;
+    }
+    let Some(action) = app.state.recording_shortcut else {
+        return;
+    };
+    let Some(combo) = crate::shortcuts::KeyCombo::from_keystroke(&ev.keystroke) else {
+        return;
+    };
+    if combo.is_plain_escape() {
+        app.state.recording_shortcut = None;
+        app.state.shortcut_feedback = None;
+        cx.stop_propagation();
+        cx.notify();
+        return;
+    }
+    let _ = app.state.update_shortcut(action, combo);
+    cx.stop_propagation();
+    cx.notify();
 }

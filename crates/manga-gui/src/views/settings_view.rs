@@ -1,9 +1,9 @@
-use crate::app::{settings_tab_index, MangaRemakeApp};
+use crate::app::{handle_settings_key_down, settings_tab_index, MangaRemakeApp};
 use crate::state::{AppState, SettingsSection, ThemeMode};
 use crate::ui::anim::{ease_out_cubic, UiAnimations};
 use crate::ui::controls::stepper_control;
 use crate::views::sidebar::ThemePalette;
-use gpui::{div, prelude::*, px, rgb, AnyElement, Entity, MouseButton};
+use gpui::{div, prelude::*, px, rgb, AnyElement, Entity, FocusHandle, KeyDownEvent, MouseButton};
 use manga_core::config::{AlignMode, MatcherModel, OutputFormat, OutputMode};
 use manga_core::logging::LogLevel;
 
@@ -15,12 +15,14 @@ pub fn render_settings_view(
     state: &AppState,
     pal: &ThemePalette,
     anim: &UiAnimations,
+    settings_focus: FocusHandle,
     entity: Entity<MangaRemakeApp>,
 ) -> AnyElement {
     let tabs = [
         (SettingsSection::Models, "常规"),
         (SettingsSection::AlignSegment, "直覆与对齐"),
         (SettingsSection::ExportRename, "导出与命名"),
+        (SettingsSection::Shortcuts, "快捷键"),
     ];
 
     // Smooth near-critically damped sliding underline indicator (no wobble/jitter).
@@ -63,6 +65,10 @@ pub fn render_settings_view(
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     ent.update(cx, |this, cx| {
                         this.state.settings_section = sec;
+                        if sec != SettingsSection::Shortcuts {
+                            this.state.recording_shortcut = None;
+                            this.state.shortcut_feedback = None;
+                        }
                         this.state.open_settings_dropdown = None;
                         this.state.hovered_setting_id = None;
                         this.anim.set_settings_target(settings_tab_index(sec));
@@ -90,12 +96,14 @@ pub fn render_settings_view(
                 )
         }));
 
+    let ent_key = entity.clone();
     let content = match state.settings_section {
         SettingsSection::Models => {
             render_general_section(state, pal, anim, entity)
         }
         SettingsSection::AlignSegment => render_koharu_align_section(state, pal, anim, entity),
         SettingsSection::ExportRename => render_export_rename_section(state, pal, anim, entity),
+        SettingsSection::Shortcuts => render_shortcuts_section(state, pal, entity),
     };
 
     div()
@@ -105,6 +113,12 @@ pub fn render_settings_view(
         .flex_col()
         .gap(px(18.0))
         .overflow_hidden()
+        .track_focus(&settings_focus)
+        .on_key_down(move |ev: &KeyDownEvent, _win, cx| {
+            ent_key.update(cx, |this, cx| {
+                handle_settings_key_down(this, ev, cx);
+            });
+        })
         .child(nav_bar)
         .child(
             div()
@@ -680,6 +694,240 @@ fn render_export_rename_section(
         .gap(px(20.0))
         .child(export_group)
         .child(rename_group)
+        .into_any_element()
+}
+
+fn render_shortcuts_section(
+    state: &AppState,
+    pal: &ThemePalette,
+    entity: Entity<MangaRemakeApp>,
+) -> AnyElement {
+    let ent_reset_all = entity.clone();
+    let all_default = state.shortcuts.is_all_default();
+    let header = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(pal.text_main))
+                        .child("编辑器快捷键"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(pal.text_muted))
+                        .child("点击按键后直接按下新组合键，按 Esc 取消"),
+                ),
+        )
+        .child(
+            div()
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(rgb(pal.bg_card))
+                .border_1()
+                .border_color(rgb(pal.border))
+                .text_xs()
+                .text_color(rgb(if all_default {
+                    pal.text_subtle
+                } else {
+                    pal.text_main
+                }))
+                .when(!all_default, |el| el.cursor_pointer())
+                .child("全部恢复默认")
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    if all_default {
+                        return;
+                    }
+                    ent_reset_all.update(cx, |this, cx| {
+                        this.state.reset_all_shortcuts();
+                        cx.notify();
+                    });
+                }),
+        );
+
+    let rows: Vec<AnyElement> = crate::shortcuts::ShortcutAction::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &action)| {
+            let has_divider = i + 1 < crate::shortcuts::ShortcutAction::ALL.len();
+            render_shortcut_row(state, pal, action, has_divider, entity.clone())
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(header)
+        .when_some(state.shortcut_feedback.as_deref(), |el, msg| {
+            el.child(render_shortcut_feedback(pal, msg))
+        })
+        .child(setting_group(pal, "键盘绑定", rows))
+        .into_any_element()
+}
+
+fn render_shortcut_feedback(pal: &ThemePalette, msg: &str) -> AnyElement {
+    let is_conflict = msg.contains("占用");
+    let (bg, fg) = if is_conflict {
+        (pal.heat_low_bg, pal.heat_low_text)
+    } else {
+        (pal.heat_mid_bg, pal.heat_mid_text)
+    };
+    div()
+        .w_full()
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .bg(rgb(bg))
+        .text_xs()
+        .text_color(rgb(fg))
+        .child(msg.to_string())
+        .into_any_element()
+}
+
+fn render_shortcut_row(
+    state: &AppState,
+    pal: &ThemePalette,
+    action: crate::shortcuts::ShortcutAction,
+    has_divider: bool,
+    entity: Entity<MangaRemakeApp>,
+) -> AnyElement {
+    let is_recording = state.recording_shortcut == Some(action);
+    let is_default = state.shortcuts.is_default(action);
+    let binding = state.shortcuts.get(action);
+    let is_unbound = !is_recording && binding.is_none();
+    let combo_label = if is_recording {
+        "请按键… (Esc 取消)".to_string()
+    } else {
+        binding
+            .map(|c| c.display_label())
+            .unwrap_or_else(|| "未绑定".to_string())
+    };
+    let hover_border = pal.checkbox_border_hover;
+    let ent_bind = entity.clone();
+    let ent_reset = entity;
+
+    div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(12.0))
+        .when(has_divider, |el| {
+            el.border_b_1().border_color(rgb(pal.border_row))
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(pal.text_main))
+                        .child(action.label_zh()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(pal.text_muted))
+                        .child(action.desc_zh()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .min_w(px(108.0))
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(rgb(if is_recording {
+                            pal.bg_hover
+                        } else {
+                            pal.bg_panel
+                        }))
+                        .border_1()
+                        .border_color(rgb(if is_recording {
+                            pal.accent
+                        } else {
+                            pal.checkbox_border
+                        }))
+                        .when(!is_recording, |el| {
+                            el.hover(move |s| s.border_color(rgb(hover_border)))
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_family(crate::ui::theme::MONO_FONT)
+                        .text_color(rgb(if is_recording {
+                            pal.accent_text_fg
+                        } else if is_unbound {
+                            pal.text_subtle
+                        } else {
+                            pal.text_main
+                        }))
+                        .child(combo_label)
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            ent_bind.update(cx, |this, cx| {
+                                if this.state.recording_shortcut == Some(action) {
+                                    this.state.recording_shortcut = None;
+                                } else {
+                                    this.state.recording_shortcut = Some(action);
+                                    this.state.shortcut_feedback = None;
+                                    this.settings_needs_focus = true;
+                                    window.focus(&this.settings_focus);
+                                }
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .text_xs()
+                        .text_color(rgb(if is_default {
+                            pal.text_subtle
+                        } else {
+                            pal.text_muted
+                        }))
+                        .when(!is_default, |el| el.cursor_pointer())
+                        .child("重置")
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            if is_default {
+                                return;
+                            }
+                            ent_reset.update(cx, |this, cx| {
+                                this.state.reset_shortcut(action);
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
         .into_any_element()
 }
 

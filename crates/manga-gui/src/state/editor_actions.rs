@@ -1631,6 +1631,10 @@ impl AppState {
             self.editor_stage_layer = crate::editor::EditorStageLayer::Output;
             self.release_idle_editor_workers();
         }
+        if self.active_tab == ActiveTab::Settings && tab != ActiveTab::Settings {
+            self.recording_shortcut = None;
+            self.shortcut_feedback = None;
+        }
         self.active_tab = tab;
         self.drawer_open = false;
         self.open_settings_dropdown = None;

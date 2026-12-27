@@ -246,7 +246,7 @@ fn render_empty_state(
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(pal.accent_text))
-                        .child("匹配")
+                        .child("算法匹配")
                         .on_mouse_down(MouseButton::Left, move |_ev, _win, cx| {
                             ent_m.update(cx, |this, cx| {
                                 this.state.run_match_job();

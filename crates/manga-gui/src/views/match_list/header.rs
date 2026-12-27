@@ -127,7 +127,7 @@ pub(super) fn render_header_row(
                             .bg(rgb(pal.bg_hover))
                             .text_xs()
                             .text_color(rgb(pal.text_main))
-                            .child("匹配")
+                            .child("算法匹配")
                             .on_mouse_down(MouseButton::Left, move |_ev, _win, cx| {
                                 ent_match.update(cx, |this, cx| {
                                     this.state.run_match_job();

@@ -604,6 +604,9 @@
             active_tab: ActiveTab::Remake,
             theme: ThemeMode::Dark,
             log_level: manga_core::logging::LogLevel::Info,
+            shortcuts: crate::shortcuts::ShortcutBindings::default(),
+            recording_shortcut: None,
+            shortcut_feedback: None,
             raw_pages: Vec::new(),
             candidate_pages: Vec::new(),
             match_items: Vec::new(),
@@ -723,6 +726,7 @@
             drawer_open: true,
             editor_auto_save_on_switch: true,
             log_level: manga_core::logging::LogLevel::Info,
+            shortcuts: crate::shortcuts::ShortcutBindings::default(),
         });
 
         assert_eq!(state.config.matcher_model, MatcherModel::Dinov2);
@@ -1527,7 +1531,7 @@
         st.start_editor_queue_load_async();
         wait_queue(&mut st);
         assert!(st.match_items.is_empty());
-        assert_eq!(st.status_message, "就绪 · 点击「匹配」开始配对");
+        assert_eq!(st.status_message, "就绪 · 点击「算法匹配」开始配对");
 
         // 2. Persist match state with similarity, manual lock, and exclusion.
         st.run_by_order_match();
@@ -3774,10 +3778,41 @@
             drawer_open: st.drawer_open,
             editor_auto_save_on_switch: st.editor_auto_save_on_switch,
             log_level: st.log_level,
+            shortcuts: st.shortcuts.clone(),
         };
         let serialized = serde_json::to_string(&payload).unwrap();
         let roundtripped: PersistedSettings = serde_json::from_str(&serialized).unwrap();
         assert_eq!(roundtripped.log_level, LogLevel::Debug);
+
+        // 4. Shortcuts legacy fallback, roundtrip & partial field default fill.
+        let mut legacy_sc_val = serde_json::to_value(PersistedSettings::default()).unwrap();
+        legacy_sc_val.as_object_mut().unwrap().remove("shortcuts");
+        let legacy_sc_json = serde_json::to_string(&legacy_sc_val).unwrap();
+        let parsed_sc_legacy: PersistedSettings = serde_json::from_str(&legacy_sc_json).unwrap();
+        assert_eq!(
+            parsed_sc_legacy
+                .shortcuts
+                .get(crate::shortcuts::ShortcutAction::CycleStageLayer),
+            Some(&crate::shortcuts::KeyCombo::new("space", false, false, false))
+        );
+
+        st.apply_loaded_settings_json(&legacy_sc_json);
+        assert!(st.shortcuts.is_all_default());
+
+        let custom_json =
+            r#"{"theme":"Dark","active_tab":"Remake","drawer_open":false,"shortcuts":{"cycle_stage_layer":{"key":"v"}}}"#;
+        st.apply_loaded_settings_json(custom_json);
+        assert_eq!(
+            st.shortcuts
+                .get(crate::shortcuts::ShortcutAction::CycleStageLayer),
+            Some(&crate::shortcuts::KeyCombo::new("v", false, false, false))
+        );
+        assert!(st
+            .shortcuts
+            .is_default(crate::shortcuts::ShortcutAction::SavePage));
+
+        st.apply_loaded_settings_json(&legacy_sc_json);
+        assert!(st.shortcuts.is_all_default());
 
         // 3. `set_log_level` immediately updates runtime level; restore Info afterwards.
         st.set_log_level(LogLevel::Warn);
