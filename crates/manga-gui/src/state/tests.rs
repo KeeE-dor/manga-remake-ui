@@ -605,6 +605,7 @@
             config: RemakeConfig::default(),
             active_tab: ActiveTab::Remake,
             theme: ThemeMode::Dark,
+            log_level: manga_core::logging::LogLevel::Info,
             raw_pages: Vec::new(),
             candidate_pages: Vec::new(),
             match_items: Vec::new(),
@@ -728,6 +729,7 @@
             active_tab: ActiveTab::Remake,
             drawer_open: true,
             editor_auto_save_on_switch: true,
+            log_level: manga_core::logging::LogLevel::Info,
         });
 
         assert_eq!(state.config.matcher_model, MatcherModel::Dinov2);
@@ -3773,4 +3775,46 @@
             pending.get(&mrp1).is_some_and(|s| !s.save_failed),
             "in-flight non-failed save snapshot must not be evicted"
         );
+    }
+
+    #[test]
+    fn test_log_level_persistence_and_runtime_switch() {
+        use manga_core::logging::{current_level, set_level, LogLevel};
+
+        // 1. Legacy settings JSON without `log_level` defaults to LogLevel::Info.
+        let mut legacy_val = serde_json::to_value(PersistedSettings::default()).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("log_level");
+        let legacy_json = serde_json::to_string(&legacy_val).unwrap();
+        let parsed_legacy: PersistedSettings = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(parsed_legacy.log_level, LogLevel::Info);
+
+        let mut st = make_test_state();
+        st.apply_loaded_settings_json(&legacy_json);
+        assert_eq!(st.log_level, LogLevel::Info);
+
+        // 2. Settings JSON with `"log_level": "debug"` deserializes and roundtrips.
+        let debug_json =
+            r#"{"theme":"Dark","active_tab":"Remake","drawer_open":false,"log_level":"debug"}"#;
+        st.apply_loaded_settings_json(debug_json);
+        assert_eq!(st.log_level, LogLevel::Debug);
+
+        let payload = PersistedSettings {
+            config: st.config.clone(),
+            theme: st.theme,
+            active_tab: st.active_tab,
+            drawer_open: st.drawer_open,
+            editor_auto_save_on_switch: st.editor_auto_save_on_switch,
+            log_level: st.log_level,
+        };
+        let serialized = serde_json::to_string(&payload).unwrap();
+        let roundtripped: PersistedSettings = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtripped.log_level, LogLevel::Debug);
+
+        // 3. `set_log_level` immediately updates runtime level; restore Info afterwards.
+        st.set_log_level(LogLevel::Warn);
+        assert_eq!(st.log_level, LogLevel::Warn);
+        assert_eq!(current_level(), LogLevel::Warn);
+
+        set_level(LogLevel::Info);
+        assert_eq!(current_level(), LogLevel::Info);
     }

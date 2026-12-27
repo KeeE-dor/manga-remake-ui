@@ -182,13 +182,17 @@ impl AppState {
         if self.editor_remake_active_row.is_none() {
             self.editor_remake_active_row = Some(row_idx);
             self.status_message = format!("正在重嵌：{title}");
+            tracing::info!(
+                row_idx,
+                pending_count = self.editor_remake_pending_count(),
+                "editor_remake_enqueued"
+            );
             self.dispatch_editor_remake(row_idx);
         } else {
             self.editor_remake_queue.push_back(row_idx);
-            self.status_message = format!(
-                "已加入重嵌队列：{title}（队列共 {} 页）",
-                self.editor_remake_pending_count()
-            );
+            let pending_count = self.editor_remake_pending_count();
+            tracing::info!(row_idx, pending_count, "editor_remake_enqueued");
+            self.status_message = format!("已加入重嵌队列：{title}（队列共 {pending_count} 页）");
         }
     }
 
@@ -264,6 +268,11 @@ impl AppState {
         let cfg_v2 = frozen_plan.config_snapshot.clone();
         let page_plan = frozen_plan.pages[0].clone();
         let cfg_key = format!("{cfg_v2:?}:{no_mask}");
+        tracing::info!(
+            row_idx,
+            pending_count = self.editor_remake_pending_count(),
+            "editor_remake_started"
+        );
 
         if self.runtime.editor_remake_cfg_key.as_deref() != Some(cfg_key.as_str())
             || self.runtime.editor_remake_tx.is_none()
@@ -296,13 +305,20 @@ impl AppState {
                             {
                                 Ok(e) => cached_engine = Some(e),
                                 Err(e) => {
+                                    let err_msg = format!("渲染引擎初始化失败: {e}");
+                                    tracing::warn!(
+                                        row_idx = req.row_idx,
+                                        elapsed_ms = start.elapsed().as_millis(),
+                                        error = %err_msg,
+                                        "editor_remake_failed"
+                                    );
                                     let _ = worker_tx.send(WorkerEvent::EditorRemakePageFinished {
                                         gen: req.gen,
                                         row_idx: req.row_idx,
                                         png_path,
                                         issue_pixel_count: 0,
                                         data: None,
-                                        result: Err(format!("渲染引擎初始化失败: {e}")),
+                                        result: Err(err_msg),
                                     });
                                     continue;
                                 }
@@ -314,13 +330,20 @@ impl AppState {
                             match engine.render_page_from_plan(&req.page_plan, &req.cfg_v2, &ctx) {
                                 Ok(l) => l,
                                 Err(e) => {
+                                    let err_msg = format!("重嵌失败: {e}");
+                                    tracing::warn!(
+                                        row_idx = req.row_idx,
+                                        elapsed_ms = start.elapsed().as_millis(),
+                                        error = %err_msg,
+                                        "editor_remake_failed"
+                                    );
                                     let _ = worker_tx.send(WorkerEvent::EditorRemakePageFinished {
                                         gen: req.gen,
                                         row_idx: req.row_idx,
                                         png_path,
                                         issue_pixel_count: 0,
                                         data: None,
-                                        result: Err(format!("重嵌失败: {e}")),
+                                        result: Err(err_msg),
                                     });
                                     continue;
                                 }
@@ -387,6 +410,12 @@ impl AppState {
                             }
                         }
                         if let Err(err) = save_res {
+                            tracing::warn!(
+                                row_idx = req.row_idx,
+                                elapsed_ms = start.elapsed().as_millis(),
+                                error = %err,
+                                "editor_remake_failed"
+                            );
                             let _ = worker_tx.send(WorkerEvent::EditorRemakePageFinished {
                                 gen: req.gen,
                                 row_idx: req.row_idx,
@@ -422,6 +451,12 @@ impl AppState {
                         ) {
                             Ok(s) => s,
                             Err(msg) => {
+                                tracing::warn!(
+                                    row_idx = req.row_idx,
+                                    elapsed_ms = start.elapsed().as_millis(),
+                                    error = %msg,
+                                    "editor_remake_failed"
+                                );
                                 let _ = worker_tx.send(WorkerEvent::EditorRemakePageFinished {
                                     gen: req.gen,
                                     row_idx: req.row_idx,
@@ -433,6 +468,13 @@ impl AppState {
                                 continue;
                             }
                         };
+                        let elapsed_ms = start.elapsed().as_millis();
+                        tracing::info!(
+                            row_idx = req.row_idx,
+                            elapsed_ms,
+                            issue_px = issue_pixel_count,
+                            "editor_remake_done"
+                        );
                         let data = PreviewData {
                             title: req.raw_page.display_name,
                             raw_image,
@@ -441,7 +483,7 @@ impl AppState {
                             width: w,
                             height: h,
                             warning,
-                            elapsed_ms: start.elapsed().as_millis(),
+                            elapsed_ms,
                             page_reports: layers.reports,
                             editor: Some(session),
                         };
@@ -654,6 +696,13 @@ impl AppState {
                                     data,
                                 });
                             } else {
+                                tracing::info!(
+                                    row_idx = req.row_idx,
+                                    from_pending = true,
+                                    from_prefetch = false,
+                                    elapsed_ms = data.elapsed_ms,
+                                    "editor_page_loaded"
+                                );
                                 let _ = worker_tx.send(WorkerEvent::PreviewFinished {
                                     seq: req.seq,
                                     data,
@@ -710,6 +759,13 @@ impl AppState {
                                         data,
                                     });
                                 } else {
+                                    tracing::info!(
+                                        row_idx = req.row_idx,
+                                        from_pending = false,
+                                        from_prefetch = false,
+                                        elapsed_ms = data.elapsed_ms,
+                                        "editor_page_loaded"
+                                    );
                                     let _ = worker_tx.send(WorkerEvent::PreviewFinished {
                                         seq: req.seq,
                                         data,
@@ -791,6 +847,14 @@ impl AppState {
                                         continue;
                                     }
                                 };
+                                let elapsed_ms = start.elapsed().as_millis();
+                                tracing::info!(
+                                    row_idx = req.row_idx,
+                                    from_pending = false,
+                                    from_prefetch = false,
+                                    elapsed_ms,
+                                    "editor_page_loaded"
+                                );
                                 let _ = worker_tx.send(WorkerEvent::PreviewFinished {
                                     seq: req.seq,
                                     data: PreviewData {
@@ -801,7 +865,7 @@ impl AppState {
                                         width: w,
                                         height: h,
                                         warning,
-                                        elapsed_ms: start.elapsed().as_millis(),
+                                        elapsed_ms,
                                         page_reports: layers.reports,
                                         editor: Some(session),
                                     },
@@ -1287,6 +1351,7 @@ impl AppState {
                 .name("editor-save-worker".into())
                 .spawn(move || {
                     while let Ok(req) = save_rx.recv() {
+                        let start = Instant::now();
                         let mut meta = req.meta;
                         let issue_pixel_count = if req.recompute_issue_pixels {
                             let cnt = req.review_text.as_ref().map_or(0, |text| {
@@ -1336,6 +1401,22 @@ impl AppState {
                                     }
                                 }
                             }
+                        }
+                        let elapsed_ms = start.elapsed().as_millis();
+                        match &res {
+                            Ok(()) => tracing::info!(
+                                row_idx = req.row_idx,
+                                save_seq = req.save_seq,
+                                elapsed_ms,
+                                "editor_save_done"
+                            ),
+                            Err(err) => tracing::error!(
+                                row_idx = req.row_idx,
+                                save_seq = req.save_seq,
+                                elapsed_ms,
+                                error = %err,
+                                "editor_save_failed"
+                            ),
                         }
                         let _ = worker_tx.send(WorkerEvent::EditorPageSaved {
                             save_seq: req.save_seq,
@@ -1397,6 +1478,7 @@ impl AppState {
             return Err(format!("提交后台导出任务失败: {e}"));
         }
         self.editor_save_in_flight += 1;
+        tracing::info!(row_idx, save_seq, "editor_save_queued");
         if let Some(editor) = self.preview.as_mut().and_then(|p| p.editor.as_mut()) {
             if editor.row_idx == row_idx {
                 editor.mark_saved();
@@ -1461,6 +1543,13 @@ impl AppState {
                 self.preview_open = true;
                 self.error_message = None;
                 self.status_message = format!("已切换：{}（预读秒开）", title);
+                tracing::info!(
+                    row_idx = target_row,
+                    from_pending = false,
+                    from_prefetch = true,
+                    elapsed_ms = 0u128,
+                    "editor_page_loaded"
+                );
                 self.prefetch_adjacent_editor_page(target_row);
                 return;
             }

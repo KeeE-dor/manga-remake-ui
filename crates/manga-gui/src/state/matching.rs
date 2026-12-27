@@ -422,6 +422,12 @@ impl AppState {
 
         let raw_dir = self.config.match_to_dir.clone();
         let top_dir = self.config.match_from_dir.clone();
+        tracing::info!(
+            by_name,
+            raw_dir = %raw_dir.display(),
+            top_dir = %top_dir.display(),
+            "simple_match_job_started"
+        );
         let raw_recursive = self.config.match_to_son;
         let top_recursive = self.config.match_from_son;
         let tx = self.runtime.event_tx.clone();
@@ -585,6 +591,12 @@ impl AppState {
             }
         };
         let cfg = frozen_plan.config_snapshot.to_legacy();
+        tracing::info!(
+            matcher = ?cfg.matcher_model,
+            raw_dir = %cfg.match_to_dir.display(),
+            top_dir = %cfg.match_from_dir.display(),
+            "match_job_started"
+        );
 
         self.save_settings();
         self.error_message = None;

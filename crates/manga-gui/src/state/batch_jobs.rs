@@ -20,6 +20,7 @@ impl AppState {
             }
         }
         self.status_message = "取消中（等待当前安全边界结束）...".to_string();
+        tracing::info!(job_id = self.active_job_id, "batch_cancelled");
     }
 
     pub fn pause_batch_job(&mut self) {
@@ -38,6 +39,7 @@ impl AppState {
                 self.batch_lifecycle = paused;
             }
             self.status_message = "已暂停（当前页完成后暂停）".to_string();
+            tracing::info!(job_id = self.active_job_id, "batch_paused");
         }
     }
 
@@ -62,6 +64,7 @@ impl AppState {
             {
                 self.batch_lifecycle = next;
                 self.status_message = "已继续批量重制".to_string();
+                tracing::info!(job_id = self.active_job_id, "batch_resumed");
             }
         }
     }
@@ -309,6 +312,18 @@ impl AppState {
         self.error_message = None;
         self.active_job_id = self.active_job_id.wrapping_add(1);
         let job_id = self.active_job_id;
+        tracing::info!(
+            job_id,
+            total = indexed_pages.len(),
+            output_mode = ?cfg.output_mode,
+            output_format = ?cfg.output_format,
+            overwrite = cfg.overwrite_existing_remake,
+            roma_refine = cfg.roma_refine,
+            use_gpu = cfg.use_gpu_directml,
+            is_retry,
+            no_mask,
+            "batch_started"
+        );
         self.cancel_flag.store(false, Ordering::Relaxed);
         self.pause_flag.store(false, Ordering::Relaxed);
         self.pause_notify.1.notify_all();
@@ -1008,6 +1023,17 @@ pub(super) fn handle_reused_page(
         warning: Some(reuse_note.into()),
     });
     outcomes.push(outcome.clone());
+    tracing::info!(
+        job_id = ctx.job_id,
+        row_idx,
+        reused = true,
+        status = ?outcome.status,
+        export_ms = 0u128,
+        mrp_ms = 0u128,
+        elapsed_ms = 0u128,
+        issue_px = 0usize,
+        "batch_page_done"
+    );
     let _ = ctx.event_tx.send(WorkerEvent::BatchPageFinished {
         job_id: ctx.job_id,
         row_idx,
@@ -1066,6 +1092,19 @@ fn handle_render_failed(
         return false;
     }
     outcomes.push(outcome.clone());
+    tracing::warn!(
+        job_id = ctx.job_id,
+        row_idx,
+        reused = false,
+        status = ?outcome.status,
+        export_ms = 0u128,
+        mrp_ms = 0u128,
+        elapsed_ms,
+        issue_px = 0usize,
+        fatal,
+        error = %message,
+        "batch_page_done"
+    );
     let _ = ctx.event_tx.send(WorkerEvent::BatchPageFinished {
         job_id: ctx.job_id,
         row_idx,
@@ -1198,6 +1237,7 @@ fn handle_rendered_page(
             ConflictPolicy::FailOnConflict
         },
     };
+    let export_start = Instant::now();
     let export_res = exporter
         .export(&layers, &target, run_ctx)
         .map_err(|err| err.to_string())
@@ -1209,11 +1249,14 @@ fn handle_rendered_page(
                 .map(|first| (first, manifest.written_files))
                 .ok_or_else(|| "导出器未返回任何文件".to_string())
         });
+    let export_ms = export_start.elapsed().as_millis();
     match export_res {
         Ok((output_path, files)) => {
             let mut mrp_saved = false;
             let mut saved_issue_pixel_count = None;
+            let mut mrp_ms = 0u128;
             if matches!(ctx.cfg.output_mode, OutputMode::DirectImage) {
+                let mrp_start = Instant::now();
                 let (saved, issue_px, mrp_warn) = save_lightweight_mrp(
                     &ctx.cfg.match_to_dir,
                     &page_plan,
@@ -1221,6 +1264,7 @@ fn handle_rendered_page(
                     &layers,
                     &output_path,
                 );
+                mrp_ms = mrp_start.elapsed().as_millis();
                 mrp_saved = saved;
                 saved_issue_pixel_count = issue_px;
                 if let Some(mrp_warn) = mrp_warn {
@@ -1276,6 +1320,17 @@ fn handle_rendered_page(
                 elapsed_ms,
                 warning,
             });
+            tracing::info!(
+                job_id = ctx.job_id,
+                row_idx,
+                reused = false,
+                status = ?outcome.status,
+                export_ms,
+                mrp_ms,
+                elapsed_ms,
+                issue_px = saved_issue_pixel_count.unwrap_or(0),
+                "batch_page_done"
+            );
             let _ = ctx.event_tx.send(WorkerEvent::BatchPageFinished {
                 job_id: ctx.job_id,
                 row_idx,
@@ -1323,6 +1378,18 @@ fn handle_rendered_page(
             }
             outcomes.push(outcome.clone());
             *has_failed = true;
+            tracing::warn!(
+                job_id = ctx.job_id,
+                row_idx,
+                reused = false,
+                status = ?outcome.status,
+                export_ms,
+                mrp_ms = 0u128,
+                elapsed_ms,
+                issue_px = 0usize,
+                error = %e,
+                "batch_page_done"
+            );
             let _ = ctx.event_tx.send(WorkerEvent::BatchPageFinished {
                 job_id: ctx.job_id,
                 row_idx,

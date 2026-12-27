@@ -9,9 +9,42 @@ use manga_remake_ui::state::AppState;
 
 actions!(manga_remake_ui, [Quit]);
 
+fn default_log_dir() -> std::path::PathBuf {
+    directories::ProjectDirs::from("com", "MangaRemake", "MangaRemakeGPUI")
+        .map(|d| d.data_local_dir().join("logs"))
+        .unwrap_or_else(|| std::env::temp_dir().join("manga-remake-ui-logs"))
+}
+
+fn init_logging(is_cli: bool) -> Option<manga_core::logging::LogGuard> {
+    let log_dir = default_log_dir();
+    let guard = manga_core::logging::init(manga_core::logging::LogConfig {
+        log_dir: log_dir.clone(),
+        level: manga_core::logging::LogLevel::Info,
+        write_jsonl: true,
+        mirror_stderr: cfg!(debug_assertions) || is_cli,
+        ..Default::default()
+    })
+    .ok();
+    manga_core::logging::install_panic_hook();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        pid = std::process::id(),
+        log_dir = %log_dir.display(),
+        level = manga_core::logging::current_level().as_str(),
+        "app_started"
+    );
+    guard
+}
+
 fn main() {
-    if std::env::args_os().any(|v| v == "--check-models") {
+    let is_cli = std::env::args_os().any(|v| v == "--check-models");
+    let _log_guard = init_logging(is_cli);
+    if is_cli {
         if let Err(e) = check_models(std::env::args_os().any(|v| v == "--directml")) {
+            tracing::error!(error = %e, "check_models_failed");
+            manga_core::logging::flush_now();
             eprintln!("{e}");
             std::process::exit(1);
         }

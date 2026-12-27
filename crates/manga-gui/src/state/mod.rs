@@ -292,6 +292,8 @@ struct PersistedSettings {
     drawer_open: bool,
     #[serde(default = "default_true")]
     editor_auto_save_on_switch: bool,
+    #[serde(default)]
+    pub log_level: manga_core::logging::LogLevel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -320,6 +322,7 @@ pub struct AppState {
     pub config: RemakeConfig,
     pub active_tab: ActiveTab,
     pub theme: ThemeMode,
+    pub log_level: manga_core::logging::LogLevel,
     pub raw_pages: Vec<PageRef>,
     pub candidate_pages: Vec<PageRef>,
     pub match_items: Vec<MatchItem>,
@@ -417,6 +420,7 @@ impl AppState {
             config: RemakeConfig::default(),
             active_tab: ActiveTab::Remake,
             theme: ThemeMode::Dark,
+            log_level: manga_core::logging::LogLevel::Info,
             raw_pages: Vec::new(),
             candidate_pages: Vec::new(),
             match_items: Vec::new(),

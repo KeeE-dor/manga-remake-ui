@@ -62,6 +62,10 @@ impl AppState {
                     changed = true;
                 }
                 WorkerEvent::EnvHealthChecked(result) => {
+                    match &result {
+                        Ok(path) => tracing::info!(path = %path.display(), "env_health_checked"),
+                        Err(msg) => tracing::warn!(error = %msg, "env_health_check_failed"),
+                    }
                     if !self.run_state.is_running {
                         match result {
                             Ok(_) => {
@@ -125,6 +129,11 @@ impl AppState {
                     self.runtime.editor_remake_cfg_key = None;
                     self.model_download_status = None;
                     self.model_download_active = false;
+                    tracing::info!(
+                        downloaded,
+                        failed = failed.len(),
+                        "model_download_finished"
+                    );
                     if failed.is_empty() {
                         self.clear_error();
                         self.status_message = format!("模型下载完成（共 {downloaded} 个）");
@@ -191,6 +200,14 @@ impl AppState {
                     };
                     self.run_state.is_running = false;
                     self.run_state.elapsed_ms = elapsed_ms;
+                    tracing::info!(
+                        matched = matched_cnt,
+                        total = self.match_items.len(),
+                        cache_hits,
+                        cache_total,
+                        elapsed_ms,
+                        "match_finished"
+                    );
                     let cache_part = if cache_total > 0 {
                         format!(" · 缓存命中 {cache_hits}/{cache_total}")
                     } else {
@@ -219,6 +236,13 @@ impl AppState {
                     self.run_state.elapsed_ms = elapsed_ms;
                     let matched_cnt = items.iter().filter(|i| i.match_page.is_some()).count();
                     let total = items.len();
+                    tracing::info!(
+                        by_name,
+                        matched = matched_cnt,
+                        total,
+                        elapsed_ms,
+                        "simple_match_finished"
+                    );
                     self.raw_pages = raw_pages;
                     self.candidate_pages = candidate_pages;
                     self.reset_batch_history();
@@ -391,6 +415,13 @@ impl AppState {
                         .iter()
                         .filter(|o| o.status == PageOutcomeStatus::Failed)
                         .count();
+                    tracing::info!(
+                        job_id,
+                        count,
+                        failed = failed_cnt,
+                        elapsed_ms,
+                        "batch_finished"
+                    );
                     let empty = outcomes
                         .iter()
                         .filter(|o| {
@@ -756,6 +787,7 @@ impl AppState {
                     self.set_error(message.clone());
                     self.status_message = format!("错误：{message}");
                     self.env_health_status_active = false;
+                    tracing::error!(?job_id, ?preview_seq, fatal, error = %message, "job_error");
                 }
                 WorkerEvent::Error(msg) => {
                     changed = true;
@@ -767,6 +799,7 @@ impl AppState {
                     self.set_error(msg.clone());
                     self.status_message = format!("错误：{msg}");
                     self.env_health_status_active = false;
+                    tracing::error!(error = %msg, "worker_error");
                 }
             }
         }
@@ -785,6 +818,7 @@ impl AppState {
         if *slot == folder {
             return;
         }
+        tracing::info!(raw, folder = %folder.display(), "change_folder");
         *slot = folder;
         self.raw_pages.clear();
         self.candidate_pages.clear();

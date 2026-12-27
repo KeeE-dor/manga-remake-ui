@@ -5,6 +5,7 @@ use crate::ui::controls::stepper_control;
 use crate::views::sidebar::ThemePalette;
 use gpui::{div, prelude::*, px, rgb, AnyElement, Entity, MouseButton};
 use manga_core::config::{AlignMode, MatcherModel, OutputFormat, OutputMode};
+use manga_core::logging::LogLevel;
 
 const DROPDOWN_WIDTH: f32 = 168.0;
 const SETTINGS_TAB_WIDTH: f32 = 88.0;
@@ -234,7 +235,7 @@ fn render_general_section(
                 "开启后递归扫描顶图（汉化图）文件夹内的子目录，自动跳过 remake 工程目录",
                 state.config.match_from_son,
                 false,
-                entity,
+                entity.clone(),
                 |this| {
                     this.state.config.match_from_son = !this.state.config.match_from_son;
                 },
@@ -242,13 +243,108 @@ fn render_general_section(
         ],
     );
 
+    let logging_group = render_logging_group(state, pal, anim, entity);
+
     div()
         .flex()
         .flex_col()
         .gap(px(20.0))
         .child(appearance_group)
         .child(device_scan_group)
+        .child(logging_group)
         .into_any_element()
+}
+
+fn render_logging_group(
+    state: &AppState,
+    pal: &ThemePalette,
+    anim: &UiAnimations,
+    entity: Entity<MangaRemakeApp>,
+) -> AnyElement {
+    let log_dir_label = AppState::resolved_log_dir().display().to_string();
+    let log_dir_tooltip = format!("日志存储目录（点击将先刷新缓冲再打开）：{log_dir_label}");
+    let open_log_ent = entity.clone();
+
+    let level_options = [
+        LogLevel::Warn,
+        LogLevel::Info,
+        LogLevel::Debug,
+        LogLevel::Trace,
+    ]
+    .into_iter()
+    .map(|lv| {
+        (
+            lv.label(),
+            state.log_level == lv,
+            Box::new(move |this: &mut MangaRemakeApp| {
+                this.state.set_log_level(lv);
+            }) as Box<dyn Fn(&mut MangaRemakeApp) + 'static>,
+        )
+    })
+    .collect();
+
+    setting_group(
+        pal,
+        "诊断日志",
+        vec![
+            setting_select_row(
+                state,
+                pal,
+                anim,
+                "log_level",
+                "日志级别",
+                "实时热切换日志详细度，同时输出 app.log 与 events.jsonl（支持环境变量 MANGA_LOG_LEVEL 覆盖）",
+                state.log_level.label(),
+                true,
+                entity.clone(),
+                level_options,
+            ),
+            setting_row(
+                state,
+                pal,
+                anim,
+                "open_log_dir",
+                "打开日志目录",
+                &log_dir_tooltip,
+                false,
+                entity,
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .max_w(px(220.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .text_color(rgb(pal.text_muted))
+                            .child(log_dir_label),
+                    )
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(rgb(pal.bg_panel))
+                            .border_1()
+                            .border_color(rgb(pal.border))
+                            .text_xs()
+                            .text_color(rgb(pal.text_main))
+                            .child("打开日志目录")
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                open_log_ent.update(cx, |this, cx| {
+                                    this.state.open_log_directory();
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .into_any_element(),
+            ),
+        ],
+    )
 }
 
 fn render_koharu_align_section(

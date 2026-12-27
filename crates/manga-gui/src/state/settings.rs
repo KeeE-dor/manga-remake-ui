@@ -15,7 +15,7 @@ impl AppState {
             Ok(v) => v,
             Err(err) => {
                 let msg = format!("设置文件 JSON 解析失败（已保留默认配置）：{err}");
-                eprintln!("[settings] {msg}");
+                tracing::warn!(error = %err, "settings_json_parse_failed");
                 self.config_warning = Some(msg.clone());
                 self.error_message = Some(msg.clone());
                 self.status_message = msg;
@@ -24,7 +24,7 @@ impl AppState {
         };
         let Some(obj) = value.as_object() else {
             let msg = "设置文件根节点不是 JSON 对象（已保留默认配置）".to_string();
-            eprintln!("[settings] {msg}");
+            tracing::warn!("settings_json_root_not_object");
             self.config_warning = Some(msg.clone());
             self.error_message = Some(msg.clone());
             self.status_message = msg;
@@ -51,6 +51,15 @@ impl AppState {
             .and_then(|v| v.as_bool())
         {
             self.editor_auto_save_on_switch = v;
+        }
+        if let Some(level) = obj
+            .get("log_level")
+            .and_then(|v| serde_json::from_value::<manga_core::logging::LogLevel>(v.clone()).ok())
+        {
+            self.log_level = level;
+            if manga_core::logging::env_log_level_override().is_none() {
+                manga_core::logging::set_level(level);
+            }
         }
 
         let cfg_raw = if let Some(cfg_val) = obj.get("config") {
@@ -115,6 +124,7 @@ impl AppState {
         self.active_tab = saved.active_tab;
         self.drawer_open = saved.drawer_open;
         self.editor_auto_save_on_switch = saved.editor_auto_save_on_switch;
+        self.log_level = saved.log_level;
 
         let warnings = unavailable_capability_warnings(&self.config);
         if !warnings.is_empty() {
@@ -208,7 +218,7 @@ impl AppState {
         };
         if let Some(parent) = path.parent() {
             if let Err(err) = fs::create_dir_all(parent) {
-                eprintln!("[settings] 创建配置目录失败 {}: {err}", parent.display());
+                tracing::error!(dir = %parent.display(), error = %err, "settings_create_dir_failed");
                 return;
             }
         }
@@ -218,18 +228,81 @@ impl AppState {
             active_tab: self.active_tab,
             drawer_open: self.drawer_open,
             editor_auto_save_on_switch: self.editor_auto_save_on_switch,
+            log_level: self.log_level,
         };
         match serde_json::to_string_pretty(&payload) {
             Ok(json) => {
                 if let Err(err) = write_file_atomic(&path, &json) {
-                    eprintln!("[settings] 保存配置失败 {}: {err}", path.display());
+                    tracing::error!(path = %path.display(), error = %err, "settings_save_failed");
                 }
             }
             Err(err) => {
-                eprintln!("[settings] 序列化配置失败: {err}");
+                tracing::error!(error = %err, "settings_serialize_failed");
             }
         }
     }
+
+    pub fn set_log_level(&mut self, level: manga_core::logging::LogLevel) {
+        self.log_level = level;
+        manga_core::logging::set_level(level);
+        tracing::info!(level = level.as_str(), "log_level_changed");
+        self.save_settings();
+    }
+
+    pub fn resolved_log_dir() -> PathBuf {
+        manga_core::logging::current_log_dir().unwrap_or_else(|| {
+            directories::ProjectDirs::from("com", "MangaRemake", "MangaRemakeGPUI")
+                .map(|d| d.data_local_dir().join("logs"))
+                .unwrap_or_else(|| std::env::temp_dir().join("manga-remake-ui-logs"))
+        })
+    }
+
+    pub fn open_log_directory(&mut self) {
+        manga_core::logging::flush_now();
+        let dir = Self::resolved_log_dir();
+        if let Err(err) = fs::create_dir_all(&dir) {
+            let msg = format!("无法创建日志目录 {}：{err}", dir.display());
+            tracing::error!(dir = %dir.display(), error = %err, "open_log_dir_create_failed");
+            self.set_error(msg.clone());
+            self.status_message = format!("错误：{msg}");
+            return;
+        }
+        match open_dir_in_file_manager(&dir) {
+            Ok(()) => {
+                tracing::info!(dir = %dir.display(), "log_dir_opened");
+                self.clear_error();
+                self.status_message = format!("已打开日志目录：{}", dir.display());
+            }
+            Err(err) => {
+                let msg = format!("无法打开日志目录 {}：{err}", dir.display());
+                tracing::error!(dir = %dir.display(), error = %err, "open_log_dir_failed");
+                self.set_error(msg.clone());
+                self.status_message = format!("错误：{msg}");
+            }
+        }
+    }
+}
+
+fn open_dir_in_file_manager(dir: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer.exe");
+        c.arg(dir);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(dir);
+        c
+    };
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(dir);
+        c
+    };
+    cmd.spawn().map(|_| ())
 }
 
 pub(super) fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
