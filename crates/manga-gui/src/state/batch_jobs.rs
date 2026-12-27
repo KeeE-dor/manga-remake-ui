@@ -377,7 +377,7 @@ impl AppState {
             let ctx = RunContext::with_cancel(cancel.clone());
             let total = indexed_pages.len();
             let mut persisted = persisted_record_init;
-            compute_batch_fingerprint_and_load_prior(
+            let legacy_disk_skip_allowed = compute_batch_fingerprint_and_load_prior(
                 &cfg_v2,
                 &cfg,
                 no_mask,
@@ -399,6 +399,7 @@ impl AppState {
                 !cfg.overwrite_existing_remake && !is_retry,
                 cfg.output_mode,
                 cfg.output_format,
+                legacy_disk_skip_allowed,
                 cancel.clone(),
                 pause.clone(),
                 pause_notify.clone(),
@@ -780,9 +781,9 @@ fn compute_batch_fingerprint_and_load_prior(
     cfg: &RemakeConfig,
     no_mask: bool,
     is_retry: bool,
-    persisted_path: &Path,
+    persisted_path:     &Path,
     persisted: &mut PersistedJobRecord,
-) {
+) -> bool {
     let weights = if no_mask {
         Some("manual_align".to_string())
     } else {
@@ -813,16 +814,23 @@ fn compute_batch_fingerprint_and_load_prior(
     cfg_for_fp.output.overwrite_existing_remake = false;
     persisted.config_fingerprint =
         compute_config_fingerprint(&cfg_for_fp, &weights, &optional_weights);
+    let mut state_present = false;
     if !(cfg.overwrite_existing_remake && !is_retry) {
-        if let Ok(Some(old)) = manga_core::application::load_persisted_job_record(persisted_path) {
-            if old.config_fingerprint == persisted.config_fingerprint
-                && old.algorithm_signature == persisted.algorithm_signature
-                && weights.is_some()
-            {
-                persisted.pages = old.pages;
+        match manga_core::application::load_persisted_job_record(persisted_path) {
+            Ok(Some(old)) => {
+                state_present = true;
+                if old.config_fingerprint == persisted.config_fingerprint
+                    && old.algorithm_signature == persisted.algorithm_signature
+                    && weights.is_some()
+                {
+                    persisted.pages = old.pages;
+                }
             }
+            Ok(None) => {}
+            Err(_) => state_present = true,
         }
     }
+    !state_present
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -834,6 +842,7 @@ fn spawn_decode_thread(
     skip_existing_mrp: bool,
     output_mode: OutputMode,
     output_format: OutputFormat,
+    legacy_disk_skip_allowed: bool,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     decode_pause_notify: Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
@@ -854,8 +863,9 @@ fn spawn_decode_thread(
                     if prior.pages.iter().any(|e| reusable(&page, &root, e)) {
                         return Ok(None);
                     }
-                    if matches!(output_mode, OutputMode::DirectImage)
-                        && matches!(output_format, OutputFormat::Png)
+                    if legacy_disk_skip_allowed
+                        && !page.no_mask
+                        && matches!(output_mode, OutputMode::DirectImage)
                     {
                         let raw_ref = PageRef {
                             path: page.raw.path.clone(),
@@ -871,7 +881,12 @@ fn spawn_decode_thread(
                             content_fingerprint: page.raw.content_fingerprint.clone(),
                         };
                         if resolve_existing_project_path(&decode_raw_root, &raw_ref).is_file()
-                            && output_png_path_for_page(&decode_raw_root, &raw_ref).is_file()
+                            && manga_core::project::output_path_for_page_format(
+                                &decode_raw_root,
+                                &raw_ref,
+                                output_format,
+                            )
+                            .is_file()
                         {
                             return Ok(None);
                         }
@@ -1038,8 +1053,11 @@ pub(super) fn handle_reused_page(
                 "断点校验通过，已复用",
             )
         } else {
-            let out_png =
-                manga_core::project::output_png_path_for_page(&ctx.cfg.match_to_dir, &raw_ref);
+            let out_png = manga_core::project::output_path_for_page_format(
+                &ctx.cfg.match_to_dir,
+                &raw_ref,
+                ctx.cfg.output_format,
+            );
             let path = if out_png.is_file() {
                 out_png
             } else {

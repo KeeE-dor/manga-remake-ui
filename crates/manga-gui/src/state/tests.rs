@@ -892,6 +892,63 @@
     }
 
     #[test]
+    fn manual_batch_does_not_skip_legacy_auto_project_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "remake-manual-legacy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let raw = tmp.join("raw");
+        let cand = tmp.join("cand");
+        fs::create_dir_all(&raw).unwrap();
+        fs::create_dir_all(&cand).unwrap();
+        RgbImage::from_pixel(32, 64, image::Rgb([120, 130, 140]))
+            .save(raw.join("001.png"))
+            .unwrap();
+        RgbImage::from_pixel(32, 64, image::Rgb([120, 130, 140]))
+            .save(cand.join("001.png"))
+            .unwrap();
+        let old_mrp = raw.join("remake/remake_projects/001.mrp");
+        let old_png = raw.join("remake/remake_output/001.png");
+        fs::create_dir_all(old_mrp.parent().unwrap()).unwrap();
+        fs::create_dir_all(old_png.parent().unwrap()).unwrap();
+        fs::write(&old_mrp, b"legacy auto mrp").unwrap();
+        fs::write(&old_png, b"legacy auto png").unwrap();
+
+        let mut state = make_test_state();
+        state.config.match_to_dir = raw.clone();
+        state.config.match_from_dir = cand;
+        state.config.use_gpu_directml = false;
+        state.config.manual_mode = true;
+        state.config.align_mode = AlignMode::DirectResize;
+        state.config.output_mode = OutputMode::DirectImage;
+        state.config.output_format = OutputFormat::Png;
+        state.config.koharu_layout = false;
+        state.config.roma_refine = false;
+        state.run_by_order_match();
+        let manual = state.batch_manual_mode();
+        state.run_batch_job(manual);
+        assert!(state.run_state.is_running, "{:?}", state.error_message);
+        for _ in 0..1000 {
+            state.poll_events();
+            if !state.run_state.is_running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!state.run_state.is_running, "batch timeout");
+        assert_eq!(state.failed_page_count(), 1, "manual rerun must not silently skip legacy auto files: {:?}", state.page_outcomes);
+        assert!(!state
+            .page_outcomes
+            .values()
+            .any(|o| o.status == PageOutcomeStatus::Succeeded));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn manual_mode_toggle_controls_batch_only_not_editor_single_page() {
         let mut st = make_test_state();
         assert!(!st.config.manual_mode);
@@ -2416,9 +2473,9 @@
         let raw_page0 = st.match_items[0].raw_page.clone();
         let raw_page1 = st.match_items[1].raw_page.clone();
         let mrp0 = resolve_existing_project_path(&raw_dir, &raw_page0);
-        let png0 = output_png_path_for_page(&raw_dir, &raw_page0);
+        let png0 = manga_core::project::output_png_path_for_page(&raw_dir, &raw_page0);
         let mrp1 = resolve_existing_project_path(&raw_dir, &raw_page1);
-        let png1 = output_png_path_for_page(&raw_dir, &raw_page1);
+        let png1 = manga_core::project::output_png_path_for_page(&raw_dir, &raw_page1);
         let stale_meta = ProjectMeta {
             version: 1,
             raw_path: raw_dir.join("01.png"),
@@ -4444,19 +4501,32 @@
         preview.height = 64;
         preview.editor = Some(session);
         st.preview = Some(preview);
+        let wait_save = |st: &mut AppState| {
+            let started = std::time::Instant::now();
+            while st.editor_save_in_flight > 0 && started.elapsed().as_secs() < 10 {
+                st.poll_channels();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(st.editor_save_in_flight, 0);
+            assert!(st.editor_save_failed_rows.is_empty());
+        };
         st.save_current_editor_page_async()
             .expect("submit editor save");
-        let started = std::time::Instant::now();
-        while st.editor_save_in_flight > 0 && started.elapsed().as_secs() < 10 {
-            st.poll_channels();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(st.editor_save_in_flight, 0);
-        assert!(st.editor_save_failed_rows.is_empty());
+        wait_save(&mut st);
         let saved = st.editor_last_saved_path.clone().expect("saved path");
+        st.save_current_editor_page_async()
+            .expect("submit replacement editor save");
+        wait_save(&mut st);
         assert_eq!(saved.extension().and_then(|e| e.to_str()), Some(ext));
         assert!(saved.is_file(), "missing {saved:?}");
         assert!(tmp.join("remake").join("remake_projects").join("01.mrp").is_file());
+        let leftovers: Vec<_> = fs::read_dir(saved.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp") || n.ends_with(".bak"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp/backup leftovers: {leftovers:?}");
         let bytes = fs::read(&saved).unwrap();
         let decoded = image::load_from_memory(&bytes).expect("decode saved image");
         assert_eq!((decoded.width(), decoded.height()), (64, 64));

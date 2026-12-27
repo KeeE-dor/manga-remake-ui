@@ -31,8 +31,7 @@ use manga_core::ports::OutputPlan;
 use manga_core::ports::{FeatureExtractor, RunContext};
 use manga_core::project::{
     load_lightweight_project_layers, load_match_state,
-    output_path_for_page_format, output_png_path_for_page, project_path_for_page,
-    resolve_existing_project_path, save_lightweight_project, save_match_state,
+    output_path_for_page_format, project_path_for_page, resolve_existing_project_path, save_lightweight_project, save_match_state,
     PersistedExcludedKey, PersistedMatchEntry,
     PersistedMatchState, ProjectMeta,
 };

@@ -1,75 +1,113 @@
 use super::*;
 
+static EDITOR_IMAGE_TMP_NONCE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn finish_buffered_image(
+    mut writer: std::io::BufWriter<fs::File>,
+    label: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    writer
+        .flush()
+        .map_err(|e| format!("写出 {label} 失败: {e}"))?;
+    let file = writer
+        .into_inner()
+        .map_err(|e| format!("刷新 {label} 缓冲失败: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("同步 {label} 失败: {e}"))
+}
+
+fn encode_flattened_image(
+    tmp: &Path,
+    ext: &str,
+    img: &RgbImage,
+    jpeg_quality: u8,
+) -> Result<(), String> {
+    use image::ImageEncoder;
+    if ext == "webp" {
+        img.save_with_format(tmp, image::ImageFormat::WebP)
+            .map_err(|e| format!("编码 WebP 失败: {e}"))?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(tmp)
+            .map_err(|e| format!("打开 WebP 临时文件失败: {e}"))?;
+        return file
+            .sync_all()
+            .map_err(|e| format!("同步 WebP 失败: {e}"));
+    }
+    let file = fs::File::create(tmp).map_err(|e| format!("创建成图临时文件失败: {e}"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    if matches!(ext, "jpg" | "jpeg") {
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, jpeg_quality.clamp(1, 100))
+            .encode(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| format!("编码 JPG 失败: {e}"))?;
+        return finish_buffered_image(writer, "JPG");
+    }
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut writer,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    )
+    .write_image(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(|e| format!("编码 PNG 失败: {e}"))?;
+    finish_buffered_image(writer, "PNG")
+}
+
+fn replace_image_file(tmp: &Path, dest: &Path, nonce: u64) -> Result<(), String> {
+    if !dest.exists() {
+        return fs::rename(tmp, dest).map_err(|e| {
+            let _ = fs::remove_file(tmp);
+            format!("替换成图文件失败: {e}")
+        });
+    }
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let backup = dest.with_file_name(format!(".{name}.{}.{nonce}.bak", std::process::id()));
+    if let Err(e) = fs::rename(dest, &backup) {
+        let _ = fs::remove_file(tmp);
+        return Err(format!("备份旧成图失败: {e}"));
+    }
+    if let Err(e) = fs::rename(tmp, dest) {
+        let _ = fs::rename(&backup, dest);
+        let _ = fs::remove_file(tmp);
+        return Err(format!("替换成图文件失败: {e}"));
+    }
+    let _ = fs::remove_file(&backup);
+    Ok(())
+}
+
 fn save_flattened_image_atomic(
     path: &Path,
     img: &RgbImage,
     jpeg_quality: u8,
 ) -> Result<(), String> {
-    use image::ImageEncoder;
-    use std::io::Write;
+    let nonce = EDITOR_IMAGE_TMP_NONCE
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("output");
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!(".{name}.{}.{nonce}.tmp", std::process::id()));
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let encode = || -> Result<(), String> {
-        match ext.as_str() {
-            "jpg" | "jpeg" => {
-                let file = fs::File::create(&tmp)
-                    .map_err(|e| format!("创建成图临时文件失败: {e}"))?;
-                let mut writer = std::io::BufWriter::new(file);
-                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                    &mut writer,
-                    jpeg_quality.clamp(1, 100),
-                );
-                encoder
-                    .encode(
-                        img.as_raw(),
-                        img.width(),
-                        img.height(),
-                        image::ExtendedColorType::Rgb8,
-                    )
-                    .map_err(|e| format!("编码 JPG 失败: {e}"))?;
-                writer
-                    .flush()
-                    .map_err(|e| format!("写出 JPG 失败: {e}"))
-            }
-            "webp" => img
-                .save_with_format(&tmp, image::ImageFormat::WebP)
-                .map_err(|e| format!("编码 WebP 失败: {e}")),
-            _ => {
-                let file = fs::File::create(&tmp)
-                    .map_err(|e| format!("创建成图临时文件失败: {e}"))?;
-                let mut writer = std::io::BufWriter::new(file);
-                let encoder = image::codecs::png::PngEncoder::new_with_quality(
-                    &mut writer,
-                    image::codecs::png::CompressionType::Fast,
-                    image::codecs::png::FilterType::Adaptive,
-                );
-                encoder
-                    .write_image(
-                        img.as_raw(),
-                        img.width(),
-                        img.height(),
-                        image::ExtendedColorType::Rgb8,
-                    )
-                    .map_err(|e| format!("编码 PNG 失败: {e}"))?;
-                writer
-                    .flush()
-                    .map_err(|e| format!("写出 PNG 失败: {e}"))
-            }
-        }
-    };
-    if let Err(err) = encode() {
+    if let Err(err) = encode_flattened_image(&tmp, &ext, img, jpeg_quality) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("替换成图文件失败: {e}")
-    })
+    replace_image_file(&tmp, path, nonce)
 }
 
 impl AppState {
@@ -649,7 +687,11 @@ impl AppState {
                     let mut cached_engine = None;
                     while let Ok(req) = req_rx.recv() {
                         let start = Instant::now();
-                        let png_path = output_png_path_for_page(&req.raw_root, &req.raw_page);
+                        let png_path = output_path_for_page_format(
+                            &req.raw_root,
+                            &req.raw_page,
+                            req.cfg_v2.output.output_format,
+                        );
                         let mrp_path = resolve_existing_project_path(&req.raw_root, &req.raw_page);
                         if cached_engine.is_none() {
                             let caps = if req.capabilities.all().is_empty() {
@@ -732,9 +774,12 @@ impl AppState {
                                 &layers.top,
                                 &mask_u8,
                             );
-                            flattened
-                                .save(&png_path)
-                                .map_err(|e| format!("保存成图失败: {e}"))?;
+                            save_flattened_image_atomic(
+                                &png_path,
+                                &flattened,
+                                req.cfg_v2.output.jpeg_quality,
+                            )
+                            .map_err(|e| format!("保存成图失败: {e}"))?;
                             save_lightweight_project(
                                 &mrp_path,
                                 &meta,
