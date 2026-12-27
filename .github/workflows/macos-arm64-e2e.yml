@@ -25,6 +25,8 @@ jobs:
           echo "RUSTFLAGS=-C link-arg=${CRT_DIR}/libclang_rt.osx.a" >> "$GITHUB_ENV"
       - name: Rust clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Download pinned models
+        run: bash scripts/ci/download_models.sh models
       - name: Rust tests
         run: cargo test --workspace --locked -- --skip legacy_alignment_real_preview
       - uses: actions/setup-python@v5
