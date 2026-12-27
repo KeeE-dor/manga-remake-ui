@@ -51,3 +51,4 @@ Read and follow the companion rule files in `.agents/rules/`:
 - `.agents/rules/coding-constraints.md` — search-before-write, minimal diff, function/nesting caps, no defensive bloat or unapproved dependencies, strict ROI discipline (never sacrifice algorithm accuracy for speed).
 - `.agents/rules/logging-integration.md` — required `tracing` / `@KHL_LOG` instrumentation for new features, zero business coupling to `manga_core::logging` internals, no production `eprintln!`.
 - `.agents/rules/git-commit-push.md` — every verified change must be committed (Conventional Commits, explicit paths) and pushed to `origin/master`.
+- `.agents/rules/health-test-smoke.md` — after runtime code changes, run a real multi-page smoke test (`real_manga_e2e`, default 3 pages) on the local health-test dataset before committing/pushing.
