@@ -304,7 +304,12 @@ impl AppState {
                         changed = true;
                     }
                 }
-                WorkerEvent::BatchProgress { job_id, progress } => {
+                WorkerEvent::BatchProgress {
+                    job_id,
+                    progress,
+                    active_elapsed_ms,
+                    measured_pages,
+                } => {
                     if job_id != self.active_job_id {
                         continue;
                     }
@@ -313,6 +318,8 @@ impl AppState {
                     self.run_state.progress_total = progress.total;
                     self.run_state.current_name = progress.current_name;
                     self.run_state.elapsed_ms = progress.elapsed_ms;
+                    self.run_state.batch_active_elapsed_ms = active_elapsed_ms;
+                    self.run_state.batch_measured_pages = measured_pages;
                 }
                 WorkerEvent::BatchPageFinished {
                     job_id,
@@ -393,6 +400,8 @@ impl AppState {
                     }
                     self.run_state.is_running = false;
                     self.run_state.elapsed_ms = elapsed_ms;
+                    self.run_state.batch_active_elapsed_ms = 0;
+                    self.run_state.batch_measured_pages = 0;
                     self.status_message = format!("任务已在安全边界取消（耗时 {elapsed_ms} ms）");
                 }
                 WorkerEvent::BatchFinished {
@@ -429,6 +438,8 @@ impl AppState {
                     self.last_results = results;
                     self.run_state.is_running = false;
                     self.run_state.elapsed_ms = elapsed_ms;
+                    self.run_state.batch_active_elapsed_ms = 0;
+                    self.run_state.batch_measured_pages = 0;
                     if let Ok(next) = self.batch_lifecycle.transition(final_state) {
                         self.batch_lifecycle = next;
                     } else {
@@ -738,6 +749,8 @@ impl AppState {
                         self.run_state.is_running = false;
                     }
                     if is_batch_error {
+                        self.run_state.batch_active_elapsed_ms = 0;
+                        self.run_state.batch_measured_pages = 0;
                         if let Ok(next) =
                             self.batch_lifecycle.transition(BatchLifecycleState::Failed)
                         {

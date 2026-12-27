@@ -1176,6 +1176,8 @@
                 current_name: "stale_job_1".to_string(),
                 elapsed_ms: 999,
             },
+            active_elapsed_ms: 999,
+            measured_pages: 99,
         });
         let _ = state.runtime.event_tx.send(WorkerEvent::BatchFinished {
             job_id: 1,
@@ -2760,6 +2762,8 @@
             persisted,
             cancel: Arc::new(AtomicBool::new(false)),
             event_tx: st.runtime.event_tx.clone(),
+            measured_pages: 0,
+            active_elapsed_ms: 0,
         };
         let mut outcomes = Vec::new();
         let mut results = Vec::new();
@@ -3782,4 +3786,180 @@
 
         set_level(LogLevel::Info);
         assert_eq!(current_level(), LogLevel::Info);
+    }
+
+    #[test]
+    fn test_batch_pace_eta_label_formats_and_boundaries() {
+        let mut rs = RunState {
+            is_running: true,
+            progress_done: 0,
+            progress_total: 10,
+            ..Default::default()
+        };
+        assert_eq!(rs.batch_avg_ms_per_page(), None);
+        assert_eq!(
+            rs.batch_pace_eta_label().as_deref(),
+            Some("平均 --秒/页 · 预计 计算中")
+        );
+
+        rs.progress_total = 0;
+        assert_eq!(rs.batch_pace_eta_label(), None);
+
+        // <0.1s/page and eta < 0.5s -> 预计 <1秒
+        rs.progress_done = 9;
+        rs.progress_total = 10;
+        rs.batch_active_elapsed_ms = 500;
+        rs.batch_measured_pages = 10;
+        assert_eq!(
+            rs.batch_pace_eta_label().as_deref(),
+            Some("平均 <0.1秒/页 · 预计 <1秒")
+        );
+
+        // Seconds (<60s)
+        rs.progress_done = 5;
+        rs.progress_total = 10;
+        rs.batch_active_elapsed_ms = 12_500;
+        rs.batch_measured_pages = 5;
+        assert_eq!(
+            rs.batch_pace_eta_label().as_deref(),
+            Some("平均 2.5秒/页 · 预计 13秒")
+        );
+
+        // Minutes carry: 59.6s -> 1分00秒
+        rs.progress_done = 0;
+        rs.progress_total = 1;
+        rs.batch_active_elapsed_ms = 59_600;
+        rs.batch_measured_pages = 1;
+        assert_eq!(
+            rs.batch_pace_eta_label().as_deref(),
+            Some("平均 59.6秒/页 · 预计 1分00秒")
+        );
+
+        // Minutes: 331s -> 5分31秒
+        rs.progress_done = 0;
+        rs.progress_total = 1;
+        rs.batch_active_elapsed_ms = 331_000;
+        rs.batch_measured_pages = 1;
+        assert_eq!(
+            rs.batch_pace_eta_label().as_deref(),
+            Some("平均 331.0秒/页 · 预计 5分31秒")
+        );
+
+        // Hours: 3659s -> 1小时01分
+        rs.progress_done = 0;
+        rs.progress_total = 1;
+        rs.batch_active_elapsed_ms = 3_659_000;
+        rs.batch_measured_pages = 1;
+        assert_eq!(
+            rs.batch_pace_eta_label().as_deref(),
+            Some("平均 3659.0秒/页 · 预计 1小时01分")
+        );
+
+        // Hours carry: 7199s -> 2小时00分
+        rs.progress_done = 0;
+        rs.progress_total = 1;
+        rs.batch_active_elapsed_ms = 7_199_000;
+        rs.batch_measured_pages = 1;
+        assert_eq!(
+            rs.batch_pace_eta_label().as_deref(),
+            Some("平均 7199.0秒/页 · 预计 2小时00分")
+        );
+
+        // remaining == 0 with measured pages -> 即将完成
+        rs.progress_done = 10;
+        rs.progress_total = 10;
+        rs.batch_active_elapsed_ms = 12_000;
+        rs.batch_measured_pages = 10;
+        assert_eq!(
+            rs.batch_pace_eta_label().as_deref(),
+            Some("平均 1.2秒/页 · 即将完成")
+        );
+    }
+
+    #[test]
+    fn test_batch_progress_pace_fields_poll_and_reset() {
+        let mut state = make_test_state();
+        state.active_job_id = 7;
+        state.run_state.is_running = true;
+        state.batch_lifecycle = state
+            .batch_lifecycle
+            .transition(BatchLifecycleState::Queued)
+            .expect("idle->queued")
+            .transition(BatchLifecycleState::Running)
+            .expect("queued->running");
+
+        let _ = state.runtime.event_tx.send(WorkerEvent::BatchProgress {
+            job_id: 7,
+            progress: BatchProgress {
+                done: 2,
+                total: 10,
+                current_name: "p02.png".to_string(),
+                elapsed_ms: 4_500,
+            },
+            active_elapsed_ms: 3_000,
+            measured_pages: 2,
+        });
+        assert!(state.poll_channels());
+        assert_eq!(state.run_state.batch_active_elapsed_ms, 3_000);
+        assert_eq!(state.run_state.batch_measured_pages, 2);
+
+        // Stale job_id must not pollute fields.
+        let _ = state.runtime.event_tx.send(WorkerEvent::BatchProgress {
+            job_id: 6,
+            progress: BatchProgress {
+                done: 9,
+                total: 10,
+                current_name: "stale.png".to_string(),
+                elapsed_ms: 99_999,
+            },
+            active_elapsed_ms: 99_999,
+            measured_pages: 9,
+        });
+        assert!(!state.poll_channels());
+        assert_eq!(state.run_state.batch_active_elapsed_ms, 3_000);
+        assert_eq!(state.run_state.batch_measured_pages, 2);
+
+        // Finishing the job resets pace fields.
+        let _ = state.runtime.event_tx.send(WorkerEvent::BatchFinished {
+            job_id: 7,
+            results: Vec::new(),
+            outcomes: Vec::new(),
+            final_state: BatchLifecycleState::Completed,
+            elapsed_ms: 15_000,
+        });
+        assert!(state.poll_channels());
+        assert_eq!(state.run_state.batch_active_elapsed_ms, 0);
+        assert_eq!(state.run_state.batch_measured_pages, 0);
+    }
+
+    #[test]
+    fn test_wait_if_paused_timing_and_cancel() {
+        let pause = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new()));
+
+        assert_eq!(
+            super::batch_jobs::wait_if_paused(&pause, &notify, &cancel),
+            Some(std::time::Duration::ZERO)
+        );
+
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            super::batch_jobs::wait_if_paused(&pause, &notify, &cancel),
+            None
+        );
+
+        cancel.store(false, Ordering::Relaxed);
+        pause.store(true, Ordering::Relaxed);
+        let pause_t = Arc::clone(&pause);
+        let notify_t = Arc::clone(&notify);
+        let resumer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            pause_t.store(false, Ordering::Relaxed);
+            notify_t.1.notify_all();
+        });
+        let paused_dur = super::batch_jobs::wait_if_paused(&pause, &notify, &cancel)
+            .expect("resumed without cancel");
+        resumer.join().expect("resumer thread joined");
+        assert!(paused_dur >= std::time::Duration::from_millis(20));
     }

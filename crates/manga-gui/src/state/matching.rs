@@ -412,6 +412,8 @@ impl AppState {
             progress_total: 0,
             current_name: if by_name { "按名字匹配" } else { "按页数匹配" }.to_string(),
             elapsed_ms: 0,
+            batch_active_elapsed_ms: 0,
+            batch_measured_pages: 0,
         };
         self.status_message = if by_name {
             "正在后台扫描并按名字匹配..."
@@ -609,6 +611,8 @@ impl AppState {
             progress_total: 0,
             current_name: "扫描目录".to_string(),
             elapsed_ms: 0,
+            batch_active_elapsed_ms: 0,
+            batch_measured_pages: 0,
         };
         self.status_message = "正在扫描图片与匹配...".to_string();
 

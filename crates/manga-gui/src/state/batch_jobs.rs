@@ -347,6 +347,8 @@ impl AppState {
             progress_total: indexed_pages.len(),
             current_name: String::new(),
             elapsed_ms: 0,
+            batch_active_elapsed_ms: 0,
+            batch_measured_pages: 0,
         };
         self.status_message = if is_retry {
             format!("正在仅重试 {} 个失败页...", indexed_pages.len())
@@ -427,12 +429,16 @@ impl AppState {
                     persisted,
                     cancel: cancel.clone(),
                     event_tx: tx.clone(),
+                    measured_pages: 0,
+                    active_elapsed_ms: 0,
                 },
                 writer_rx,
             );
 
+            let mut first_work_start: Option<Instant> = None;
+            let mut paused_after_work_start_ms: u128 = 0;
             for (idx, (row_idx, page_plan)) in indexed_pages.iter().enumerate() {
-                if !wait_if_paused(&pause, &pause_notify, &cancel) {
+                let Some(paused_dur) = wait_if_paused(&pause, &pause_notify, &cancel) else {
                     drop(writer_tx);
                     let _ = writer_handle.join();
                     let _ = tx.send(WorkerEvent::BatchCancelled {
@@ -440,6 +446,10 @@ impl AppState {
                         elapsed_ms: start.elapsed().as_millis(),
                     });
                     return;
+                };
+                if first_work_start.is_some() {
+                    paused_after_work_start_ms =
+                        paused_after_work_start_ms.saturating_add(paused_dur.as_millis());
                 }
                 let page_id = page_plan.raw.page_id();
                 let page_start = Instant::now();
@@ -486,9 +496,16 @@ impl AppState {
                     Ok(Some(pair)) => Ok(pair),
                     Err(e) => Err(e),
                 };
-                let layers = match pair.and_then(|(base, top)| {
-                    engine.render_page(&base, &top, page_plan, &cfg_v2, &ctx)
-                }) {
+                let (render_result, render_timing) = match pair {
+                    Ok((base, top)) => {
+                        let work_start = *first_work_start.get_or_insert(page_start);
+                        let paused_snapshot_ms = paused_after_work_start_ms;
+                        let res = engine.render_page(&base, &top, page_plan, &cfg_v2, &ctx);
+                        (res, Some((work_start, paused_snapshot_ms)))
+                    }
+                    Err(e) => (Err(e), None),
+                };
+                let layers = match render_result {
                     Ok(l) => l,
                     Err(e) => {
                         let elapsed_ms = page_start.elapsed().as_millis();
@@ -512,6 +529,7 @@ impl AppState {
                                 message: e.message,
                                 fatal,
                                 elapsed_ms,
+                                timing: render_timing,
                             })
                             .is_err();
                         if fatal || send_err {
@@ -522,6 +540,8 @@ impl AppState {
                         continue;
                     }
                 };
+                let (work_start, paused_snapshot_ms) =
+                    render_timing.expect("render timing present for rendered page");
                 if writer_tx
                     .send(WriteTask::Rendered {
                         idx,
@@ -530,6 +550,8 @@ impl AppState {
                         page_id,
                         layers,
                         page_start,
+                        work_start,
+                        paused_snapshot_ms,
                     })
                     .is_err()
                 {
@@ -627,6 +649,8 @@ impl AppState {
             progress_total: items.len(),
             current_name: "重命名整理".to_string(),
             elapsed_ms: 0,
+            batch_active_elapsed_ms: 0,
+            batch_measured_pages: 0,
         };
         let tx = self.runtime.event_tx.clone();
 
@@ -682,6 +706,8 @@ enum WriteTask {
         page_id: manga_core::domain::PageId,
         layers: manga_core::domain::PageLayers,
         page_start: Instant,
+        work_start: Instant,
+        paused_snapshot_ms: u128,
     },
     RenderFailed {
         idx: usize,
@@ -692,6 +718,7 @@ enum WriteTask {
         message: String,
         fatal: bool,
         elapsed_ms: u128,
+        timing: Option<(Instant, u128)>,
     },
 }
 
@@ -723,14 +750,18 @@ pub(super) struct WriterContext {
     pub(super) persisted: PersistedJobRecord,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) event_tx: Sender<WorkerEvent>,
+    pub(super) measured_pages: usize,
+    pub(super) active_elapsed_ms: u128,
 }
 
-fn wait_if_paused(
+pub(super) fn wait_if_paused(
     pause_flag: &AtomicBool,
     pause_notify: &Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
     cancel_flag: &AtomicBool,
-) -> bool {
+) -> Option<std::time::Duration> {
+    let mut paused_dur = std::time::Duration::ZERO;
     if pause_flag.load(Ordering::Relaxed) {
+        let wait_start = Instant::now();
         let (lock, cvar) = &**pause_notify;
         if let Ok(mut guard) = lock.lock() {
             while pause_flag.load(Ordering::Relaxed) && !cancel_flag.load(Ordering::Relaxed) {
@@ -740,8 +771,13 @@ fn wait_if_paused(
                 guard = g;
             }
         }
+        paused_dur = wait_start.elapsed();
     }
-    !cancel_flag.load(Ordering::Relaxed)
+    if cancel_flag.load(Ordering::Relaxed) {
+        None
+    } else {
+        Some(paused_dur)
+    }
 }
 
 fn compute_batch_fingerprint_and_load_prior(
@@ -813,7 +849,9 @@ fn spawn_decode_thread(
     let handle = std::thread::spawn(move || {
         use manga_core::application::checkpoint::{reusable, verify_sources};
         for (_, page) in queue {
-            if !wait_if_paused(&paused, &decode_pause_notify, &stop) || sender.is_disconnected() {
+            if wait_if_paused(&paused, &decode_pause_notify, &stop).is_none()
+                || sender.is_disconnected()
+            {
                 break;
             }
             let decoded = verify_sources(&page).and_then(|_| {
@@ -893,6 +931,7 @@ fn spawn_writer_thread(
                     message,
                     fatal,
                     elapsed_ms,
+                    timing,
                 } => {
                     has_failed = true;
                     if !handle_render_failed(
@@ -905,6 +944,7 @@ fn spawn_writer_thread(
                         message,
                         fatal,
                         elapsed_ms,
+                        timing,
                         &mut outcomes,
                     ) {
                         return None;
@@ -917,6 +957,8 @@ fn spawn_writer_thread(
                     page_id,
                     layers,
                     page_start,
+                    work_start,
+                    paused_snapshot_ms,
                 } => {
                     if !handle_rendered_page(
                         &mut ctx,
@@ -928,6 +970,8 @@ fn spawn_writer_thread(
                         page_id,
                         layers,
                         page_start,
+                        work_start,
+                        paused_snapshot_ms,
                         &mut outcomes,
                         &mut results,
                         &mut has_failed,
@@ -1048,6 +1092,8 @@ pub(super) fn handle_reused_page(
             current_name: page_plan.raw.display_name.clone(),
             elapsed_ms: ctx.start.elapsed().as_millis(),
         },
+        active_elapsed_ms: ctx.active_elapsed_ms,
+        measured_pages: ctx.measured_pages,
     });
 }
 
@@ -1062,8 +1108,16 @@ fn handle_render_failed(
     message: String,
     fatal: bool,
     elapsed_ms: u128,
+    timing: Option<(Instant, u128)>,
     outcomes: &mut Vec<PageOutcome>,
 ) -> bool {
+    if let Some((work_start, paused_snapshot_ms)) = timing {
+        ctx.measured_pages += 1;
+        ctx.active_elapsed_ms = work_start
+            .elapsed()
+            .as_millis()
+            .saturating_sub(paused_snapshot_ms);
+    }
     let outcome = PageOutcome {
         page_id: page_id.clone(),
         status: PageOutcomeStatus::Failed,
@@ -1126,6 +1180,8 @@ fn handle_render_failed(
             current_name: page_plan.raw.display_name.clone(),
             elapsed_ms: ctx.start.elapsed().as_millis(),
         },
+        active_elapsed_ms: ctx.active_elapsed_ms,
+        measured_pages: ctx.measured_pages,
     });
     true
 }
@@ -1184,10 +1240,20 @@ fn handle_rendered_page(
     page_id: manga_core::domain::PageId,
     layers: manga_core::domain::PageLayers,
     page_start: Instant,
+    work_start: Instant,
+    paused_snapshot_ms: u128,
     outcomes: &mut Vec<PageOutcome>,
     results: &mut Vec<PageResult>,
     has_failed: &mut bool,
 ) -> bool {
+    ctx.measured_pages += 1;
+    let update_active_timing = |ctx: &mut WriterContext| {
+        ctx.active_elapsed_ms = work_start
+            .elapsed()
+            .as_millis()
+            .saturating_sub(paused_snapshot_ms);
+        (ctx.active_elapsed_ms / ctx.measured_pages as u128) as u64
+    };
     let warnings: Vec<String> = layers
         .reports
         .iter()
@@ -1298,6 +1364,7 @@ fn handle_rendered_page(
                 elapsed_ms,
                 warning,
             });
+            let avg_ms_per_page = update_active_timing(ctx);
             tracing::info!(
                 job_id = ctx.job_id,
                 row_idx,
@@ -1306,6 +1373,7 @@ fn handle_rendered_page(
                 export_ms,
                 mrp_ms,
                 elapsed_ms,
+                avg_ms_per_page,
                 "batch_page_done"
             );
             let _ = ctx.event_tx.send(WorkerEvent::BatchPageFinished {
@@ -1323,6 +1391,8 @@ fn handle_rendered_page(
                     current_name: display_name.clone(),
                     elapsed_ms: ctx.start.elapsed().as_millis(),
                 },
+                active_elapsed_ms: ctx.active_elapsed_ms,
+                measured_pages: ctx.measured_pages,
             });
         }
         Err(e) => {
@@ -1354,6 +1424,7 @@ fn handle_rendered_page(
             }
             outcomes.push(outcome.clone());
             *has_failed = true;
+            let avg_ms_per_page = update_active_timing(ctx);
             tracing::warn!(
                 job_id = ctx.job_id,
                 row_idx,
@@ -1362,6 +1433,7 @@ fn handle_rendered_page(
                 export_ms,
                 mrp_ms = 0u128,
                 elapsed_ms,
+                avg_ms_per_page,
                 error = %e,
                 "batch_page_done"
             );
@@ -1380,6 +1452,8 @@ fn handle_rendered_page(
                     current_name: display_name.clone(),
                     elapsed_ms: ctx.start.elapsed().as_millis(),
                 },
+                active_elapsed_ms: ctx.active_elapsed_ms,
+                measured_pages: ctx.measured_pages,
             });
         }
     }

@@ -368,6 +368,11 @@ impl Render for MangaRemakeApp {
                             }),
                     )
                     .when(self.state.run_state.is_running, |el| {
+                        let pace_eta = if self.state.batch_lifecycle.is_active() {
+                            self.state.run_state.batch_pace_eta_label()
+                        } else {
+                            None
+                        };
                         el.child(
                             div()
                                 .w(px(120.0))
@@ -382,6 +387,15 @@ impl Render for MangaRemakeApp {
                                         .bg(rgb(pal.accent)),
                                 ),
                         )
+                        .when_some(pace_eta, |el, label| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .font_family(crate::ui::theme::MONO_FONT)
+                                    .text_color(rgb(pal.text_muted))
+                                    .child(label),
+                            )
+                        })
                     }),
             )
             .child(

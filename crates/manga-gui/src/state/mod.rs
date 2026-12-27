@@ -201,6 +201,8 @@ pub enum WorkerEvent {
     BatchProgress {
         job_id: u64,
         progress: BatchProgress,
+        active_elapsed_ms: u128,
+        measured_pages: usize,
     },
     BatchPageFinished {
         job_id: u64,
@@ -270,6 +272,47 @@ pub struct RunState {
     pub progress_total: usize,
     pub current_name: String,
     pub elapsed_ms: u128,
+    pub batch_active_elapsed_ms: u128,
+    pub batch_measured_pages: usize,
+}
+
+impl RunState {
+    pub fn batch_avg_ms_per_page(&self) -> Option<f64> {
+        if self.batch_measured_pages > 0 {
+            Some(self.batch_active_elapsed_ms as f64 / self.batch_measured_pages as f64)
+        } else {
+            None
+        }
+    }
+
+    pub fn batch_pace_eta_label(&self) -> Option<String> {
+        let remaining = self.progress_total.saturating_sub(self.progress_done);
+        let Some(avg_ms) = self.batch_avg_ms_per_page() else {
+            return (remaining > 0).then(|| "平均 --秒/页 · 预计 计算中".to_string());
+        };
+        let avg_sec = avg_ms / 1000.0;
+        let avg_text = if avg_sec < 0.1 {
+            "<0.1秒/页".to_string()
+        } else {
+            format!("{avg_sec:.1}秒/页")
+        };
+        let eta_text = if remaining == 0 {
+            "即将完成".to_string()
+        } else {
+            let eta_secs = ((avg_ms * remaining as f64) / 1000.0).round().max(0.0) as u64;
+            if eta_secs == 0 {
+                "预计 <1秒".to_string()
+            } else if eta_secs < 60 {
+                format!("预计 {eta_secs}秒")
+            } else if eta_secs < 3600 {
+                format!("预计 {}分{:02}秒", eta_secs / 60, eta_secs % 60)
+            } else {
+                let total_mins = (eta_secs + 30) / 60;
+                format!("预计 {}小时{:02}分", total_mins / 60, total_mins % 60)
+            }
+        };
+        Some(format!("平均 {avg_text} · {eta_text}"))
+    }
 }
 
 fn default_true() -> bool {
