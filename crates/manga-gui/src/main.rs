@@ -10,13 +10,14 @@ use manga_remake_ui::state::AppState;
 actions!(manga_remake_ui, [Quit]);
 
 fn default_log_dir() -> std::path::PathBuf {
-    directories::ProjectDirs::from("com", "MangaRemake", "MangaRemakeGPUI")
-        .map(|d| d.data_local_dir().join("logs"))
-        .unwrap_or_else(|| std::env::temp_dir().join("manga-remake-ui-logs"))
+    manga_core::paths::portable_log_dir()
 }
 
 fn init_logging(is_cli: bool) -> Option<manga_core::logging::LogGuard> {
     let log_dir = default_log_dir();
+    let app_root = manga_core::paths::app_root_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     let guard = match manga_core::logging::init(manga_core::logging::LogConfig {
         log_dir: log_dir.clone(),
         level: manga_core::logging::LogLevel::Info,
@@ -38,6 +39,7 @@ fn init_logging(is_cli: bool) -> Option<manga_core::logging::LogGuard> {
         os = std::env::consts::OS,
         arch = std::env::consts::ARCH,
         pid = std::process::id(),
+        app_root = %app_root,
         log_dir = %log_dir.display(),
         level = manga_core::logging::current_level().as_str(),
         "app_started"

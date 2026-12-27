@@ -221,8 +221,7 @@ impl AppState {
 
     #[cfg(not(test))]
     pub fn settings_path() -> Option<PathBuf> {
-        directories::ProjectDirs::from("com", "MangaRemake", "MangaRemakeGPUI")
-            .map(|d| d.config_dir().join("settings.json"))
+        manga_core::paths::portable_config_dir().map(|d| d.join("settings.json"))
     }
 
     pub fn save_settings(&self) {
@@ -341,11 +340,8 @@ impl AppState {
     }
 
     pub fn resolved_log_dir() -> PathBuf {
-        manga_core::logging::current_log_dir().unwrap_or_else(|| {
-            directories::ProjectDirs::from("com", "MangaRemake", "MangaRemakeGPUI")
-                .map(|d| d.data_local_dir().join("logs"))
-                .unwrap_or_else(|| std::env::temp_dir().join("manga-remake-ui-logs"))
-        })
+        manga_core::logging::current_log_dir()
+            .unwrap_or_else(manga_core::paths::portable_log_dir)
     }
 
     pub fn open_log_directory(&mut self) {
