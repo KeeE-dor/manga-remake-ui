@@ -1,6 +1,5 @@
 use crate::adapters::onnx::{
     expected_model_sha256, expected_model_size, resolve_model_path, sha256_file,
-    user_config_models_dir,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -96,40 +95,29 @@ pub fn candidate_urls_for_model(filename: &str) -> Vec<String> {
 }
 
 pub fn default_models_dir() -> PathBuf {
-    user_config_models_dir().unwrap_or_else(|| PathBuf::from("models"))
+    crate::paths::portable_models_dir()
 }
 
-fn is_inside_macos_app_bundle(exe_dir: &Path) -> bool {
-    exe_dir.file_name().is_some_and(|n| n == "MacOS")
-        && exe_dir
-            .parent()
-            .and_then(|p| p.file_name())
-            .is_some_and(|n| n == "Contents")
-        && exe_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.extension())
-            .is_some_and(|ext| ext == "app")
-}
-
-pub fn writable_models_dir() -> PathBuf {
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            // Never write 1.6 GB of models inside a signed macOS `.app` bundle
-            // (breaks codesign and gets wiped on app upgrade).
-            if !is_inside_macos_app_bundle(exe_dir) {
-                let candidate = exe_dir.join("models");
-                if std::fs::create_dir_all(&candidate).is_ok() {
-                    let probe = candidate.join(format!(".write_probe_{}", std::process::id()));
-                    if std::fs::write(&probe, b"").is_ok() {
-                        let _ = std::fs::remove_file(&probe);
-                        return candidate;
-                    }
-                }
-            }
-        }
+fn is_writable_dir(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
     }
-    default_models_dir()
+    let probe = dir.join(format!(".write_probe_{}", std::process::id()));
+    if std::fs::write(&probe, b"").is_err() {
+        return false;
+    }
+    let _ = std::fs::remove_file(&probe);
+    true
+}
+
+/// Always resolves to the portable `<app_root>/models` directory; never falls back to AppData.
+/// If the directory is not writable a structured warning is logged so the caller can surface errors.
+pub fn writable_models_dir() -> PathBuf {
+    let dir = crate::paths::portable_models_dir();
+    if !is_writable_dir(&dir) {
+        tracing::warn!(dir = %dir.display(), "portable_models_dir_not_writable");
+    }
+    dir
 }
 
 pub fn missing_models(filenames: &[&str], user_dir: Option<&Path>) -> Vec<String> {
@@ -373,16 +361,19 @@ mod tests {
     }
 
     #[test]
-    fn test_macos_app_bundle_detection() {
-        assert!(is_inside_macos_app_bundle(Path::new(
-            "/Applications/manga-remake-ui.app/Contents/MacOS"
-        )));
-        assert!(!is_inside_macos_app_bundle(Path::new(
-            "/usr/local/bin"
-        )));
-        assert!(!is_inside_macos_app_bundle(Path::new(
-            r"D:\manga-remake\dist\manga-remake-ui"
-        )));
+    fn test_models_dirs_are_locked_to_portable_root() {
+        let expected = crate::paths::portable_models_dir();
+        assert_eq!(default_models_dir(), expected);
+        assert_eq!(writable_models_dir(), expected);
+        assert!(expected.ends_with("models"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "manga_models_writable_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(is_writable_dir(&tmp));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

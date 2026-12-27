@@ -62,4 +62,5 @@ mod registration;
 pub mod layout_worker;
 pub mod logging;
 pub mod model_download;
+pub mod paths;
 pub mod project;

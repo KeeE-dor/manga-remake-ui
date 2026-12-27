@@ -305,44 +305,12 @@ pub fn verify_weight(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn user_config_models_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(appdata).join("manga-remake-ui").join("models"));
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-            return Some(
-                PathBuf::from(profile)
-                    .join(".config")
-                    .join("manga-remake-ui")
-                    .join("models"),
-            );
-        }
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(xdg).join("manga-remake-ui").join("models"));
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return Some(
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("manga-remake-ui")
-                    .join("models"),
-            );
-        }
-        None
-    }
-}
-
 /// Resolves a model filename strictly in priority order without relying on process CWD:
 /// 1. Explicit `user_models_dir` (if provided)
-/// 2. Executable sibling `<exe_dir>/models/` directory
-/// 3. User config `<user_config_dir>/manga-remake-ui/models/` directory
-/// 4. Development/test workspace `models/` directory (only when running tests or from `target/`)
+/// 2. Portable `<app_root>/models/` directory next to the executable (or `.app` bundle)
+/// 3. Development workspace `models/` directory (only when running tests or from `target/`)
+///
+/// `AppData` / `~/.config` fallbacks were intentionally removed (always-portable build).
 pub fn resolve_model_path(filename: &str, user_models_dir: Option<&Path>) -> Option<PathBuf> {
     if filename.is_empty() {
         return None;
@@ -355,20 +323,9 @@ pub fn resolve_model_path(filename: &str, user_models_dir: Option<&Path>) -> Opt
         }
     }
 
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let candidate = exe_dir.join("models").join(filename);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    if let Some(cfg_dir) = user_config_models_dir() {
-        let candidate = cfg_dir.join(filename);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+    let candidate = crate::paths::portable_models_dir().join(filename);
+    if candidate.is_file() {
+        return Some(candidate);
     }
 
     // Only binaries inside this checkout's target directory (or unit tests) may use development weights.
@@ -1183,5 +1140,30 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&canonical);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_model_path_never_uses_appdata_fallback() {
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("appdata_fallback");
+        let decoy_models = dir.join("manga-remake-ui").join("models");
+        fs::create_dir_all(&decoy_models).expect("create decoy models dir");
+        let filename = "__portable_no_appdata_fallback__.onnx";
+        fs::write(decoy_models.join(filename), b"decoy").expect("write decoy model");
+
+        let prev = std::env::var_os("APPDATA");
+        std::env::set_var("APPDATA", &dir);
+        let resolved = resolve_model_path(filename, None);
+        match prev {
+            Some(v) => std::env::set_var("APPDATA", v),
+            None => std::env::remove_var("APPDATA"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            resolved, None,
+            "AppData models dir must never be used as a fallback"
+        );
     }
 }
