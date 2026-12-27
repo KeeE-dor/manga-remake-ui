@@ -577,18 +577,38 @@ mod tests {
         assert!(!is_supported_image_ext(Path::new("001.avif")));
         assert!(is_supported_image_ext(Path::new("001.webp")));
 
-        let rel_verbatim = safe_relative_path(
-            Path::new(r"\\?\D:\manga\raw"),
-            Path::new(r"D:\manga\raw\ch01\001.png"),
-        );
-        assert_eq!(rel_verbatim, PathBuf::from("ch01").join("001.png"));
-        assert!(rel_verbatim.is_relative());
+        #[cfg(windows)]
+        {
+            let rel_verbatim = safe_relative_path(
+                Path::new(r"\\?\D:\manga\raw"),
+                Path::new(r"D:\manga\raw\ch01\001.png"),
+            );
+            assert_eq!(rel_verbatim, PathBuf::from("ch01").join("001.png"));
+            assert!(rel_verbatim.is_relative());
 
-        let rel_fallback = safe_relative_path(
-            Path::new(r"D:\other_root"),
-            Path::new(r"D:\unrelated\002.png"),
-        );
-        assert_eq!(rel_fallback, PathBuf::from("002.png"));
-        assert!(rel_fallback.is_relative());
+            let rel_fallback = safe_relative_path(
+                Path::new(r"D:\other_root"),
+                Path::new(r"D:\unrelated\002.png"),
+            );
+            assert_eq!(rel_fallback, PathBuf::from("002.png"));
+            assert!(rel_fallback.is_relative());
+        }
+
+        #[cfg(not(windows))]
+        {
+            let rel = safe_relative_path(
+                Path::new("/manga/raw"),
+                Path::new("/manga/raw/ch01/001.png"),
+            );
+            assert_eq!(rel, PathBuf::from("ch01").join("001.png"));
+            assert!(rel.is_relative());
+
+            let rel_fallback = safe_relative_path(
+                Path::new("/manga/other_root"),
+                Path::new("/manga/unrelated/002.png"),
+            );
+            assert_eq!(rel_fallback, PathBuf::from("002.png"));
+            assert!(rel_fallback.is_relative());
+        }
     }
 }
