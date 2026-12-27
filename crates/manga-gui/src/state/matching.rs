@@ -85,7 +85,7 @@ impl AppState {
         }
         if self.candidate_owner(cand, row).is_some() {
             self.selected_candidate = Some(cand);
-            self.status_message = "这张汉化图已有配对，请确认是否调整".into();
+            self.status_message = "这张汉化图已有配对".into();
             return;
         }
         self.selected_candidate = None;
@@ -183,7 +183,7 @@ impl AppState {
         if let Some(other_idx) = conflict_row {
             if !self.allow_duplicate_manual {
                 let msg = format!(
-                    "冲突：候选页 `{}` 已被第 {:02} 行占用，未覆盖。请先解除原行或开启「允许重复候选」后再改配。",
+                    "冲突：{} 已被第 {:02} 行占用，请先解除或开启「允许重复候选」",
                     cand.display_name,
                     other_idx + 1
                 );
@@ -292,7 +292,7 @@ impl AppState {
         self.match_items = items;
         self.match_stats = MatchStats::from_items(&self.match_items);
         self.status_message = format!(
-            "阈值已更新至 {:.2}（仅重算分配，0 次推理）：已自动 {} · 待复核 {} · 人工 {} · 未匹配 {}",
+            "阈值 {:.2}：自动 {} · 待复核 {} · 人工 {} · 未匹配 {}",
             self.config.similar_threshold,
             self.match_stats.auto_accepted_count,
             self.match_stats.needs_review_count,
@@ -380,7 +380,7 @@ impl AppState {
                     Some(0)
                 };
                 self.status_message =
-                    format!("按页序配对完成：{matched_cnt}/{total} 页（无模型分数，待人工复核）");
+                    format!("按页数匹配完成：{matched_cnt}/{total} 页（无评分）");
                 self.persist_match_state();
             }
             Err(e) => {
@@ -416,9 +416,9 @@ impl AppState {
             batch_measured_pages: 0,
         };
         self.status_message = if by_name {
-            "正在后台扫描并按名字匹配..."
+            "正在按名字匹配..."
         } else {
-            "正在后台扫描并按页数匹配..."
+            "正在按页数匹配..."
         }
         .to_string();
 
@@ -614,7 +614,7 @@ impl AppState {
             batch_active_elapsed_ms: 0,
             batch_measured_pages: 0,
         };
-        self.status_message = "正在扫描图片与匹配...".to_string();
+        self.status_message = "正在扫描并匹配...".to_string();
 
         let tx = self.runtime.event_tx.clone();
         let cancel = self.cancel_flag.clone();
@@ -649,7 +649,7 @@ impl AppState {
             };
             if candidate_pages.is_empty() {
                 let _ = tx.send(WorkerEvent::Error(
-                    "候选目录为空，无法执行自动匹配（已保留已有匹配结果）".to_string(),
+                    "汉化目录为空，未改动当前配对".to_string(),
                 ));
                 return;
             }
@@ -671,7 +671,7 @@ impl AppState {
                 Ok(m) => m,
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::Error(format!(
-                        "自动匹配失败（模型不可用或损坏）: {e}。已保留已有匹配结果；如需按页序配对请显式点击「按页序配对」。"
+                        "自动匹配失败: {e}（已保留原结果，可改用「按页数匹配」）"
                     )));
                     return;
                 }

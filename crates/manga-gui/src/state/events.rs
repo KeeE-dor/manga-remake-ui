@@ -264,11 +264,11 @@ impl AppState {
                     self.editor_queue_load_seq = self.editor_queue_load_seq.wrapping_add(1);
                     self.status_message = if by_name {
                         format!(
-                            "按名字匹配完成：{matched_cnt}/{total} 页（仅匹配同名文件，忽略后缀 · 耗时 {elapsed_ms} ms）"
+                            "按名字匹配完成：{matched_cnt}/{total} 页（{elapsed_ms} ms）"
                         )
                     } else {
                         format!(
-                            "按页数匹配完成：{matched_cnt}/{total} 页（无模型分数，待人工复核 · 耗时 {elapsed_ms} ms）"
+                            "按页数匹配完成：{matched_cnt}/{total} 页（无评分 · {elapsed_ms} ms）"
                         )
                     };
                     self.persist_match_state();
@@ -402,7 +402,7 @@ impl AppState {
                     self.run_state.elapsed_ms = elapsed_ms;
                     self.run_state.batch_active_elapsed_ms = 0;
                     self.run_state.batch_measured_pages = 0;
-                    self.status_message = format!("任务已在安全边界取消（耗时 {elapsed_ms} ms）");
+                    self.status_message = format!("已取消（{elapsed_ms} ms）");
                 }
                 WorkerEvent::BatchFinished {
                     job_id,
@@ -462,7 +462,7 @@ impl AppState {
                             )
                         }
                     } else {
-                        format!("批量合成完成：{count} 页（总耗时 {elapsed_ms} ms）")
+                        format!("批量完成：{count} 页（{elapsed_ms} ms）")
                     };
                     if empty > 0 {
                         self.status_message
@@ -483,7 +483,7 @@ impl AppState {
                     if preview_owned && !self.batch_lifecycle.is_active() {
                         self.run_state.is_running = false;
                         self.run_state.elapsed_ms = elapsed_ms;
-                        self.status_message = format!("预览就绪：{title}（{elapsed_ms} ms）");
+                        self.status_message = format!("预览：{title}（{elapsed_ms} ms）");
                     }
                     let loaded_row = data.editor.as_ref().map(|ed| ed.row_idx);
                     if let Some(ed) = data.editor.as_mut() {
@@ -714,7 +714,7 @@ impl AppState {
                     self.run_state.progress_done = report.copied_count;
                     self.last_rename_report = Some(report.clone());
                     self.status_message = format!(
-                        "重命名完成：已复制 {} 个文件至 {}",
+                        "重命名完成：已复制 {} 个文件到 {}",
                         report.copied_count,
                         report.output_dir.display()
                     );

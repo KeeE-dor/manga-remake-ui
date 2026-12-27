@@ -730,24 +730,34 @@ pub fn handle_editor_key_down(
     let Some(combo) = crate::shortcuts::KeyCombo::from_keystroke(&ev.keystroke) else {
         return;
     };
+    if combo.is_reserved_fixed() {
+        match combo.key.as_str() {
+            "left" | "up" => {
+                if let Some(pos) = app.state.editor_step_page(-1) {
+                    app.editor_queue_scroll
+                        .scroll_to_item(pos, gpui::ScrollStrategy::Center);
+                    cx.notify();
+                }
+            }
+            "right" | "down" => {
+                if let Some(pos) = app.state.editor_step_page(1) {
+                    app.editor_queue_scroll
+                        .scroll_to_item(pos, gpui::ScrollStrategy::Center);
+                    cx.notify();
+                }
+            }
+            "escape" => {
+                app.state.close_editor();
+                cx.notify();
+            }
+            _ => {}
+        }
+        return;
+    }
     let Some(action) = app.state.shortcuts.action_for_combo(&combo) else {
         return;
     };
     match action {
-        crate::shortcuts::ShortcutAction::PrevPage => {
-            if let Some(pos) = app.state.editor_step_page(-1) {
-                app.editor_queue_scroll
-                    .scroll_to_item(pos, gpui::ScrollStrategy::Center);
-                cx.notify();
-            }
-        }
-        crate::shortcuts::ShortcutAction::NextPage => {
-            if let Some(pos) = app.state.editor_step_page(1) {
-                app.editor_queue_scroll
-                    .scroll_to_item(pos, gpui::ScrollStrategy::Center);
-                cx.notify();
-            }
-        }
         crate::shortcuts::ShortcutAction::BrushSmaller => {
             app.state.editor_adjust_brush(-4);
             cx.notify();
@@ -783,10 +793,6 @@ pub fn handle_editor_key_down(
         }
         crate::shortcuts::ShortcutAction::CycleStageLayer => {
             app.state.editor_cycle_stage_layer();
-            cx.notify();
-        }
-        crate::shortcuts::ShortcutAction::CloseEditor => {
-            app.state.close_editor();
             cx.notify();
         }
     }

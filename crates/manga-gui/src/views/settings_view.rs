@@ -154,7 +154,7 @@ fn render_general_section(
 
     let appearance_group = setting_group(
         pal,
-        "外观与交互",
+        "外观",
         vec![
             setting_select_row(
                 state,
@@ -162,7 +162,7 @@ fn render_general_section(
                 anim,
                 "theme",
                 "界面主题",
-                "在深色与浅色主题之间切换并自动保存配置",
+                "深色或浅色",
                 theme_label,
                 true,
                 entity.clone(),
@@ -189,7 +189,7 @@ fn render_general_section(
                 anim,
                 "auto_save_on_switch",
                 "切页自动保存",
-                "在编辑器切换页面时自动保存当前修改并更新成图",
+                "切到其他页时自动保存当前修改",
                 state.editor_auto_save_on_switch,
                 false,
                 entity.clone(),
@@ -202,11 +202,11 @@ fn render_general_section(
     );
 
     #[cfg(target_os = "macos")]
-    let gpu_desc = "开启后优先使用 Apple 硬件加速（ONNX CoreML / PyTorch MPS）加速推理；关闭则全程强制使用纯 CPU 运行。修改仅对新启动的批量任务生效（暂停继续不生效），切换设备后整批重制将从头开始";
+    let gpu_desc = "优先用 CoreML / MPS 加速，关闭后改用 CPU。仅对新任务生效，切换后整批重跑";
     #[cfg(windows)]
-    let gpu_desc = "开启后优先使用 GPU（ONNX DirectML / PyTorch CUDA）加速推理；关闭则全程强制使用纯 CPU 运行。修改仅对新启动的批量任务生效（暂停继续不生效），切换设备后整批重制将从头开始";
+    let gpu_desc = "优先用 DirectML / CUDA 加速，关闭后改用 CPU。仅对新任务生效，切换后整批重跑";
     #[cfg(all(not(windows), not(target_os = "macos")))]
-    let gpu_desc = "开启后优先使用 GPU（PyTorch CUDA）加速推理；关闭则全程强制使用纯 CPU 运行。修改仅对新启动的批量任务生效（暂停继续不生效），切换设备后整批重制将从头开始";
+    let gpu_desc = "优先用 CUDA 加速，关闭后改用 CPU。仅对新任务生效，切换后整批重跑";
 
     let device_scan_group = setting_group(
         pal,
@@ -232,7 +232,7 @@ fn render_general_section(
                 anim,
                 "match_to_son",
                 "底图包含子目录",
-                "开启后递归扫描底图（原图）文件夹内的子目录，自动跳过 remake 工程目录",
+                "递归扫描子目录，自动跳过 remake 工程目录",
                 state.config.match_to_son,
                 true,
                 entity.clone(),
@@ -246,7 +246,7 @@ fn render_general_section(
                 anim,
                 "match_from_son",
                 "顶图包含子目录",
-                "开启后递归扫描顶图（汉化图）文件夹内的子目录，自动跳过 remake 工程目录",
+                "递归扫描子目录，自动跳过 remake 工程目录",
                 state.config.match_from_son,
                 false,
                 entity.clone(),
@@ -276,7 +276,7 @@ fn render_logging_group(
     entity: Entity<MangaRemakeApp>,
 ) -> AnyElement {
     let log_dir_label = AppState::resolved_log_dir().display().to_string();
-    let log_dir_tooltip = format!("日志存储目录（点击将先刷新缓冲再打开）：{log_dir_label}");
+    let log_dir_tooltip = log_dir_label.clone();
     let open_log_ent = entity.clone();
 
     let level_options = [
@@ -299,7 +299,7 @@ fn render_logging_group(
 
     setting_group(
         pal,
-        "诊断日志",
+        "日志",
         vec![
             setting_select_row(
                 state,
@@ -307,7 +307,7 @@ fn render_logging_group(
                 anim,
                 "log_level",
                 "日志级别",
-                "实时热切换日志详细度，同时输出 app.log 与 events.jsonl（支持环境变量 MANGA_LOG_LEVEL 覆盖）",
+                "实时生效，同时写入 app.log 与 events.jsonl",
                 state.log_level.label(),
                 true,
                 entity.clone(),
@@ -390,7 +390,7 @@ fn render_koharu_align_section(
                 anim,
                 "matcher_model",
                 "匹配模型",
-                "ResNet50 速度快、通用稳定（默认）；DINOv2 对裁边、水印和画质差异更鲁棒",
+                "ResNet50 较快（默认）；DINOv2 更耐裁边、水印和画质差异",
                 matcher_label,
                 true,
                 entity.clone(),
@@ -423,7 +423,7 @@ fn render_koharu_align_section(
                 anim,
                 "align_mode",
                 "对齐模式",
-                "存在白边差异或轻度歪斜选 XFeat 透视；局部形变选 XFeat TPS；裁切完全一致选 Resize",
+                "有白边差异或歪斜选 XFeat 透视；局部形变选 XFeat TPS；裁切一致选 Resize",
                 align_label,
                 true,
                 entity.clone(),
@@ -457,7 +457,7 @@ fn render_koharu_align_section(
                 anim,
                 "align_review_mae",
                 "对齐复核 MAE 阈值",
-                "对齐误差超过此值将标记为需复核，严重错位时自动保护原图不盲目覆盖",
+                "误差超过此值会标记复核，严重错位时保留底图",
                 false,
                 entity,
                 stepper_control(
@@ -509,8 +509,8 @@ fn render_export_rename_section(
         .rename_output_dir
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "默认（同级 *_renamed 目录）".to_string());
-    let out_tooltip = format!("重命名导出文件夹路径：{out_label}");
+        .unwrap_or_else(|| "默认（同级 *_renamed）".to_string());
+    let out_tooltip = out_label.clone();
     let pick_ent = entity.clone();
     let reset_ent = entity.clone();
 
@@ -524,7 +524,7 @@ fn render_export_rename_section(
                 anim,
                 "output_mode",
                 "导出模式",
-                "mrp 输出无损成图与轻量工程；psd 输出原生分层 PSD；分层包输出独立图层目录",
+                "mrp：成图与工程；psd：分层 PSD；分层包：独立图层目录",
                 out_mode_label,
                 true,
                 entity.clone(),
@@ -558,7 +558,7 @@ fn render_export_rename_section(
                 anim,
                 "output_format",
                 "图片导出格式",
-                "推荐使用无损 PNG 保留网点细节，也可选 JPG 或 WebP",
+                "PNG 无损保留网点，也可选 JPG 或 WebP",
                 fmt_label,
                 true,
                 entity.clone(),
@@ -592,7 +592,7 @@ fn render_export_rename_section(
                 anim,
                 "overwrite_existing_remake",
                 "覆盖已重嵌文件",
-                "开启后，每次批量重制都会从头重新处理并覆盖已存在的工程文件和成品图；关闭时自动跳过已完成页断点续跑。",
+                "开启后重头处理并覆盖旧文件；关闭则跳过已完成页",
                 state.config.overwrite_existing_remake,
                 false,
                 entity.clone(),
@@ -642,7 +642,7 @@ fn render_export_rename_section(
                             .border_color(rgb(pal.border))
                             .text_xs()
                             .text_color(rgb(pal.text_main))
-                            .child("选择目录...")
+                            .child("选择...")
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 pick_ent.update(cx, |this, cx| {
                                     this.state.pick_folder_for_rename_output();
@@ -677,7 +677,7 @@ fn render_export_rename_section(
                 anim,
                 "rename_copy",
                 "复制未匹配底图",
-                "开启后会将未匹配的底图一并复制至输出目录",
+                "未匹配的底图也一起复制到输出目录",
                 state.config.rename_copy,
                 false,
                 entity,
@@ -713,22 +713,9 @@ fn render_shortcuts_section(
         .gap(px(12.0))
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(pal.text_main))
-                        .child("编辑器快捷键"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(pal.text_muted))
-                        .child("点击按键后直接按下新组合键，按 Esc 取消"),
-                ),
+                .text_xs()
+                .text_color(rgb(pal.text_muted))
+                .child("点击按键修改，Esc 取消 · 方向键翻页、Esc 关闭固定不可改"),
         )
         .child(
             div()
@@ -745,7 +732,7 @@ fn render_shortcuts_section(
                     pal.text_main
                 }))
                 .when(!all_default, |el| el.cursor_pointer())
-                .child("全部恢复默认")
+                .child("恢复默认")
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     if all_default {
                         return;
@@ -766,21 +753,30 @@ fn render_shortcuts_section(
         })
         .collect();
 
+    let card = div()
+        .w_full()
+        .rounded(px(12.0))
+        .bg(rgb(pal.bg_card))
+        .border_1()
+        .border_color(rgb(pal.border))
+        .flex()
+        .flex_col()
+        .children(rows);
+
     div()
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(12.0))
         .child(header)
-        .when_some(state.shortcut_feedback.as_deref(), |el, msg| {
-            el.child(render_shortcut_feedback(pal, msg))
+        .when_some(state.shortcut_feedback.as_ref(), |el, (is_error, msg)| {
+            el.child(render_shortcut_feedback(pal, *is_error, msg))
         })
-        .child(setting_group(pal, "键盘绑定", rows))
+        .child(card)
         .into_any_element()
 }
 
-fn render_shortcut_feedback(pal: &ThemePalette, msg: &str) -> AnyElement {
-    let is_conflict = msg.contains("占用");
-    let (bg, fg) = if is_conflict {
+fn render_shortcut_feedback(pal: &ThemePalette, is_error: bool, msg: &str) -> AnyElement {
+    let (bg, fg) = if is_error {
         (pal.heat_low_bg, pal.heat_low_text)
     } else {
         (pal.heat_mid_bg, pal.heat_mid_text)
@@ -809,7 +805,7 @@ fn render_shortcut_row(
     let binding = state.shortcuts.get(action);
     let is_unbound = !is_recording && binding.is_none();
     let combo_label = if is_recording {
-        "请按键… (Esc 取消)".to_string()
+        "按键… (Esc 取消)".to_string()
     } else {
         binding
             .map(|c| c.display_label())
@@ -843,12 +839,14 @@ fn render_shortcut_row(
                         .text_color(rgb(pal.text_main))
                         .child(action.label_zh()),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(pal.text_muted))
-                        .child(action.desc_zh()),
-                ),
+                .when_some(action.desc_zh(), |el, desc| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.text_muted))
+                            .child(desc),
+                    )
+                }),
         )
         .child(
             div()

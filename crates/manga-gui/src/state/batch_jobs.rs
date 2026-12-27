@@ -19,7 +19,7 @@ impl AppState {
                 self.batch_lifecycle = next;
             }
         }
-        self.status_message = "取消中（等待当前安全边界结束）...".to_string();
+        self.status_message = "取消中...".to_string();
         tracing::info!(job_id = self.active_job_id, "batch_cancelled");
     }
 
@@ -38,7 +38,7 @@ impl AppState {
             {
                 self.batch_lifecycle = paused;
             }
-            self.status_message = "已暂停（当前页完成后暂停）".to_string();
+            self.status_message = "已暂停".to_string();
             tracing::info!(job_id = self.active_job_id, "batch_paused");
         }
     }
@@ -63,7 +63,7 @@ impl AppState {
                 .transition(BatchLifecycleState::Running)
             {
                 self.batch_lifecycle = next;
-                self.status_message = "已继续批量重制".to_string();
+                self.status_message = "已继续".to_string();
                 tracing::info!(job_id = self.active_job_id, "batch_resumed");
             }
         }
@@ -85,13 +85,13 @@ impl AppState {
             return;
         }
         let Some(plan) = self.last_job_plan.clone() else {
-            self.error_message = Some("没有可重试的批次任务".to_string());
+            self.error_message = Some("没有可重试的任务".to_string());
             return;
         };
         let outcomes: Vec<PageOutcome> = self.page_outcomes.values().cloned().collect();
         let failed_plans = select_failed_pages_for_retry(&plan, &outcomes);
         if failed_plans.is_empty() {
-            self.status_message = "当前没有可重试的失败页".to_string();
+            self.status_message = "没有失败页".to_string();
             return;
         }
         let row_map: Vec<(usize, PagePlan)> = failed_plans
@@ -145,7 +145,7 @@ impl AppState {
             return false;
         }
         if no_mask && matches!(self.effective_output(), OutputMode::DirectImage) {
-            let msg = "空白蒙版工程（no_mask）禁止直接导出普通图片（会导出纯底图），请改用原生 PSD 或分层包导出"
+            let msg = "空白蒙版工程不能导出普通图片，请改用 PSD 或分层包"
                 .to_string();
             self.error_message = Some(msg.clone());
             self.status_message = format!("错误：{msg}");
@@ -351,11 +351,11 @@ impl AppState {
             batch_measured_pages: 0,
         };
         self.status_message = if is_retry {
-            format!("正在仅重试 {} 个失败页...", indexed_pages.len())
+            format!("正在重试 {} 个失败页...", indexed_pages.len())
         } else if no_mask {
-            "正在执行贴图蒙版批量合成...".to_string()
+            "正在批量重嵌（贴图蒙版）...".to_string()
         } else {
-            "正在执行自动重置批量合成...".to_string()
+            "正在批量重嵌...".to_string()
         };
 
         let tx = self.runtime.event_tx.clone();
@@ -634,7 +634,7 @@ impl AppState {
             };
             let target_key = norm(custom_dir);
             if target_key == norm(&raw_dir) || target_key == norm(&top_dir) {
-                let msg = "命名输出文件夹不能与底图或上层图目录相同，请选择另一个文件夹".to_string();
+                let msg = "命名输出目录不能和底图或汉化目录相同".to_string();
                 self.error_message = Some(msg.clone());
                 self.status_message = format!("错误：{msg}");
                 return;

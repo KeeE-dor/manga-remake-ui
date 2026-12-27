@@ -82,7 +82,7 @@ pub(super) fn render_editor_queue(
                 .text_xs()
                 .text_color(rgb(pal.text_subtle))
                 .child(if state.editor_queue_loading {
-                    "后台加载中..."
+                    "加载中..."
                 } else {
                     "暂无页面"
                 })

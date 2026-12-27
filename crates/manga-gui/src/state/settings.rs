@@ -14,7 +14,7 @@ impl AppState {
         let value = match serde_json::from_str::<serde_json::Value>(text) {
             Ok(v) => v,
             Err(err) => {
-                let msg = format!("设置文件 JSON 解析失败（已保留默认配置）：{err}");
+                let msg = format!("设置文件损坏，已用默认配置：{err}");
                 tracing::warn!(error = %err, "settings_json_parse_failed");
                 self.config_warning = Some(msg.clone());
                 self.error_message = Some(msg.clone());
@@ -23,7 +23,7 @@ impl AppState {
             }
         };
         let Some(obj) = value.as_object() else {
-            let msg = "设置文件根节点不是 JSON 对象（已保留默认配置）".to_string();
+            let msg = "设置文件格式无效，已用默认配置".to_string();
             tracing::warn!("settings_json_root_not_object");
             self.config_warning = Some(msg.clone());
             self.error_message = Some(msg.clone());
@@ -120,7 +120,7 @@ impl AppState {
                 }
             }
             Err(err) => {
-                let msg = format!("配置解析失败（已保留默认配置）：{err}");
+                let msg = format!("配置解析失败，已用默认配置：{err}");
                 self.config_warning = Some(msg.clone());
                 self.error_message = Some(msg.clone());
                 self.status_message = msg;
@@ -142,7 +142,7 @@ impl AppState {
         let warnings = unavailable_capability_warnings(&self.config);
         if !warnings.is_empty() {
             let msg = format!(
-                "已加载旧配置，以下能力暂不可用，请重新选择后再执行：{}",
+                "已加载旧配置，以下选项不可用，请重新选择：{}",
                 warnings.join("；")
             );
             self.config_warning = Some(msg.clone());
@@ -178,7 +178,7 @@ impl AppState {
                 .map(|e| e.to_string())
                 .collect::<Vec<_>>()
                 .join("；");
-            return Err(format!("参数校验未通过，已阻止提交任务：{detail}"));
+            return Err(format!("参数有误：{detail}"));
         }
         let job_id = format!(
             "{job_kind}_{}",
@@ -267,16 +267,13 @@ impl AppState {
         &mut self,
         action: crate::shortcuts::ShortcutAction,
         combo: crate::shortcuts::KeyCombo,
-    ) -> Result<(), crate::shortcuts::ShortcutAction> {
+    ) -> Result<(), crate::shortcuts::ShortcutSetError> {
         let label = combo.display_label();
         match self.shortcuts.set(action, Some(combo)) {
             Ok(()) => {
                 self.recording_shortcut = None;
-                self.shortcut_feedback = Some(format!(
-                    "已将「{}」设置为 {}",
-                    action.label_zh(),
-                    label
-                ));
+                self.shortcut_feedback =
+                    Some((false, format!("「{}」已设为 {}", action.label_zh(), label)));
                 tracing::info!(
                     action = action.id(),
                     key = %label,
@@ -285,11 +282,20 @@ impl AppState {
                 self.save_settings();
                 Ok(())
             }
-            Err(conflict) => {
-                self.shortcut_feedback = Some(format!(
-                    "按键 {} 已被「{}」占用，请换一个按键",
-                    label,
-                    conflict.label_zh()
+            Err(crate::shortcuts::ShortcutSetError::ReservedFixed) => {
+                self.shortcut_feedback =
+                    Some((true, format!("{} 已固定用于翻页或关闭", label)));
+                tracing::warn!(
+                    action = action.id(),
+                    key = %label,
+                    "shortcut_reserved_fixed"
+                );
+                Err(crate::shortcuts::ShortcutSetError::ReservedFixed)
+            }
+            Err(crate::shortcuts::ShortcutSetError::Conflict(conflict)) => {
+                self.shortcut_feedback = Some((
+                    true,
+                    format!("{} 已被「{}」占用", label, conflict.label_zh()),
                 ));
                 tracing::warn!(
                     action = action.id(),
@@ -297,7 +303,7 @@ impl AppState {
                     key = %label,
                     "shortcut_conflict"
                 );
-                Err(conflict)
+                Err(crate::shortcuts::ShortcutSetError::Conflict(conflict))
             }
         }
     }
@@ -306,15 +312,18 @@ impl AppState {
         let unbound = self.shortcuts.reset_action(action);
         self.recording_shortcut = None;
         let def_label = action.default_combo().display_label();
-        self.shortcut_feedback = Some(match unbound {
-            Some(other) => format!(
-                "已恢复「{}」为默认 {}，并解绑冲突项「{}」",
-                action.label_zh(),
-                def_label,
-                other.label_zh()
-            ),
-            None => format!("已恢复「{}」为默认 {}", action.label_zh(), def_label),
-        });
+        self.shortcut_feedback = Some((
+            false,
+            match unbound {
+                Some(other) => format!(
+                    "「{}」已恢复 {}（已清空「{}」）",
+                    action.label_zh(),
+                    def_label,
+                    other.label_zh()
+                ),
+                None => format!("「{}」已恢复 {}", action.label_zh(), def_label),
+            },
+        ));
         tracing::info!(
             action = action.id(),
             unbound = unbound.map(|a| a.id()),
@@ -326,7 +335,7 @@ impl AppState {
     pub fn reset_all_shortcuts(&mut self) {
         self.shortcuts.reset_all();
         self.recording_shortcut = None;
-        self.shortcut_feedback = Some("已恢复全部默认快捷键".to_string());
+        self.shortcut_feedback = Some((false, "已恢复默认快捷键".to_string()));
         tracing::info!(scope = "all", "shortcuts_reset");
         self.save_settings();
     }

@@ -222,13 +222,13 @@ fn render_empty_state(
                 .text_sm()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(pal.text_main))
-                .child("尚未加载匹配队列"),
+                .child("还没有匹配列表"),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(rgb(pal.text_muted))
-                .child("在左下角选择底图与汉化文件夹后开始匹配"),
+                .child("先在左下角选好底图和汉化文件夹"),
         )
         .child(
             div()

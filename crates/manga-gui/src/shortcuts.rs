@@ -56,6 +56,13 @@ impl KeyCombo {
         self.key == "escape" && !self.ctrl && !self.alt && !self.shift
     }
 
+    pub fn is_reserved_fixed(&self) -> bool {
+        !self.ctrl
+            && !self.alt
+            && !self.shift
+            && matches!(self.key.as_str(), "left" | "right" | "up" | "down" | "escape")
+    }
+
     pub fn display_label(&self) -> String {
         let mut parts: Vec<String> = Vec::with_capacity(4);
         if self.ctrl {
@@ -108,91 +115,74 @@ fn format_key_name(key: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutSetError {
+    Conflict(ShortcutAction),
+    ReservedFixed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShortcutAction {
     CycleStageLayer,
-    PrevPage,
-    NextPage,
     BrushSmaller,
     BrushLarger,
     SavePage,
     Undo,
     ToggleMaskOverlay,
     ResetView,
-    CloseEditor,
 }
 
 impl ShortcutAction {
-    pub const ALL: [ShortcutAction; 10] = [
+    pub const ALL: [ShortcutAction; 7] = [
         Self::CycleStageLayer,
-        Self::PrevPage,
-        Self::NextPage,
         Self::BrushSmaller,
         Self::BrushLarger,
         Self::SavePage,
         Self::Undo,
         Self::ToggleMaskOverlay,
         Self::ResetView,
-        Self::CloseEditor,
     ];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::CycleStageLayer => "cycle_stage_layer",
-            Self::PrevPage => "prev_page",
-            Self::NextPage => "next_page",
             Self::BrushSmaller => "brush_smaller",
             Self::BrushLarger => "brush_larger",
             Self::SavePage => "save_page",
             Self::Undo => "undo",
             Self::ToggleMaskOverlay => "toggle_mask_overlay",
             Self::ResetView => "reset_view",
-            Self::CloseEditor => "close_editor",
         }
     }
 
     pub fn label_zh(self) -> &'static str {
         match self {
             Self::CycleStageLayer => "三图互切",
-            Self::PrevPage => "上一页",
-            Self::NextPage => "下一页",
             Self::BrushSmaller => "缩小笔刷",
             Self::BrushLarger => "放大笔刷",
-            Self::SavePage => "保存当前页",
-            Self::Undo => "撤销涂抹",
-            Self::ToggleMaskOverlay => "切换蒙版叠加",
-            Self::ResetView => "重置画布视图",
-            Self::CloseEditor => "关闭编辑页",
+            Self::SavePage => "保存",
+            Self::Undo => "撤销",
+            Self::ToggleMaskOverlay => "蒙版叠加",
+            Self::ResetView => "重置视图",
         }
     }
 
-    pub fn desc_zh(self) -> &'static str {
+    pub fn desc_zh(self) -> Option<&'static str> {
         match self {
-            Self::CycleStageLayer => "在成图、顶图、底图之间循环切换",
-            Self::PrevPage => "切换到队列中的上一张页面",
-            Self::NextPage => "切换到队列中的下一张页面",
-            Self::BrushSmaller => "减小当前涂抹笔刷半径",
-            Self::BrushLarger => "增大当前涂抹笔刷半径",
-            Self::SavePage => "异步保存当前页面的编辑结果",
-            Self::Undo => "撤销最近一次笔刷操作",
-            Self::ToggleMaskOverlay => "显示或隐藏成图上的蒙版叠加层",
-            Self::ResetView => "恢复画布缩放与居中位置",
-            Self::CloseEditor => "退出当前编辑视图返回列表",
+            Self::CycleStageLayer => Some("成图 / 顶图 / 底图"),
+            _ => None,
         }
     }
 
     pub fn default_combo(self) -> KeyCombo {
         match self {
             Self::CycleStageLayer => KeyCombo::new("space", false, false, false),
-            Self::PrevPage => KeyCombo::new("left", false, false, false),
-            Self::NextPage => KeyCombo::new("right", false, false, false),
             Self::BrushSmaller => KeyCombo::new("[", false, false, false),
             Self::BrushLarger => KeyCombo::new("]", false, false, false),
             Self::SavePage => KeyCombo::new("s", true, false, false),
             Self::Undo => KeyCombo::new("z", true, false, false),
             Self::ToggleMaskOverlay => KeyCombo::new("\\", false, false, false),
             Self::ResetView => KeyCombo::new("0", false, false, false),
-            Self::CloseEditor => KeyCombo::new("escape", false, false, false),
         }
     }
 }
@@ -201,30 +191,24 @@ impl ShortcutAction {
 #[serde(default)]
 pub struct ShortcutBindings {
     pub cycle_stage_layer: Option<KeyCombo>,
-    pub prev_page: Option<KeyCombo>,
-    pub next_page: Option<KeyCombo>,
     pub brush_smaller: Option<KeyCombo>,
     pub brush_larger: Option<KeyCombo>,
     pub save_page: Option<KeyCombo>,
     pub undo: Option<KeyCombo>,
     pub toggle_mask_overlay: Option<KeyCombo>,
     pub reset_view: Option<KeyCombo>,
-    pub close_editor: Option<KeyCombo>,
 }
 
 impl Default for ShortcutBindings {
     fn default() -> Self {
         Self {
             cycle_stage_layer: Some(ShortcutAction::CycleStageLayer.default_combo()),
-            prev_page: Some(ShortcutAction::PrevPage.default_combo()),
-            next_page: Some(ShortcutAction::NextPage.default_combo()),
             brush_smaller: Some(ShortcutAction::BrushSmaller.default_combo()),
             brush_larger: Some(ShortcutAction::BrushLarger.default_combo()),
             save_page: Some(ShortcutAction::SavePage.default_combo()),
             undo: Some(ShortcutAction::Undo.default_combo()),
             toggle_mask_overlay: Some(ShortcutAction::ToggleMaskOverlay.default_combo()),
             reset_view: Some(ShortcutAction::ResetView.default_combo()),
-            close_editor: Some(ShortcutAction::CloseEditor.default_combo()),
         }
     }
 }
@@ -233,30 +217,24 @@ impl ShortcutBindings {
     pub fn get(&self, action: ShortcutAction) -> Option<&KeyCombo> {
         match action {
             ShortcutAction::CycleStageLayer => self.cycle_stage_layer.as_ref(),
-            ShortcutAction::PrevPage => self.prev_page.as_ref(),
-            ShortcutAction::NextPage => self.next_page.as_ref(),
             ShortcutAction::BrushSmaller => self.brush_smaller.as_ref(),
             ShortcutAction::BrushLarger => self.brush_larger.as_ref(),
             ShortcutAction::SavePage => self.save_page.as_ref(),
             ShortcutAction::Undo => self.undo.as_ref(),
             ShortcutAction::ToggleMaskOverlay => self.toggle_mask_overlay.as_ref(),
             ShortcutAction::ResetView => self.reset_view.as_ref(),
-            ShortcutAction::CloseEditor => self.close_editor.as_ref(),
         }
     }
 
     fn slot_mut(&mut self, action: ShortcutAction) -> &mut Option<KeyCombo> {
         match action {
             ShortcutAction::CycleStageLayer => &mut self.cycle_stage_layer,
-            ShortcutAction::PrevPage => &mut self.prev_page,
-            ShortcutAction::NextPage => &mut self.next_page,
             ShortcutAction::BrushSmaller => &mut self.brush_smaller,
             ShortcutAction::BrushLarger => &mut self.brush_larger,
             ShortcutAction::SavePage => &mut self.save_page,
             ShortcutAction::Undo => &mut self.undo,
             ShortcutAction::ToggleMaskOverlay => &mut self.toggle_mask_overlay,
             ShortcutAction::ResetView => &mut self.reset_view,
-            ShortcutAction::CloseEditor => &mut self.close_editor,
         }
     }
 
@@ -264,10 +242,13 @@ impl ShortcutBindings {
         &mut self,
         action: ShortcutAction,
         combo: Option<KeyCombo>,
-    ) -> Result<(), ShortcutAction> {
+    ) -> Result<(), ShortcutSetError> {
         if let Some(ref c) = combo {
+            if c.is_reserved_fixed() {
+                return Err(ShortcutSetError::ReservedFixed);
+            }
             if let Some(conflict) = self.action_for_combo(c).filter(|&other| other != action) {
-                return Err(conflict);
+                return Err(ShortcutSetError::Conflict(conflict));
             }
         }
         *self.slot_mut(action) = combo;
@@ -340,17 +321,20 @@ mod tests {
             "Ctrl+S"
         };
         assert_eq!(save.display_label(), expected_mod);
-        assert_eq!(
-            bindings.get(ShortcutAction::PrevPage).unwrap().display_label(),
-            "←"
-        );
-        assert_eq!(
-            bindings
-                .get(ShortcutAction::CloseEditor)
-                .unwrap()
-                .display_label(),
-            "Esc"
-        );
+        assert_eq!(ShortcutAction::CycleStageLayer.desc_zh(), Some("成图 / 顶图 / 底图"));
+        assert_eq!(ShortcutAction::Undo.label_zh(), "撤销");
+        assert_eq!(ShortcutAction::Undo.desc_zh(), None);
+    }
+
+    #[test]
+    fn test_is_reserved_fixed() {
+        for key in ["left", "right", "up", "down", "escape"] {
+            assert!(KeyCombo::new(key, false, false, false).is_reserved_fixed());
+            assert!(!KeyCombo::new(key, true, false, false).is_reserved_fixed());
+            assert!(!KeyCombo::new(key, false, true, false).is_reserved_fixed());
+            assert!(!KeyCombo::new(key, false, false, true).is_reserved_fixed());
+        }
+        assert!(!KeyCombo::new("space", false, false, false).is_reserved_fixed());
     }
 
     #[test]
@@ -372,9 +356,20 @@ mod tests {
     #[test]
     fn test_conflict_detection_and_resets() {
         let mut bindings = ShortcutBindings::default();
-        let left = ShortcutAction::PrevPage.default_combo();
-        let err = bindings.set(ShortcutAction::CycleStageLayer, Some(left.clone()));
-        assert_eq!(err, Err(ShortcutAction::PrevPage));
+        let left = KeyCombo::new("left", false, false, false);
+        assert_eq!(
+            bindings.set(ShortcutAction::CycleStageLayer, Some(left)),
+            Err(ShortcutSetError::ReservedFixed)
+        );
+        let esc = KeyCombo::new("escape", false, false, false);
+        assert_eq!(
+            bindings.set(ShortcutAction::Undo, Some(esc)),
+            Err(ShortcutSetError::ReservedFixed)
+        );
+
+        let save = ShortcutAction::SavePage.default_combo();
+        let err = bindings.set(ShortcutAction::CycleStageLayer, Some(save));
+        assert_eq!(err, Err(ShortcutSetError::Conflict(ShortcutAction::SavePage)));
         assert!(bindings.is_default(ShortcutAction::CycleStageLayer));
 
         let v = KeyCombo::new("v", false, false, false);
@@ -395,13 +390,13 @@ mod tests {
 
     #[test]
     fn test_partial_json_fills_defaults() {
-        let raw = r#"{"cycle_stage_layer":{"key":"v"}}"#;
+        let raw = r#"{"cycle_stage_layer":{"key":"v"},"prev_page":{"key":"left"},"close_editor":{"key":"escape"}}"#;
         let parsed: ShortcutBindings = serde_json::from_str(raw).unwrap();
         assert_eq!(
             parsed.get(ShortcutAction::CycleStageLayer),
             Some(&KeyCombo::new("v", false, false, false))
         );
         assert!(parsed.is_default(ShortcutAction::SavePage));
-        assert!(parsed.is_default(ShortcutAction::CloseEditor));
+        assert!(parsed.is_default(ShortcutAction::Undo));
     }
 }

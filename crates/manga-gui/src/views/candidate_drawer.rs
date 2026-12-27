@@ -24,7 +24,7 @@ pub fn render_candidate_drawer(
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(pal.text_main))
-                .child("候选图库（手动配对 / 换图）"),
+                .child("手动配对"),
         )
         .child({
             let ent = entity.clone();
@@ -73,7 +73,7 @@ fn render_candidates_panel(
             .p(px(16.0))
             .text_xs()
             .text_color(rgb(pal.text_muted))
-            .child("暂无候选上层图")
+            .child("没有候选图")
             .into_any_element();
     }
     let Some(row) = state.selected_row.filter(|&r| r < state.match_items.len()) else {
@@ -81,7 +81,7 @@ fn render_candidates_panel(
             .p(px(16.0))
             .text_xs()
             .text_color(rgb(pal.text_muted))
-            .child("请先在左侧选择底图")
+            .child("先在左侧选一页底图")
             .into_any_element();
     };
     let item = &state.match_items[row];
@@ -102,9 +102,9 @@ fn render_candidates_panel(
         )))
         .child(div().text_color(rgb(pal.text_subtle)).child(
             if order.iter().any(|v| v.1.is_some()) {
-                "按相似度排列 · 点击汉化图配对"
+                "按相似度 · 点击配对"
             } else {
-                "按页序排列 · 点击汉化图配对"
+                "按页序 · 点击配对"
             },
         ));
     if let Some((cand, owners)) = state.selected_candidate.and_then(|c| {
@@ -124,12 +124,12 @@ fn render_candidates_panel(
             .join("、");
         let hint = if single_owner {
             format!(
-                "此汉化图已配给第 {} 页：可直接「同时配对」复用，或{}。",
+                "已配给第 {} 页，可「同时配对」复用或{}",
                 owner + 1,
-                if swap { "与该页交换" } else { "转移给当前页" }
+                if swap { "交换" } else { "转给当前页" }
             )
         } else {
-            format!("此汉化图已配给 {owners_label}，可直接「同时配对」复用。")
+            format!("已配给 {owners_label}，可「同时配对」复用")
         };
         let mut actions = div().flex().gap(px(8.)).child(
             div()

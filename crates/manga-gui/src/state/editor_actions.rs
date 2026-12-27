@@ -155,7 +155,7 @@ impl AppState {
         };
         let mrp_path = resolve_existing_project_path(&self.config.match_to_dir, &item.raw_page);
         if self.has_in_flight_save_for(&mrp_path) {
-            let msg = "当前页后台保存进行中，请稍候再点重嵌".to_string();
+            let msg = "正在保存这一页，请稍后再重嵌".to_string();
             self.error_message = Some(msg.clone());
             self.status_message = msg;
             return;
@@ -1162,7 +1162,7 @@ impl AppState {
             };
         };
         if self.is_editor_row_remaking(row_idx) || self.is_editor_row_queued_for_remake(row_idx) {
-            return Err("当前页正在重嵌或排队重嵌中，请等待完成后再保存".to_string());
+            return Err("这一页正在重嵌或排队，完成后再保存".to_string());
         }
         let editor = self
             .preview
@@ -1364,7 +1364,7 @@ impl AppState {
                 }
                 self.preview_open = true;
                 self.error_message = None;
-                self.status_message = format!("已切换：{}（预读秒开）", title);
+                self.status_message = format!("已切换：{}", title);
                 tracing::info!(
                     row_idx = target_row,
                     from_pending = false,
@@ -1621,10 +1621,10 @@ impl AppState {
                     self.status_message = format!("自动保存失败：{err}");
                     return;
                 }
-                self.status_message = "正在保存当前编辑...".to_string();
+                self.status_message = "正在保存...".to_string();
             } else if self.editor_save_in_flight > 0 {
                 self.status_message = format!(
-                    "仍有 {} 个后台保存任务进行中，请勿立即退出",
+                    "还有 {} 个后台保存未完成，请先别退出",
                     self.editor_save_in_flight
                 );
             }
@@ -1672,10 +1672,10 @@ impl AppState {
                 self.status_message = format!("自动保存失败：{err}");
                 return;
             }
-            self.status_message = "正在保存当前编辑...".to_string();
+            self.status_message = "正在保存...".to_string();
         } else if self.editor_save_in_flight > 0 {
             self.status_message = format!(
-                "仍有 {} 个后台保存任务进行中，请等待保存完成",
+                "还有 {} 个后台保存未完成，请稍候",
                 self.editor_save_in_flight
             );
         }
