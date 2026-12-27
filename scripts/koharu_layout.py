@@ -20,7 +20,7 @@ os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF','max_split_size_mb:128')
 os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK','1')
 
 def check_dependencies():
-    import importlib
+    import importlib.util
     required = (
         ('torch', 'torch'), ('torchvision', 'torchvision'), ('einops', 'einops'), ('rich', 'rich'),
         ('rfdetr', 'rfdetr'),
@@ -31,10 +31,14 @@ def check_dependencies():
     errors = []
     for mod, pkg in required:
         try:
-            importlib.import_module(mod)
+            spec = importlib.util.find_spec(mod)
         except Exception as exc:
             missing.append(f'{mod} ({pkg})' if pkg != mod else mod)
             errors.append(f'{mod}: {type(exc).__name__}: {exc}')
+            continue
+        if spec is None:
+            missing.append(f'{mod} ({pkg})' if pkg != mod else mod)
+            errors.append(f"{mod}: ModuleNotFoundError: No module named '{mod}'")
     if missing:
         print('MISSING_DEPS: ' + ', '.join(missing), file=sys.stderr)
         for line in errors:

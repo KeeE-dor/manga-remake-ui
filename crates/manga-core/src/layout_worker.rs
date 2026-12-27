@@ -1,12 +1,13 @@
 use image::{GrayImage, RgbImage};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
+    ffi::OsString,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -95,32 +96,21 @@ fn with_stderr_context(err: io::Error, tail: &StderrTail) -> io::Error {
     }
 }
 
-struct WorkerReq {
-    base: RgbImage,
-    top: RgbImage,
-    prior: GrayImage,
-    roma: bool,
-}
-
 pub struct Worker {
     child: Child,
     use_gpu: bool,
     stderr_tail: StderrTail,
     stderr_thread: Option<thread::JoinHandle<()>>,
-    req_tx: Option<mpsc::Sender<WorkerReq>>,
-    resp_rx: Option<mpsc::Receiver<io::Result<Detection>>>,
-    io_thread: Option<thread::JoinHandle<()>>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
 }
 impl Worker {
     fn shutdown(&mut self) {
         tracing::debug!(use_gpu = self.use_gpu, "koharu_worker_shutdown");
-        drop(self.req_tx.take());
-        drop(self.resp_rx.take());
+        drop(self.stdin.take());
+        drop(self.stdout.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(h) = self.io_thread.take() {
-            let _ = h.join();
-        }
         if let Some(h) = self.stderr_thread.take() {
             let _ = h.join();
         }
@@ -357,7 +347,7 @@ fn preflight_python_dependencies_with_timeout(
         cmd.creation_flags(0x08000000);
     }
     let mut child = cmd
-        .args(["-I", "-B", "-u"])
+        .args(["-I", "-u"])
         .arg(script)
         .arg("--check-deps")
         .stdin(Stdio::null())
@@ -483,6 +473,80 @@ fn select_python_interpreter(candidates: Vec<PathBuf>, script: &Path) -> io::Res
     Err(last_err.unwrap_or_else(|| io::Error::other("未找到通过依赖预检的 Python 解释器")))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PythonCacheKey {
+    script_path: PathBuf,
+    manga_layout_python: Option<OsString>,
+    conda_prefix: Option<OsString>,
+}
+
+impl PythonCacheKey {
+    fn from_env(script_path: &Path) -> Self {
+        Self {
+            script_path: script_path.to_path_buf(),
+            manga_layout_python: std::env::var_os("MANGA_LAYOUT_PYTHON"),
+            conda_prefix: std::env::var_os("CONDA_PREFIX"),
+        }
+    }
+}
+
+fn python_interpreter_cache() -> &'static Mutex<HashMap<PythonCacheKey, PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashMap<PythonCacheKey, PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_cached_python(key: &PythonCacheKey) -> Option<PathBuf> {
+    let mut guard = python_interpreter_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(path) = guard.get(key) {
+        if path.is_file() {
+            return Some(path.clone());
+        }
+        guard.remove(key);
+    }
+    None
+}
+
+fn store_cached_python(key: PythonCacheKey, python: PathBuf) {
+    let mut guard = python_interpreter_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(key, python);
+}
+
+fn remove_cached_python(key: &PythonCacheKey) {
+    let mut guard = python_interpreter_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(key);
+}
+
+#[cfg(test)]
+fn clear_python_cache() {
+    let mut guard = python_interpreter_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+}
+
+fn refresh_python_cache(
+    script: &Path,
+    probe: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
+    let key = PythonCacheKey::from_env(script);
+    match probe() {
+        Ok(python) => {
+            store_cached_python(key, python.clone());
+            Ok(python)
+        }
+        Err(err) => {
+            remove_cached_python(&key);
+            Err(err)
+        }
+    }
+}
+
 /// Runs a non-invasive startup self-check using an optional explicit models directory.
 pub fn check_environment_health_with_dir(user_models_dir: Option<&Path>) -> Result<PathBuf, String> {
     if crate::adapters::resolve_model_path("koharu.safetensors", user_models_dir).is_none() {
@@ -492,8 +556,57 @@ pub fn check_environment_health_with_dir(user_models_dir: Option<&Path>) -> Resu
         return Err("缺少 models/roma.pt".to_string());
     }
     let script = resolve_layout_script()?;
-    let candidates = resolve_python_candidates().map_err(|e| e.to_string())?;
-    select_python_interpreter(candidates, &script).map_err(|e| e.to_string())
+    refresh_python_cache(&script, || {
+        let candidates = resolve_python_candidates()?;
+        select_python_interpreter(candidates, &script)
+    })
+    .map_err(|e| e.to_string())
+}
+
+fn spawn_worker_process(
+    python: &Path,
+    script: &Path,
+    weights: &Path,
+    roma_weights: Option<&Path>,
+    use_gpu: bool,
+) -> io::Result<Child> {
+    let mut cmd = Command::new(python);
+    cmd.env("MANGA_KOHARU_WEIGHTS", weights);
+    if let Some(roma_path) = roma_weights {
+        cmd.env("MANGA_ROMA_WEIGHTS", roma_path);
+    }
+    if let Some(models_dir) = weights.parent() {
+        cmd.env("MANGA_MODELS_DIR", models_dir);
+    }
+    if !use_gpu {
+        cmd.env("CUDA_VISIBLE_DEVICES", "-1")
+            .env("MANGA_LAYOUT_FORCE_CPU", "1");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let py_name = if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python3"
+    };
+    cmd.args(["-I", "-u"])
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "启动 Python 推理进程失败 ({}): {e}。请检查运行环境或通过环境变量 MANGA_LAYOUT_PYTHON 指定正确的 {py_name}",
+                    python.display()
+                ),
+            )
+        })
 }
 
 fn validate_input_dimensions(base: &RgbImage, top: &RgbImage, prior: &GrayImage) -> io::Result<()> {
@@ -523,46 +636,50 @@ impl Worker {
             .ok_or_else(|| io::Error::other("缺少 models/koharu.safetensors"))?;
         let roma_weights = crate::adapters::resolve_model_path("roma.pt", user_models_dir);
         let script = resolve_layout_script().map_err(io::Error::other)?;
-        let candidates = resolve_python_candidates()?;
-        let python = select_python_interpreter(candidates, &script)?;
-        let mut cmd = Command::new(&python);
-        cmd.env("MANGA_KOHARU_WEIGHTS", &weights);
-        if let Some(roma_path) = &roma_weights {
-            cmd.env("MANGA_ROMA_WEIGHTS", roma_path);
-        }
-        if let Some(models_dir) = weights.parent() {
-            cmd.env("MANGA_MODELS_DIR", models_dir);
-        }
-        if !use_gpu {
-            cmd.env("CUDA_VISIBLE_DEVICES", "-1")
-                .env("MANGA_LAYOUT_FORCE_CPU", "1");
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let py_name = if cfg!(windows) {
-            "python.exe"
+        let cache_key = PythonCacheKey::from_env(&script);
+        let (python, mut child) = if let Some(cached_python) = lookup_cached_python(&cache_key) {
+            tracing::debug!(python = %cached_python.display(), "python_interpreter_cache_hit");
+            match spawn_worker_process(
+                &cached_python,
+                &script,
+                &weights,
+                roma_weights.as_deref(),
+                use_gpu,
+            ) {
+                Ok(child) => (cached_python, child),
+                Err(err) => {
+                    tracing::debug!(
+                        python = %cached_python.display(),
+                        error = %err,
+                        "python_interpreter_cache_spawn_failed"
+                    );
+                    remove_cached_python(&cache_key);
+                    let candidates = resolve_python_candidates()?;
+                    let selected = select_python_interpreter(candidates, &script)?;
+                    let child = spawn_worker_process(
+                        &selected,
+                        &script,
+                        &weights,
+                        roma_weights.as_deref(),
+                        use_gpu,
+                    )?;
+                    store_cached_python(cache_key, selected.clone());
+                    (selected, child)
+                }
+            }
         } else {
-            "python3"
+            let candidates = resolve_python_candidates()?;
+            let selected = select_python_interpreter(candidates, &script)?;
+            let child = spawn_worker_process(
+                &selected,
+                &script,
+                &weights,
+                roma_weights.as_deref(),
+                use_gpu,
+            )?;
+            store_cached_python(cache_key, selected.clone());
+            (selected, child)
         };
-        let mut child = cmd
-            .args(["-I", "-B", "-u"])
-            .arg(script)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!(
-                        "启动 Python 推理进程失败 ({}): {e}。请检查运行环境或通过环境变量 MANGA_LAYOUT_PYTHON 指定正确的 {py_name}",
-                        python.display()
-                    ),
-                )
-            })?;
         let stderr_tail: StderrTail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LIMIT)));
         let stderr_thread = child.stderr.take().and_then(|stderr| {
             let tail_clone = Arc::clone(&stderr_tail);
@@ -581,64 +698,21 @@ impl Worker {
             weights = %weights.display(),
             "koharu_worker_started"
         );
-        let mut input = child
+        let stdin = child
             .stdin
             .take()
             .ok_or_else(|| io::Error::other("无法获取 Python stdin"))?;
-        let mut output = child
+        let stdout = child
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("无法获取 Python stdout"))?;
-        let (req_tx, req_rx) = mpsc::channel::<WorkerReq>();
-        let (resp_tx, resp_rx) = mpsc::channel::<io::Result<Detection>>();
-        let io_thread = thread::Builder::new()
-            .name("koharu-io".into())
-            .spawn(move || {
-                while let Ok(req) = req_rx.recv() {
-                    let (w, h) = req.base.dimensions();
-                    let res = (|| -> io::Result<Detection> {
-                        for n in [w, h, req.roma as u32] {
-                            input.write_all(&n.to_le_bytes())?;
-                        }
-                        input.write_all(req.base.as_raw())?;
-                        input.write_all(req.top.as_raw())?;
-                        input.write_all(req.prior.as_raw())?;
-                        input.flush()?;
-                        let mut header = [0; 16];
-                        output.read_exact(&mut header)?;
-                        if &header[..4] != b"KHL1" {
-                            return Err(io::Error::other("模型进程协议错误"));
-                        }
-                        let field = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
-                        let mut top = RgbImage::new(w, h);
-                        let mut mask = GrayImage::new(w, h);
-                        let mut text = GrayImage::new(w, h);
-                        output.read_exact(top.as_mut())?;
-                        output.read_exact(mask.as_mut())?;
-                        output.read_exact(text.as_mut())?;
-                        Ok(Detection {
-                            top,
-                            mask,
-                            text,
-                            cuda: field(4) > 0,
-                            counts: [field(8), field(12)],
-                        })
-                    })();
-                    let is_err = res.is_err();
-                    if resp_tx.send(res).is_err() || is_err {
-                        break;
-                    }
-                }
-            })
-            .ok();
         Ok(Self {
             child,
             use_gpu,
             stderr_tail,
             stderr_thread,
-            req_tx: Some(req_tx),
-            resp_rx: Some(resp_rx),
-            io_thread,
+            stdin: Some(stdin),
+            stdout: Some(stdout),
         })
     }
     pub fn run(
@@ -660,73 +734,141 @@ impl Worker {
         cancel: Option<&AtomicBool>,
     ) -> io::Result<Detection> {
         validate_input_dimensions(base, top, prior)?;
-        let Some(req_tx) = self.req_tx.as_ref() else {
+        if self.stdin.is_none() || self.stdout.is_none() {
             return Err(with_stderr_context(
                 io::Error::other("模型进程已关闭"),
                 &self.stderr_tail,
             ));
-        };
-        let req = WorkerReq {
-            base: base.clone(),
-            top: top.clone(),
-            prior: prior.clone(),
-            roma,
-        };
-        if let Err(_e) = req_tx.send(req) {
-            tracing::error!("koharu_worker_broken_pipe");
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            tracing::warn!(elapsed_ms = 0u64, "koharu_inference_cancelled");
             self.shutdown();
-            return Err(with_stderr_context(
-                io::Error::new(io::ErrorKind::BrokenPipe, "模型进程已退出"),
-                &self.stderr_tail,
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Koharu 推理已取消",
             ));
         }
-        let start = Instant::now();
-        loop {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                tracing::warn!(
-                    elapsed_ms = start.elapsed().as_millis() as u64,
-                    "koharu_inference_cancelled"
-                );
+
+        enum RunOutcome {
+            Ok(Detection),
+            IoErr(io::Error),
+            Cancelled,
+            TimedOut,
+            Disconnected,
+        }
+
+        let (w, h) = base.dimensions();
+        let outcome = {
+            let Worker {
+                child,
+                stdin,
+                stdout,
+                ..
+            } = self;
+            let input = stdin.as_mut().expect("stdin checked above");
+            let output = stdout.as_mut().expect("stdout checked above");
+            let base_raw = base.as_raw();
+            let top_raw = top.as_raw();
+            let prior_raw = prior.as_raw();
+
+            thread::scope(|s| {
+                let (tx, rx) = mpsc::channel::<io::Result<Detection>>();
+                s.spawn(move || {
+                    let res = (|| -> io::Result<Detection> {
+                        for n in [w, h, roma as u32] {
+                            input.write_all(&n.to_le_bytes())?;
+                        }
+                        input.write_all(base_raw)?;
+                        input.write_all(top_raw)?;
+                        input.write_all(prior_raw)?;
+                        input.flush()?;
+                        let mut header = [0; 16];
+                        output.read_exact(&mut header)?;
+                        if &header[..4] != b"KHL1" {
+                            return Err(io::Error::other("模型进程协议错误"));
+                        }
+                        let field =
+                            |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+                        let mut out_top = RgbImage::new(w, h);
+                        let mut mask = GrayImage::new(w, h);
+                        let mut text = GrayImage::new(w, h);
+                        output.read_exact(out_top.as_mut())?;
+                        output.read_exact(mask.as_mut())?;
+                        output.read_exact(text.as_mut())?;
+                        Ok(Detection {
+                            top: out_top,
+                            mask,
+                            text,
+                            cuda: field(4) > 0,
+                            counts: [field(8), field(12)],
+                        })
+                    })();
+                    let _ = tx.send(res);
+                });
+
+                let start = Instant::now();
+                loop {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        tracing::warn!(
+                            elapsed_ms = start.elapsed().as_millis() as u64,
+                            "koharu_inference_cancelled"
+                        );
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return RunOutcome::Cancelled;
+                    }
+                    if start.elapsed() >= INFERENCE_TIMEOUT {
+                        tracing::warn!(
+                            timeout_s = INFERENCE_TIMEOUT.as_secs(),
+                            "koharu_inference_timeout"
+                        );
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return RunOutcome::TimedOut;
+                    }
+                    match rx.recv_timeout(POLL_INTERVAL) {
+                        Ok(Ok(det)) => return RunOutcome::Ok(det),
+                        Ok(Err(e)) => return RunOutcome::IoErr(e),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return RunOutcome::Disconnected;
+                        }
+                    }
+                }
+            })
+        };
+
+        match outcome {
+            RunOutcome::Ok(det) => Ok(det),
+            RunOutcome::Cancelled => {
                 self.shutdown();
-                return Err(io::Error::new(
+                Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "Koharu 推理已取消",
-                ));
+                ))
             }
-            if start.elapsed() >= INFERENCE_TIMEOUT {
-                tracing::warn!(
-                    timeout_s = INFERENCE_TIMEOUT.as_secs(),
-                    "koharu_inference_timeout"
-                );
+            RunOutcome::TimedOut => {
                 self.shutdown();
-                return Err(with_stderr_context(
+                Err(with_stderr_context(
                     io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!("Koharu 推理超时（>{}s）", INFERENCE_TIMEOUT.as_secs()),
                     ),
                     &self.stderr_tail,
-                ));
+                ))
             }
-            let wait_res = match self.resp_rx.as_ref() {
-                Some(rx) => rx.recv_timeout(POLL_INTERVAL),
-                None => Err(mpsc::RecvTimeoutError::Disconnected),
-            };
-            match wait_res {
-                Ok(Ok(det)) => return Ok(det),
-                Ok(Err(e)) => {
-                    tracing::error!(error = %e, "koharu_inference_io_error");
-                    self.shutdown();
-                    return Err(with_stderr_context(e, &self.stderr_tail));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    tracing::error!("koharu_worker_unexpected_eof");
-                    self.shutdown();
-                    return Err(with_stderr_context(
-                        io::Error::new(io::ErrorKind::UnexpectedEof, "模型进程意外退出"),
-                        &self.stderr_tail,
-                    ));
-                }
+            RunOutcome::IoErr(e) => {
+                tracing::error!(error = %e, "koharu_inference_io_error");
+                self.shutdown();
+                Err(with_stderr_context(e, &self.stderr_tail))
+            }
+            RunOutcome::Disconnected => {
+                tracing::error!("koharu_worker_unexpected_eof");
+                self.shutdown();
+                Err(with_stderr_context(
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "模型进程意外退出"),
+                    &self.stderr_tail,
+                ))
             }
         }
     }
@@ -878,5 +1020,55 @@ mod tests {
         let snippet = format_stderr_tail(&tail, 4);
         assert!(snippet.contains("Traceback"));
         assert!(snippet.contains("ValueError: bad input"));
+    }
+
+    #[test]
+    fn python_cache_hits_invalidates_and_refreshes() {
+        static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::clear_python_cache();
+
+        let base = std::env::temp_dir().join(format!(
+            "manga_python_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let script = base.join("koharu_layout.py");
+        let py_a = base.join("python_a.exe");
+        let py_b = base.join("python_b.exe");
+        std::fs::write(&script, "# stub").unwrap();
+        std::fs::write(&py_a, "stub_a").unwrap();
+        std::fs::write(&py_b, "stub_b").unwrap();
+
+        let key = super::PythonCacheKey::from_env(&script);
+        assert_eq!(super::lookup_cached_python(&key), None);
+
+        // Cache hit when file exists
+        super::store_cached_python(key.clone(), py_a.clone());
+        assert_eq!(super::lookup_cached_python(&key), Some(py_a.clone()));
+
+        // Explicit health check refresh updates cache to new interpreter
+        let refreshed = super::refresh_python_cache(&script, || Ok(py_b.clone())).unwrap();
+        assert_eq!(refreshed, py_b);
+        assert_eq!(super::lookup_cached_python(&key), Some(py_b.clone()));
+
+        // Deleting cached interpreter invalidates entry on lookup
+        std::fs::remove_file(&py_b).unwrap();
+        assert_eq!(super::lookup_cached_python(&key), None);
+
+        // Restore cache entry, then failing health check evicts it and never caches Err
+        super::store_cached_python(key.clone(), py_a.clone());
+        assert_eq!(super::lookup_cached_python(&key), Some(py_a.clone()));
+        let err = super::refresh_python_cache(&script, || {
+            Err(io::Error::other("preflight failed"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("preflight failed"));
+        assert_eq!(super::lookup_cached_python(&key), None);
+
+        super::clear_python_cache();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

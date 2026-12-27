@@ -895,5 +895,43 @@ class ComposeGeometryTests(unittest.TestCase):
         self.assertTrue(np.array_equal(warped_full, warped_roi))
 
 
+class CheckDependenciesTests(unittest.TestCase):
+    def test_check_dependencies_returns_zero_when_all_present(self):
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch('importlib.util.find_spec', return_value=object()) as find_spec_mock, \
+             contextlib.redirect_stdout(stdout_buf), \
+             contextlib.redirect_stderr(stderr_buf):
+            rc = kl.check_dependencies()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(stdout_buf.getvalue().strip(), 'OK')
+        self.assertEqual(stderr_buf.getvalue(), '')
+        checked = [call.args[0] for call in find_spec_mock.call_args_list]
+        self.assertEqual(
+            checked,
+            ['torch', 'torchvision', 'einops', 'rich', 'rfdetr', 'safetensors', 'cv2'],
+        )
+
+    def test_check_dependencies_returns_two_when_modules_missing(self):
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+
+        def fake_find_spec(mod):
+            return None if mod in ('torch', 'cv2') else object()
+
+        with mock.patch('importlib.util.find_spec', side_effect=fake_find_spec), \
+             contextlib.redirect_stdout(stdout_buf), \
+             contextlib.redirect_stderr(stderr_buf):
+            rc = kl.check_dependencies()
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(stdout_buf.getvalue(), '')
+        stderr_text = stderr_buf.getvalue()
+        self.assertIn('MISSING_DEPS: torch, cv2 (opencv-python)', stderr_text)
+        self.assertIn("No module named 'torch'", stderr_text)
+        self.assertIn("No module named 'cv2'", stderr_text)
+
+
 if __name__ == '__main__':
     unittest.main()
