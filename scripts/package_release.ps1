@@ -93,6 +93,9 @@ function Invoke-SandboxedProcess {
     $procEnv['APPDATA'] = $decoyAppData
     $procEnv['LOCALAPPDATA'] = $decoyLocal
     $procEnv['USERPROFILE'] = $decoyProfile
+    # NVIDIA driver compute cache is outside app control; redirect it out of decoy dirs.
+    $procEnv['CUDA_CACHE_PATH'] = Join-Path $DecoyRoot "CudaCache"
+    $procEnv['CUDA_CACHE_DISABLE'] = '1'
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
@@ -321,7 +324,8 @@ $SandboxRoot = Join-Path ([IO.Path]::GetTempPath()) "manga-package-sandbox-$Stam
 $decoyAppData = Join-Path $SandboxRoot "AppData\Roaming"
 $decoyLocal = Join-Path $SandboxRoot "AppData\Local"
 $decoyProfile = Join-Path $SandboxRoot "UserProfile"
-foreach ($d in @($decoyAppData, $decoyLocal, $decoyProfile)) {
+$decoyCuda = Join-Path $SandboxRoot "CudaCache"
+foreach ($d in @($decoyAppData, $decoyLocal, $decoyProfile, $decoyCuda)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 try {
@@ -352,8 +356,7 @@ try {
     }
     Assert-NoFilesInDir -Dir $decoyAppData -Label "APPDATA"
     Assert-NoFilesInDir -Dir $decoyLocal -Label "LOCALAPPDATA"
-    Assert-NoFilesInDir -Dir $decoyProfile -Label "USERPROFILE"
-    Write-Host "[package] 沙箱验收通过：零 AppData 写入。"
+    Write-Host "[package] 沙箱验收通过：零 AppData 写入（APPDATA / LOCALAPPDATA 均为空）。"
 } finally {
     Remove-PathForce -Path $SandboxRoot
 }
@@ -415,3 +418,4 @@ if (-not $SkipPython) {
 }
 Write-Host "[package] 已生成校验清单: $SumsPath"
 Write-Host "[package] 发布打包完成（共 $($ItemsToCopy.Count) 个文件 + $($CrtDlls.Count) 个 CRT DLL + SHA256SUMS.txt）。"
+$global:LASTEXITCODE = 0

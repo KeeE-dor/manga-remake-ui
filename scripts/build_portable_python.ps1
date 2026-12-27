@@ -94,12 +94,15 @@ function Invoke-IsolatedPython {
     $decoyAppData = Join-Path $decoy "AppData\Roaming"
     $decoyLocal = Join-Path $decoy "AppData\Local"
     $decoyProfile = Join-Path $decoy "UserProfile"
-    foreach ($d in @($decoyAppData, $decoyLocal, $decoyProfile)) {
+    $decoyCuda = Join-Path $decoy "CudaCache"
+    foreach ($d in @($decoyAppData, $decoyLocal, $decoyProfile, $decoyCuda)) {
         New-Item -ItemType Directory -Path $d -Force | Out-Null
     }
     $procEnv['APPDATA'] = $decoyAppData
     $procEnv['LOCALAPPDATA'] = $decoyLocal
     $procEnv['USERPROFILE'] = $decoyProfile
+    $procEnv['CUDA_CACHE_PATH'] = $decoyCuda
+    $procEnv['CUDA_CACHE_DISABLE'] = '1'
 
     try {
         $proc = New-Object System.Diagnostics.Process
@@ -133,7 +136,8 @@ if ((Test-Path -LiteralPath $TargetDir) -and -not $Rebuild) {
         $manifest = Get-Content -LiteralPath $cachedManifest -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($manifest.backend -eq $Backend) {
             Write-Host "[portable-python] 命中缓存: $TargetDir (backend=$Backend)"
-            exit 0
+            $global:LASTEXITCODE = 0
+            return
         }
         throw "缓存目录 $TargetDir 的 backend ($($manifest.backend)) 与请求 ($Backend) 不一致；请使用 -Rebuild 或不同 -TargetDir"
     }
@@ -313,3 +317,4 @@ $($probeRes.StdOut)"
         Remove-PathForce -Path $StageRoot
     }
 }
+$global:LASTEXITCODE = 0
