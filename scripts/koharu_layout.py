@@ -122,7 +122,7 @@ def _release_cuda():
         torch.mps.empty_cache()
 
 _KEEP_BOTH_OOM_DISABLED = False
-_DEFAULT_KEEP_BOTH_MIN_FREE_GB = 10.0
+_DEFAULT_KEEP_BOTH_MIN_FREE_GB = 4.0
 
 def _should_keep_both_on_cuda():
     if _KEEP_BOTH_OOM_DISABLED or os.environ.get('MANGA_LAYOUT_FORCE_CPU') == '1':
@@ -147,6 +147,11 @@ def _should_keep_both_on_cuda():
             pass
     try:
         free_bytes, _total_bytes = torch.cuda.mem_get_info()
+        try:
+            cached_free = max(0, int(torch.cuda.memory_reserved()) - int(torch.cuda.memory_allocated()))
+            free_bytes += cached_free
+        except Exception:
+            pass
         return free_bytes >= min_free_gb * (1024 ** 3)
     except Exception:
         return False
@@ -200,46 +205,38 @@ class Detector:
             if target == 'cpu':
                 _release_cuda()
 
+    def _prepare_canvas(self, rgb):
+        h, w = rgb.shape[:2]
+        scale = SIDE / max(w, h)
+        canvas = np.full((SIDE, SIDE, 3), 255, np.uint8)
+        rw, rh = max(1, round(w * scale)), max(1, round(h * scale))
+        canvas[:rh, :rw] = cv2.resize(rgb, (rw, rh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+        return canvas, h, w
+
+    def _extract_kept_masks(self, pred_logits, pred_masks):
+        scores, labels = pred_logits.float().sigmoid().max(-1)
+        if not torch.isfinite(scores).all() or not torch.isfinite(pred_masks).all():
+            raise ValueError("nonfinite prediction")
+        scores_cpu = scores.cpu().tolist()
+        labels_cpu = labels.cpu().tolist()
+        order = scores.argsort(descending=True).cpu().tolist()
+        keep_indices = [i for i in order if labels_cpu[i] < 4 and scores_cpu[i] >= (.35, .4, .4, .5)[labels_cpu[i]]]
+        return [(labels_cpu[i], pred_masks[i].float().squeeze().cpu().numpy()) for i in keep_indices]
+
     @torch.inference_mode()
     def detect(self, rgb):
         self.move_to(self.device)
-        h,w=rgb.shape[:2]
-        scale=SIDE/max(w,h)
-        canvas=np.full((SIDE,SIDE,3),255,np.uint8)
-        rw,rh=max(1,round(w*scale)),max(1,round(h*scale))
-        canvas[:rh,:rw]=cv2.resize(rgb,(rw,rh),interpolation=cv2.INTER_AREA if scale<1 else cv2.INTER_LINEAR)
-        x=torch.from_numpy(canvas).to(self.device).float()/255
-        x=((x-x.new_tensor([.485,.456,.406]))/x.new_tensor([.229,.224,.225])).permute(2,0,1).unsqueeze(0)
-        with (torch.autocast('cuda',dtype=torch.bfloat16,enabled=torch.cuda.is_bf16_supported()) if self.device == 'cuda' else contextlib.nullcontext()):
-            out=self.net(x)
+        canvas, h, w = self._prepare_canvas(rgb)
+        x = torch.from_numpy(canvas).to(self.device).float() / 255
+        x = ((x - x.new_tensor([.485, .456, .406])) / x.new_tensor([.229, .224, .225])).permute(2, 0, 1).unsqueeze(0)
+        with (torch.autocast('cuda', dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()) if self.device == 'cuda' else contextlib.nullcontext()):
+            out = self.net(x)
         del x
-        scores,labels=out['pred_logits'][0].float().sigmoid().max(-1)
-        masks=out['pred_masks'][0]
-        if not torch.isfinite(scores).all() or not torch.isfinite(masks).all():
-            del out, scores, labels, masks
-            raise ValueError("nonfinite prediction")
-        scores_cpu=scores.cpu().tolist()
-        labels_cpu=labels.cpu().tolist()
-        order=scores.argsort(descending=True).cpu().tolist()
-        keep_indices=[i for i in order if labels_cpu[i]<4 and scores_cpu[i]>=(.35,.4,.4,.5)[labels_cpu[i]]]
-        kept_masks=[(labels_cpu[i], masks[i].float().squeeze().cpu().numpy()) for i in keep_indices]
-        del out, scores, labels, masks
-        groups=[[] for _ in range(4)]
-        for k, m in kept_masks:
-            # Remap only the visible part of a top-left letterboxed page.
-            factor=m.shape[0]/max(h,w)
-            mask=cv2.warpAffine(m,np.float32([[factor,0,(factor-1)/2],[0,factor,(factor-1)/2]]),
-                                (w,h),flags=cv2.INTER_LINEAR|cv2.WARP_INVERSE_MAP,
-                                borderMode=cv2.BORDER_REPLICATE)>0
-            if not mask.any():
-                continue
-            # Text and effect fragments are combined by pixel union downstream.
-            if k in (BUBBLE,PANEL) and any(
-                    np.count_nonzero(mask & old)>.72*np.count_nonzero(mask | old)
-                    for old in groups[k]):
-                continue
-            groups[k].append(mask)
-        return groups
+        try:
+            kept_masks = self._extract_kept_masks(out['pred_logits'][0], out['pred_masks'][0])
+        finally:
+            del out
+        return _postprocess_kept_masks(kept_masks, h, w)
 
 def grow(m, n):
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * n + 1, 2 * n + 1))
@@ -251,6 +248,115 @@ def _mask_bbox(mask):
     if ys.size == 0:
         return None
     return int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+
+
+def _as_roi(item):
+    if item is None:
+        return None
+    if isinstance(item, tuple):
+        sub, bbox = item
+        if bbox is None or sub is None:
+            return None
+        return sub, bbox
+    if isinstance(item, np.ndarray):
+        bbox = _mask_bbox(item)
+        if bbox is None:
+            return None
+        y0, y1, x0, x1 = bbox
+        return item[y0:y1, x0:x1], bbox
+    return None
+
+
+def _roi_overlap_count(sub1, b1, sub2, b2):
+    if b1 is None or b2 is None:
+        return 0
+    y0 = max(b1[0], b2[0])
+    y1 = min(b1[1], b2[1])
+    x0 = max(b1[2], b2[2])
+    x1 = min(b1[3], b2[3])
+    if y0 >= y1 or x0 >= x1:
+        return 0
+    s1 = sub1[y0 - b1[0]:y1 - b1[0], x0 - b1[2]:x1 - b1[2]]
+    s2 = sub2[y0 - b2[0]:y1 - b2[0], x0 - b2[2]:x1 - b2[2]]
+    return int(np.count_nonzero(s1 & s2))
+
+
+def _roi_to_window(sub, bbox, sl):
+    wy0, wy1 = sl[0].start, sl[0].stop
+    wx0, wx1 = sl[1].start, sl[1].stop
+    out = np.zeros((wy1 - wy0, wx1 - wx0), dtype=bool)
+    if bbox is None:
+        return out
+    y0, y1, x0, x1 = bbox
+    iy0, iy1 = max(wy0, y0), min(wy1, y1)
+    ix0, ix1 = max(wx0, x0), min(wx1, x1)
+    if iy0 < iy1 and ix0 < ix1:
+        out[iy0 - wy0:iy1 - wy0, ix0 - wx0:ix1 - wx0] = sub[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0]
+    return out
+
+
+def _write_roi_or(canvas, sub, bbox):
+    if bbox is not None:
+        y0, y1, x0, x1 = bbox
+        canvas[y0:y1, x0:x1] |= sub
+
+
+def _upsample_mask_roi(m, h, w):
+    mb = _mask_bbox(m > 0)
+    if mb is None:
+        return None
+    my0, my1, mx0, mx1 = mb
+    mh, mw = m.shape[:2]
+    factor = mh / max(h, w)
+    half = (factor - 1.0) / 2.0
+    x0 = 0 if mx0 == 0 else max(0, int(np.floor((mx0 - 1.0 - half) / factor)) - 2)
+    x1 = w if mx1 >= mw else min(w, int(np.ceil((mx1 - half) / factor)) + 2)
+    y0 = 0 if my0 == 0 else max(0, int(np.floor((my0 - 1.0 - half) / factor)) - 2)
+    y1 = h if my1 >= mh else min(h, int(np.ceil((my1 - half) / factor)) + 2)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    M_roi = np.float32([
+        [factor, 0.0, x0 * factor + half],
+        [0.0, factor, y0 * factor + half],
+    ])
+    warped = cv2.warpAffine(
+        m,
+        M_roi,
+        (x1 - x0, y1 - y0),
+        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    sub = warped > 0
+    sb = _mask_bbox(sub)
+    if sb is None:
+        return None
+    sy0, sy1, sx0, sx1 = sb
+    return np.ascontiguousarray(sub[sy0:sy1, sx0:sx1]), (y0 + sy0, y0 + sy1, x0 + sx0, x0 + sx1)
+
+
+def _postprocess_kept_masks(kept_masks, h, w):
+    groups = [[] for _ in range(4)]
+    group_areas = [[] for _ in range(4)]
+    for k, m in kept_masks:
+        # Remap only the visible part of a top-left letterboxed page via exact ROI warp.
+        roi = _upsample_mask_roi(m, h, w)
+        if roi is None:
+            continue
+        sub, bbox = roi
+        area = int(np.count_nonzero(sub))
+        # Text and effect fragments are combined by pixel union downstream.
+        if k in (BUBBLE, PANEL):
+            dup = False
+            for (old_sub, old_bbox), old_area in zip(groups[k], group_areas[k]):
+                inter = _roi_overlap_count(sub, bbox, old_sub, old_bbox)
+                if inter > 0 and inter > 0.72 * (area + old_area - inter):
+                    dup = True
+                    break
+            if dup:
+                continue
+        groups[k].append((sub, bbox))
+        group_areas[k].append(area)
+    return groups
 
 
 def _bbox_slices(bbox, pad, h, w):
@@ -272,6 +378,16 @@ def _bbox_overlap_count(m1, b1, m2, b2):
     return int(np.count_nonzero(m1[y0:y1, x0:x1] & m2[y0:y1, x0:x1]))
 
 
+def _fill_holes_sub(sub_mask):
+    u8 = sub_mask.astype(np.uint8)
+    contours, _ = cv2.findContours(u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return sub_mask.copy()
+    solid = np.zeros_like(u8)
+    cv2.drawContours(solid, contours, -1, 1, thickness=cv2.FILLED)
+    return solid > 0
+
+
 def _fill_holes(mask):
     h, w = mask.shape[:2]
     sl = _bbox_slices(_mask_bbox(mask), 1, h, w)
@@ -286,6 +402,52 @@ def _fill_holes(mask):
     out = mask.copy()
     out[sl] = solid > 0
     return out
+
+
+def _solidify_and_merge_bubbles_roi(raw_bubbles, top_bubbles, h, w):
+    items = []
+    for raw_b in raw_bubbles + top_bubbles:
+        roi = _as_roi(raw_b)
+        if roi is None:
+            continue
+        sub, bbox = roi
+        sub = _fill_holes_sub(sub)
+        items.append([sub, bbox, int(np.count_nonzero(sub))])
+    if not items:
+        return []
+    merged = []
+    for sub, bb, ba in items:
+        matched = False
+        for entry in merged:
+            inter = _roi_overlap_count(sub, bb, entry[0], entry[1])
+            if inter == 0:
+                continue
+            union = ba + entry[2] - inter
+            if inter >= 0.55 * union:
+                eb = entry[1]
+                ny0 = min(bb[0], eb[0])
+                ny1 = max(bb[1], eb[1])
+                nx0 = min(bb[2], eb[2])
+                nx1 = max(bb[3], eb[3])
+                comb = np.zeros((ny1 - ny0, nx1 - nx0), dtype=bool)
+                comb[eb[0] - ny0:eb[1] - ny0, eb[2] - nx0:eb[3] - nx0] |= entry[0]
+                comb[bb[0] - ny0:bb[1] - ny0, bb[2] - nx0:bb[3] - nx0] |= sub
+                comb = _fill_holes_sub(comb)
+                entry[0], entry[1], entry[2] = comb, (ny0, ny1, nx0, nx1), int(np.count_nonzero(comb))
+                matched = True
+                break
+        if not matched:
+            merged.append([sub, bb, ba])
+    # Drop tiny false bubbles (e.g. hollow heart symbols) nested inside a much larger bubble.
+    kept = []
+    for i, (sub, bb, ba) in enumerate(merged):
+        nested = any(
+            i != j and merged[j][2] > ba * 6 and _roi_overlap_count(sub, bb, merged[j][0], merged[j][1]) >= ba * 0.90
+            for j in range(len(merged))
+        )
+        if not nested:
+            kept.append((sub, bb))
+    return kept
 
 
 def _solidify_and_merge_bubbles(raw_bubbles, top_bubbles):
@@ -324,52 +486,78 @@ def _solidify_and_merge_bubbles(raw_bubbles, top_bubbles):
     return kept
 
 
-def _split_touching_bubble(bubble, bbox, sub_cores):
+def _split_touching_bubble(bubble, bbox, sub_cores, h=None, w=None):
     if len(sub_cores) == 1:
         return [(bubble, bbox)]
-    h, w = bubble.shape[:2]
+    if h is None or w is None:
+        h, w = bubble.shape[:2]
     sl = _bbox_slices(bbox, 1, h, w)
     if sl is None:
         return [(bubble, bbox)] * len(sub_cores)
-    sub_b = bubble[sl]
+    wy0, wx0 = sl[0].start, sl[1].start
+    bh, bw = bbox[1] - bbox[0], bbox[3] - bbox[2]
+    bubble_sub = bubble if bubble.shape == (bh, bw) else bubble[bbox[0]:bbox[1], bbox[2]:bbox[3]]
+    sub_b = _roi_to_window(bubble_sub, bbox, sl)
     dists = np.stack([
-        cv2.distanceTransform((~c[sl]).astype(np.uint8), cv2.DIST_L2, 3) for c in sub_cores
+        cv2.distanceTransform(
+            (~(_roi_to_window(c[0], c[1], sl) if isinstance(c, tuple) else c[sl])).astype(np.uint8),
+            cv2.DIST_L2,
+            3,
+        )
+        for c in sub_cores
     ], axis=0)
     nearest = np.argmin(dists, axis=0)
     parents = []
     for idx in range(len(sub_cores)):
-        p = np.zeros((h, w), dtype=bool)
-        p[sl] = sub_b & (nearest == idx)
-        parents.append((p, _mask_bbox(p)))
+        p_win = sub_b & (nearest == idx)
+        pb = _mask_bbox(p_win)
+        if pb is None:
+            parents.append((np.zeros((0, 0), dtype=bool), None))
+        else:
+            py0, py1, px0, px1 = pb
+            parents.append((
+                np.ascontiguousarray(p_win[py0:py1, px0:px1]),
+                (wy0 + py0, wy0 + py1, wx0 + px0, wx0 + px1),
+            ))
     return parents
 
 
-def _extract_bubble_rooms(bubbles, r):
+def _extract_bubble_rooms(bubbles, r, h=None, w=None):
     if not bubbles:
         return [], []
     rooms = []
     room_parents = []
     r_small = max(1, r // 2)
     for bubble, bbox in bubbles:
-        h, w = bubble.shape[:2]
-        sl = _bbox_slices(bbox, r + 1, h, w)
+        if bbox is None:
+            continue
+        bh, bw = bbox[1] - bbox[0], bbox[3] - bbox[2]
+        ch, cw = (bubble.shape[:2] if (h is None or w is None) else (h, w))
+        bubble_sub = bubble if bubble.shape == (bh, bw) else bubble[bbox[0]:bbox[1], bbox[2]:bbox[3]]
+        sl = _bbox_slices(bbox, r + 1, ch, cw)
         if sl is None:
             continue
+        wy0, wx0 = sl[0].start, sl[1].start
+        b_win = _roi_to_window(bubble_sub, bbox, sl)
         sub_cores = []
         for rad, min_area in ((r, r * r * 8), (r_small, max(24, r_small * r_small * 6))):
-            core_s = ~grow(~bubble[sl], rad)
+            core_s = ~grow(~b_win, rad)
             _, labels, stats, _ = cv2.connectedComponentsWithStats(core_s.astype(np.uint8))
             sub_cores = []
             for j in range(1, len(stats)):
                 if stats[j, 4] >= min_area:
-                    full_c = np.zeros((h, w), dtype=bool)
-                    full_c[sl] = labels == j
-                    sub_cores.append(full_c)
+                    x = int(stats[j, cv2.CC_STAT_LEFT])
+                    y = int(stats[j, cv2.CC_STAT_TOP])
+                    rw = int(stats[j, cv2.CC_STAT_WIDTH])
+                    rh = int(stats[j, cv2.CC_STAT_HEIGHT])
+                    c_sub = np.ascontiguousarray(labels[y:y + rh, x:x + rw] == j)
+                    c_bbox = (wy0 + y, wy0 + y + rh, wx0 + x, wx0 + x + rw)
+                    sub_cores.append((c_sub, c_bbox))
             if sub_cores:
                 break
         if not sub_cores:
             continue
-        parents = _split_touching_bubble(bubble, bbox, sub_cores)
+        parents = _split_touching_bubble(bubble_sub, bbox, sub_cores, ch, cw)
         rooms.extend(sub_cores)
         room_parents.extend(parents)
     return rooms, room_parents
@@ -380,7 +568,7 @@ def _is_plain_paper_room(core, parent_bbox, top_gray, base_gray):
     sl = _bbox_slices(parent_bbox, 2, h, w)
     if sl is None:
         return False
-    c_s = core[sl]
+    c_s = _roi_to_window(core[0], core[1], sl) if isinstance(core, tuple) else core[sl]
     tg_s, bg_s = top_gray[sl], base_gray[sl]
     vals = tg_s[c_s]
     if vals.size < 16 or float(np.mean(vals >= 210)) < 0.42:
@@ -407,8 +595,10 @@ def _expand_plain_room(core, parent, parent_bbox, base_gray, top_gray, r):
     h, w = base_gray.shape[:2]
     sl = _bbox_slices(parent_bbox, r + 6, h, w)
     if sl is None:
-        return core.copy()
-    c_s, p_s = core[sl], parent[sl]
+        return _as_roi(core)
+    c_s = _roi_to_window(core[0], core[1], sl) if isinstance(core, tuple) else core[sl]
+    ph, pw = parent_bbox[1] - parent_bbox[0], parent_bbox[3] - parent_bbox[2]
+    p_s = _roi_to_window(parent, parent_bbox, sl) if parent.shape == (ph, pw) else parent[sl]
     bg_s, tg_s = base_gray[sl], top_gray[sl]
     close_r = r + 2
     close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * close_r + 1, 2 * close_r + 1))
@@ -418,7 +608,7 @@ def _expand_plain_room(core, parent, parent_bbox, base_gray, top_gray, r):
     passable = closed_p & (~wall) & (tg_s >= 200)
     seed = c_s & passable
     if not seed.any():
-        return core.copy()
+        return _as_roi(core)
     n_lbl, lbl = cv2.connectedComponents(passable.astype(np.uint8), connectivity=4)
     hit = np.zeros(n_lbl, dtype=bool)
     hit[np.unique(lbl[seed])] = True
@@ -442,17 +632,19 @@ def _expand_plain_room(core, parent, parent_bbox, base_gray, top_gray, r):
         j_hit[np.unique(j_lbl[jp_inner & grow(expanded, 1)])] = True
         j_hit[0] = False
         expanded |= j_hit[j_lbl]
-    out = np.zeros((h, w), dtype=bool)
-    out[sl] = expanded
-    return out
+    return expanded, (sl[0].start, sl[0].stop, sl[1].start, sl[1].stop)
 
 
 def _trace_protruding_ink(protruding, base_gray, top_gray, r):
     h, w = base_gray.shape[:2]
-    sl = _bbox_slices(_mask_bbox(protruding), r + 4, h, w)
+    roi = _as_roi(protruding)
+    if roi is None:
+        return None
+    p_sub, p_bbox = roi
+    sl = _bbox_slices(p_bbox, r + 4, h, w)
     if sl is None:
-        return np.zeros((h, w), dtype=bool)
-    p_s = protruding[sl]
+        return None
+    p_s = _roi_to_window(p_sub, p_bbox, sl)
     bg_s, tg_s = base_gray[sl], top_gray[sl]
     k3 = np.ones((3, 3), np.uint8)
     window = grow(p_s, r + 1)
@@ -462,15 +654,13 @@ def _trace_protruding_ink(protruding, base_gray, top_gray, r):
     )
     seed = grow(p_s, 2) & changed_ink
     if not seed.any():
-        return np.zeros((h, w), dtype=bool)
+        return None
     n_lbl, lbl = cv2.connectedComponents(changed_ink.astype(np.uint8), connectivity=8)
     hit = np.zeros(n_lbl, dtype=bool)
     hit[np.unique(lbl[seed])] = True
     hit[0] = False
     traced = grow(hit[lbl], 2) & window
-    out = np.zeros((h, w), dtype=bool)
-    out[sl] = traced
-    return out
+    return traced, (sl[0].start, sl[0].stop, sl[1].start, sl[1].stop)
 
 
 def _strong_ink_mask(base_gray, top_gray):
@@ -485,9 +675,13 @@ def _strong_ink_mask(base_gray, top_gray):
 def _find_owner_room(region, reg_bbox, room_parents):
     if not room_parents or reg_bbox is None:
         return None, 0
+    reg_sub = region if region.shape == (reg_bbox[1] - reg_bbox[0], reg_bbox[3] - reg_bbox[2]) else region[reg_bbox[0]:reg_bbox[1], reg_bbox[2]:reg_bbox[3]]
     best_idx, best_ov = None, 0
     for idx, (parent, p_bbox) in enumerate(room_parents):
-        ov = _bbox_overlap_count(region, reg_bbox, parent, p_bbox)
+        if p_bbox is None:
+            continue
+        p_sub = parent if parent.shape == (p_bbox[1] - p_bbox[0], p_bbox[3] - p_bbox[2]) else parent[p_bbox[0]:p_bbox[1], p_bbox[2]:p_bbox[3]]
+        ov = _roi_overlap_count(reg_sub, reg_bbox, p_sub, p_bbox)
         if ov > best_ov:
             best_idx, best_ov = idx, ov
     return best_idx, best_ov
@@ -571,9 +765,10 @@ def _collect_changed_prior(prior, room_parents, active_bubble_union, strong, bas
         comp_bbox = (y, y + rh, x, x + rw)
         best_idx, best_ov = None, 0
         for idx, (parent, p_bbox) in enumerate(room_parents):
-            if p_bbox is None or p_bbox[0] >= comp_bbox[1] or comp_bbox[0] >= p_bbox[1] or p_bbox[2] >= comp_bbox[3] or comp_bbox[2] >= p_bbox[3]:
+            if p_bbox is None:
                 continue
-            ov = int(np.count_nonzero(sub_comp & parent[y:y + rh, x:x + rw]))
+            p_sub = parent if parent.shape == (p_bbox[1] - p_bbox[0], p_bbox[3] - p_bbox[2]) else parent[p_bbox[0]:p_bbox[1], p_bbox[2]:p_bbox[3]]
+            ov = _roi_overlap_count(sub_comp, comp_bbox, p_sub, p_bbox)
             if ov > best_ov:
                 best_idx, best_ov = idx, ov
         if best_idx is not None and best_ov >= 0.35 * area:
@@ -699,19 +894,21 @@ def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_g
     for group in (raw, translated):
         for kind in (TEXT, EFFECT):
             for glyph in group[kind]:
-                g_bbox = _mask_bbox(glyph)
-                if g_bbox is None:
+                g_roi = _as_roi(glyph)
+                if g_roi is None:
                     continue
-                n = int(np.count_nonzero(glyph[g_bbox[0]:g_bbox[1], g_bbox[2]:g_bbox[3]]))
-                owner_idx, ov = _find_owner_room(glyph, g_bbox, room_parents)
+                g_sub, g_bbox = g_roi
+                n = int(np.count_nonzero(g_sub))
+                owner_idx, ov = _find_owner_room(g_sub, g_bbox, room_parents)
                 inside = owner_idx is not None and ov >= 0.40 * n
                 sl = _bbox_slices(g_bbox, r + 2, h, w)
-                nearby_s = grow(glyph[sl], r)
+                glyph_s = _roi_to_window(g_sub, g_bbox, sl)
+                nearby_s = grow(glyph_s, r)
                 strong_cnt = int(np.count_nonzero(strong[sl] & nearby_s))
                 if strong_cnt < max(3, n * (0.012 if inside or kind == TEXT else 0.06)):
                     continue
                 if not inside:
-                    core_strong = int(np.count_nonzero(strong[sl] & grow(glyph[sl], 1)))
+                    core_strong = int(np.count_nonzero(strong[sl] & grow(glyph_s, 1)))
                     if core_strong < max(3, n * (0.008 if kind == TEXT else 0.03)):
                         continue
                     sl_bbox = (sl[0].start, sl[0].stop, sl[1].start, sl[1].stop)
@@ -721,19 +918,35 @@ def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_g
                 outline_s = edge_hi[sl] & nearby_s
                 if inside:
                     active_room_indices.add(owner_idx)
-                    parent = room_parents[owner_idx][0]
+                    parent_sub, parent_bbox = room_parents[owner_idx]
+                    core_item = rooms[owner_idx]
                     # Clip glyph patch to safe interior core plus glyph itself so borders are not eaten before plain expansion.
-                    core_s = rooms[owner_idx][sl]
-                    non_plain_cover[sl] |= grow(glyph[sl] | outline_s, r + 1) & (core_s | glyph[sl])
-                    protruding = np.zeros((h, w), dtype=bool)
-                    protruding[sl] = glyph[sl] & ~parent[sl]
-                    if protruding[sl].any():
-                        non_plain_cover |= _trace_protruding_ink(protruding, base_gray, top_gray, r)
+                    core_s = _roi_to_window(core_item[0], core_item[1], sl) if isinstance(core_item, tuple) else core_item[sl]
+                    non_plain_cover[sl] |= grow(glyph_s | outline_s, r + 1) & (core_s | glyph_s)
+                    parent_s = _roi_to_window(parent_sub, parent_bbox, sl) if parent_sub.shape == (parent_bbox[1] - parent_bbox[0], parent_bbox[3] - parent_bbox[2]) else parent_sub[sl]
+                    prot_s = glyph_s & (~parent_s)
+                    if prot_s.any():
+                        pb = _mask_bbox(prot_s)
+                        if pb is not None:
+                            py0, py1, px0, px1 = pb
+                            wy0, wx0 = sl[0].start, sl[1].start
+                            traced_roi = _trace_protruding_ink(
+                                (prot_s[py0:py1, px0:px1], (wy0 + py0, wy0 + py1, wx0 + px0, wx0 + px1)),
+                                base_gray,
+                                top_gray,
+                                r,
+                            )
+                            if traced_roi is not None:
+                                _write_roi_or(non_plain_cover, traced_roi[0], traced_roi[1])
                 else:
-                    non_plain_cover[sl] |= grow(glyph[sl] | outline_s, r + 1)
+                    non_plain_cover[sl] |= grow(glyph_s | outline_s, r + 1)
     active_bubble_union = np.zeros((h, w), dtype=bool)
     for idx in active_room_indices:
-        active_bubble_union |= room_parents[idx][0]
+        p_sub, p_bbox = room_parents[idx]
+        if p_bbox is not None and p_sub.shape == (p_bbox[1] - p_bbox[0], p_bbox[3] - p_bbox[2]):
+            _write_roi_or(active_bubble_union, p_sub, p_bbox)
+        else:
+            active_bubble_union |= p_sub
     prior_pad = _collect_changed_prior(
         prior, room_parents, active_bubble_union, strong, base_gray, top_gray, active_room_indices, r
     )
@@ -745,17 +958,23 @@ def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_g
         core = rooms[idx]
         parent, p_bbox = room_parents[idx]
         if _is_plain_paper_room(core, p_bbox, top_gray, base_gray):
-            expanded = _expand_plain_room(core, parent, p_bbox, base_gray, top_gray, r)
-            plain_cover |= expanded
-            text |= expanded
-            active_plain_cores |= core
+            exp_roi = _expand_plain_room(core, parent, p_bbox, base_gray, top_gray, r)
+            if exp_roi is not None:
+                _write_roi_or(plain_cover, exp_roi[0], exp_roi[1])
+                _write_roi_or(text, exp_roi[0], exp_roi[1])
+            if isinstance(core, tuple):
+                _write_roi_or(active_plain_cores, core[0], core[1])
+            else:
+                active_plain_cores |= core
         else:
             sl = _bbox_slices(p_bbox, r, h, w)
-            rc_s = core[sl] & ((diff[sl] > 18) | ((base_gray[sl] < 225) & (top_gray[sl] > 200)) | ((top_gray[sl] < 225) & (base_gray[sl] > 200)))
-            rim_s = grow(parent[sl], r) & (~core[sl]) & (prior[sl] >= 128) & ((diff[sl] > 35) | strong[sl])
+            core_s = _roi_to_window(core[0], core[1], sl) if isinstance(core, tuple) else core[sl]
+            parent_s = _roi_to_window(parent, p_bbox, sl) if parent.shape == (p_bbox[1] - p_bbox[0], p_bbox[3] - p_bbox[2]) else parent[sl]
+            rc_s = core_s & ((diff[sl] > 18) | ((base_gray[sl] < 225) & (top_gray[sl] > 200)) | ((top_gray[sl] < 225) & (base_gray[sl] > 200)))
+            rim_s = grow(parent_s, r) & (~core_s) & (prior[sl] >= 128) & ((diff[sl] > 35) | strong[sl])
             rim_grow = grow(rim_s, r) if rim_s.any() else rim_s
-            non_plain_cover[sl] |= (grow(rc_s, max(2, r // 2 + 1)) & core[sl]) | rim_grow
-            text[sl] |= core[sl] | rim_grow
+            non_plain_cover[sl] |= (grow(rc_s, max(2, r // 2 + 1)) & core_s) | rim_grow
+            text[sl] |= core_s | rim_grow
     # Close small gaps only on non-plain glyph patches so adjacent plain bubbles never bridge across borders.
     if non_plain_cover.any():
         close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
@@ -789,8 +1008,8 @@ def compose(base, top, raw, translated, prior):
     base_gray = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY)
     top_gray = cv2.cvtColor(top, cv2.COLOR_RGB2GRAY)
     valid_top = ~_detect_oob_border(base_gray, top_gray)
-    bubbles = _solidify_and_merge_bubbles(raw[BUBBLE], translated[BUBBLE])
-    rooms, room_parents = _extract_bubble_rooms(bubbles, r)
+    bubbles = _solidify_and_merge_bubbles_roi(raw[BUBBLE], translated[BUBBLE], h, w)
+    rooms, room_parents = _extract_bubble_rooms(bubbles, r, h, w)
     cover, plain_cover, text, active_plain_cores, strong = _collect_changed_regions(
         raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top
     )
@@ -859,7 +1078,10 @@ def _build_atomic_text_regions(raw, h, w):
     union = np.zeros((h, w), dtype=np.uint8)
     for kind in (BUBBLE, TEXT, EFFECT):
         for m in raw[kind]:
-            union[m] = 1
+            roi = _as_roi(m)
+            if roi is not None:
+                sub, (y0, y1, x0, x1) = roi
+                union[y0:y1, x0:x1][sub] = 1
     if not union.any():
         return []
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
@@ -880,17 +1102,33 @@ def _build_atomic_text_regions(raw, h, w):
     return regions
 
 
-def _solidify_panel_mask(panel, atomic_regions):
+def _solidify_panel_mask(panel, atomic_regions, h=None, w=None):
     # Fill noisy internal holes in RF-DETR panel masks, then align boundaries to
     # indivisible bubble/text regions so glyphs are never torn in half.
-    u8 = panel.astype(np.uint8)
+    if isinstance(panel, tuple):
+        sub, bbox = panel
+        if h is None or w is None:
+            raise ValueError('h and w are required for ROI panel mask')
+        paste = np.zeros((h, w), dtype=bool)
+        if bbox is None:
+            return paste
+        sl = _bbox_slices(bbox, 8, h, w)
+        u8 = _roi_to_window(sub, bbox, sl).astype(np.uint8)
+    else:
+        h, w = panel.shape[:2]
+        bbox = _mask_bbox(panel)
+        paste = np.zeros((h, w), dtype=bool)
+        if bbox is None:
+            return paste
+        sl = _bbox_slices(bbox, 8, h, w)
+        u8 = panel[sl].astype(np.uint8)
     close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
     u8 = cv2.morphologyEx(u8, cv2.MORPH_CLOSE, close_k)
     contours, _ = cv2.findContours(u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    solid = np.zeros_like(u8)
     if contours:
+        solid = np.zeros_like(u8)
         cv2.drawContours(solid, contours, -1, 1, thickness=cv2.FILLED)
-    paste = solid > 0
+        paste[sl] = solid > 0
     for y0, y1, x0, x1, sub_mask, area in atomic_regions:
         sub_paste = paste[y0:y1, x0:x1]
         overlap = int(np.count_nonzero(sub_paste & sub_mask))
@@ -957,8 +1195,16 @@ def _apply_roma_warp(base, top, raw, warp, confidence):
     dx = ((warp[:, :, 0] + 1.0) * 0.5 - (x + 0.5) / pw) * w
     dy = ((warp[:, :, 1] + 1.0) * 0.5 - (y + 0.5) / ph) * h
     valid = (confidence > 0.65) & (np.hypot(dx, dy) < min(w, h) * 0.04)
+    glyph_union = np.zeros((h, w), dtype=np.uint8)
+    has_glyph = False
     for glyph in raw[TEXT] + raw[EFFECT]:
-        valid &= ~(cv2.resize(glyph.astype(np.uint8) * 255, (pw, ph), interpolation=cv2.INTER_AREA) > 0)
+        roi = _as_roi(glyph)
+        if roi is not None:
+            sub, (y0, y1, x0, x1) = roi
+            glyph_union[y0:y1, x0:x1][sub] = 1
+            has_glyph = True
+    if has_glyph:
+        valid &= ~(cv2.resize(glyph_union * 255, (pw, ph), interpolation=cv2.INTER_AREA) > 0)
     if int(valid.sum()) < 128:
         return top.copy()
     a_gray = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY)
@@ -980,21 +1226,37 @@ def _apply_roma_warp(base, top, raw, warp, confidence):
     atomic_regions = _build_atomic_text_regions(raw, h, w) if panels else []
     cur_gray = cv2.cvtColor(result, cv2.COLOR_RGB2GRAY)
     for panel in panels or [np.ones((h, w), bool)]:
-        paste_mask = _solidify_panel_mask(panel, atomic_regions) if panels else panel
+        paste_mask = _solidify_panel_mask(panel, atomic_regions, h, w) if panels else panel
+        p_bbox = _mask_bbox(paste_mask)
+        if p_bbox is None:
+            continue
         sel = valid & (cv2.resize(paste_mask.astype(np.uint8), (pw, ph)) > 0)
         if int(sel.sum()) < 128:
             continue
         matrix = _fit_panel_transform(sel, paste_mask, warp, dx, dy, h, w)
         if matrix is None:
             continue
-        candidate = cv2.warpAffine(top, matrix, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-        keep = paste_mask & valid_full
-        if not keep.any():
+        py0, py1, px0, px1 = p_bbox
+        pm_roi = paste_mask[py0:py1, px0:px1]
+        keep_roi = pm_roi & valid_full[py0:py1, px0:px1]
+        if not keep_roi.any():
             continue
-        cand_gray = cv2.cvtColor(candidate, cv2.COLOR_RGB2GRAY)
-        if cv2.absdiff(a_gray, cand_gray)[keep].mean() + 0.12 < cv2.absdiff(a_gray, cur_gray)[keep].mean():
-            result[paste_mask] = candidate[paste_mask]
-            cur_gray[paste_mask] = cand_gray[paste_mask]
+        M_roi = matrix.astype(np.float64)
+        M_roi[0, 2] -= px0
+        M_roi[1, 2] -= py0
+        cand_roi = cv2.warpAffine(
+            top,
+            M_roi,
+            (px1 - px0, py1 - py0),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        cand_gray_roi = cv2.cvtColor(cand_roi, cv2.COLOR_RGB2GRAY)
+        a_roi = a_gray[py0:py1, px0:px1]
+        cur_roi = cur_gray[py0:py1, px0:px1]
+        if cv2.absdiff(a_roi, cand_gray_roi)[keep_roi].mean() + 0.12 < cv2.absdiff(a_roi, cur_roi)[keep_roi].mean():
+            result[py0:py1, px0:px1][pm_roi] = cand_roi[pm_roi]
+            cur_roi[pm_roi] = cand_gray_roi[pm_roi]
     return result
 
 
@@ -1094,15 +1356,15 @@ def serve(root,reader,writer):
             return np.frombuffer(read_bytes(reader,w*h*channels),np.uint8).reshape(h,w,channels)
         base,top,prior=receive(3),receive(3),receive(1)[:,:,0]
         t0 = time.perf_counter()
-        raw=detector.detect(base)
+        raw = detector.detect(base)
         raw_ms = round((time.perf_counter() - t0) * 1000)
         roma_ms = 0
-        if flags&1:
+        if flags & 1:
             t1 = time.perf_counter()
-            top=refine(base,top,raw,root,detector=detector)
+            top = refine(base, top, raw, root, detector=detector)
             roma_ms = round((time.perf_counter() - t1) * 1000)
         t2 = time.perf_counter()
-        translated=detector.detect(top)
+        translated = detector.detect(top)
         top_ms = round((time.perf_counter() - t2) * 1000)
         t3 = time.perf_counter()
         mask,text=compose(base,top,raw,translated,prior)
@@ -1111,7 +1373,7 @@ def serve(root,reader,writer):
         top_objs = sum(map(len,translated))
         mask_px = int(np.count_nonzero(mask >= 128))
         writer.write(struct.pack('<4sIII',b'KHL1',int(detector.device in ('cuda', 'mps')),raw_objs,top_objs))
-        for a in (top,mask,text): writer.write(a.tobytes())
+        for a in (top,mask,text): writer.write(memoryview(np.ascontiguousarray(a)))
         writer.flush()
         total_ms = round((time.perf_counter() - t_page) * 1000)
         _log(
@@ -1131,8 +1393,12 @@ def serve(root,reader,writer):
             device=detector.device,
         )
         del base,top,prior,raw,translated,mask,text
-        if detector.device in ('cuda', 'mps') and not _should_keep_both_on_cuda():
-            detector.move_to('cpu')
+        if detector.device == 'cuda' and torch.cuda.is_available():
+            try:
+                if int(torch.cuda.memory_reserved()) - int(torch.cuda.memory_allocated()) > 1024 ** 3:
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
         elif detector.device not in ('cuda', 'mps'):
             _release_cuda()
 

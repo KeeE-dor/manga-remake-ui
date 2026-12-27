@@ -214,9 +214,9 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
 
     def test_vram_threshold_default_and_override(self):
         with mock.patch.object(kl.torch.cuda, 'is_available', return_value=True):
-            with mock.patch.object(kl.torch.cuda, 'mem_get_info', return_value=(10 * GIB, 16 * GIB)):
+            with mock.patch.object(kl.torch.cuda, 'mem_get_info', return_value=(4 * GIB, 16 * GIB)):
                 self.assertTrue(kl._should_keep_both_on_cuda())
-            with mock.patch.object(kl.torch.cuda, 'mem_get_info', return_value=(10 * GIB - 1, 16 * GIB)):
+            with mock.patch.object(kl.torch.cuda, 'mem_get_info', return_value=(4 * GIB - 1, 16 * GIB)):
                 self.assertFalse(kl._should_keep_both_on_cuda())
 
             os.environ['MANGA_LAYOUT_KEEP_BOTH_MIN_FREE_GB'] = '6.5'
@@ -226,7 +226,7 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
                 self.assertFalse(kl._should_keep_both_on_cuda())
 
             os.environ['MANGA_LAYOUT_KEEP_BOTH_MIN_FREE_GB'] = 'invalid'
-            with mock.patch.object(kl.torch.cuda, 'mem_get_info', return_value=(9 * GIB, 12 * GIB)):
+            with mock.patch.object(kl.torch.cuda, 'mem_get_info', return_value=(3 * GIB, 12 * GIB)):
                 self.assertFalse(kl._should_keep_both_on_cuda())
 
     def test_vram_query_exception_falls_back_false(self):
@@ -335,8 +335,8 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
             return detector.moves
 
         self.assertEqual(_run_one_page('cuda', '1'), [])
-        self.assertEqual(_run_one_page('cuda', '0'), ['cpu'])
-        self.assertEqual(_run_one_page('mps', '1'), ['cpu'])
+        self.assertEqual(_run_one_page('cuda', '0'), [])
+        self.assertEqual(_run_one_page('mps', '1'), [])
 
     def test_set_roma_device_syncs_loaded_romav2_modules(self):
         mps_dev = kl.torch.device('mps')
@@ -793,6 +793,106 @@ class ComposeGeometryTests(unittest.TestCase):
 
         self.assertTrue(np.array_equal(out, top))
         self.assertFalse(any(issubclass(w_item.category, RuntimeWarning) for w_item in caught))
+
+    def test_detector_roi_warp_matches_full_warp_pixel_exact(self):
+        rng = np.random.default_rng(42)
+        for h, w in ((1920, 1350), (1400, 2000), (600, 420)):
+            mh, mw = 480, 480
+            factor = mh / max(h, w)
+            M_full = np.float32([[factor, 0.0, (factor - 1.0) / 2.0], [0.0, factor, (factor - 1.0) / 2.0]])
+            # Case A: interior positive blob surrounded by negative logits
+            m1 = np.full((mh, mw), -2.5, dtype=np.float32)
+            m1[120:165, 80:140] = rng.uniform(0.1, 3.0, size=(45, 60)).astype(np.float32)
+            # Case B: top-left & bottom-right border-touching logits (exercises BORDER_REPLICATE)
+            m2 = np.full((mh, mw), -1.2, dtype=np.float32)
+            m2[0:18, 0:24] = 2.0
+            m2[mh - 12:mh, mw - 15:mw] = 1.5
+            # Case C: all negative (empty)
+            m3 = np.full((mh, mw), -0.5, dtype=np.float32)
+
+            for m in (m1, m2, m3):
+                full_expected = kl.cv2.warpAffine(
+                    m,
+                    M_full,
+                    (w, h),
+                    flags=kl.cv2.INTER_LINEAR | kl.cv2.WARP_INVERSE_MAP,
+                    borderMode=kl.cv2.BORDER_REPLICATE,
+                ) > 0
+                roi = kl._upsample_mask_roi(m, h, w)
+                full_from_roi = np.zeros((h, w), dtype=bool)
+                if roi is not None:
+                    sub, (y0, y1, x0, x1) = roi
+                    full_from_roi[y0:y1, x0:x1] = sub
+                self.assertTrue(
+                    np.array_equal(full_from_roi, full_expected),
+                    f'ROI warp mismatch for shape {(h, w)}',
+                )
+
+    def test_compose_and_roma_warp_roi_matches_full_masks_pixel_exact(self):
+        h, w = 240, 220
+        base = np.full((h, w, 3), 240, dtype=np.uint8)
+        top = np.full((h, w, 3), 240, dtype=np.uint8)
+        # Background lines for RoMa alignment
+        for y in range(16, h - 16, 28):
+            kl.cv2.line(base, (10, y), (w - 10, y), (45, 45, 45), 2)
+        for x in range(16, w - 16, 28):
+            kl.cv2.line(base, (x, 10), (x, h - 10), (45, 45, 45), 2)
+        top = base.copy()
+        # Plain white bubble with outline & protruding stroke
+        for img in (base, top):
+            kl.cv2.ellipse(img, (75, 95), (38, 52), 0, 0, 360, (255, 255, 255), -1)
+            kl.cv2.ellipse(img, (75, 95), (38, 52), 0, 0, 360, (20, 20, 20), 4)
+        kl.cv2.rectangle(base, (28, 90), (85, 100), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (28, 90), (35, 100), (240, 240, 240), -1)
+        kl.cv2.rectangle(top, (65, 84), (88, 108), (15, 15, 15), -1)
+        # Outside text replacement on right half
+        kl.cv2.rectangle(base, (150, 140), (162, 185), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (142, 156), (176, 168), (15, 15, 15), -1)
+
+        bmask = np.zeros((h, w), dtype=bool)
+        bmask_u8 = np.zeros((h, w), dtype=np.uint8)
+        kl.cv2.ellipse(bmask_u8, (75, 95), (38, 52), 0, 0, 360, 1, -1)
+        bmask = bmask_u8 > 0
+        g_in = np.zeros((h, w), dtype=bool)
+        g_in[90:100, 30:85] = True
+        g_out = np.zeros((h, w), dtype=bool)
+        g_out[140:185, 142:176] = True
+        p1 = np.zeros((h, w), dtype=bool)
+        p1[8:120, 8:212] = True
+        p2 = np.zeros((h, w), dtype=bool)
+        p2[122:232, 8:212] = True
+
+        raw_full = [[g_out], [g_in], [bmask], [p1, p2]]
+        trans_full = [[g_out], [], [bmask], []]
+        raw_roi = [[kl._as_roi(m) for m in grp] for grp in raw_full]
+        trans_roi = [[kl._as_roi(m) for m in grp] for grp in trans_full]
+
+        prior = np.zeros((h, w), dtype=np.uint8)
+        prior[138:188, 140:178] = 255
+
+        mask_full, text_full = kl.compose(base, top, raw_full, trans_full, prior)
+        mask_roi, text_roi = kl.compose(base, top, raw_roi, trans_roi, prior)
+        self.assertTrue(np.array_equal(mask_full, mask_roi))
+        self.assertTrue(np.array_equal(text_full, text_roi))
+
+        # Verify _apply_roma_warp with per-panel shift on full vs ROI masks
+        top_shifted = base.copy()
+        M_shift = np.float32([[1.0, 0.0, 2.0], [0.0, 1.0, -2.0]])
+        top_shifted = kl.cv2.warpAffine(
+            base, M_shift, (w, h), flags=kl.cv2.INTER_CUBIC, borderMode=kl.cv2.BORDER_REPLICATE
+        )
+        ph, pw = 60, 55
+        yy, xx = np.mgrid[:ph, :pw]
+        bx = (xx + 0.5) / pw * w
+        by = (yy + 0.5) / ph * h
+        tx = bx + 2.0
+        ty = by - 2.0
+        warp = np.stack([tx / w * 2.0 - 1.0, ty / h * 2.0 - 1.0], axis=-1).astype(np.float32)
+        conf = np.full((ph, pw), 0.95, dtype=np.float32)
+
+        warped_full = kl._apply_roma_warp(base, top_shifted, raw_full, warp, conf)
+        warped_roi = kl._apply_roma_warp(base, top_shifted, raw_roi, warp, conf)
+        self.assertTrue(np.array_equal(warped_full, warped_roi))
 
 
 if __name__ == '__main__':

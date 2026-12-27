@@ -300,23 +300,28 @@ impl<'a> RenderEngine<'a> {
         page_id: &PageId,
         config: &ConfigV2,
         ctx: &RunContext,
-        elapsed_ms: u128,
+        ctd_elapsed_ms: u128,
     ) -> Result<SegmentStageOutput, EngineError> {
+        let layout_start = Instant::now();
         if !config.mask.koharu_layout {
+            let koharu_ms = layout_start.elapsed().as_millis();
+            let total_segment_ms = ctd_elapsed_ms.saturating_add(koharu_ms);
             return Ok(ctd_direct_output(
                 ctd_prior,
                 processed_top,
                 page_id,
-                elapsed_ms,
+                total_segment_ms,
             ));
         }
 
         if let Some(reason) = self.layout_fallback_reason.clone() {
+            let koharu_ms = layout_start.elapsed().as_millis();
+            let total_segment_ms = ctd_elapsed_ms.saturating_add(koharu_ms);
             return Ok(ctd_fallback_output(
                 ctd_prior,
                 processed_top,
                 page_id,
-                elapsed_ms,
+                total_segment_ms,
                 reason,
             ));
         }
@@ -329,13 +334,24 @@ impl<'a> RenderEngine<'a> {
             config,
             ctx,
         );
+        let koharu_ms = layout_start.elapsed().as_millis();
+        let total_segment_ms = ctd_elapsed_ms.saturating_add(koharu_ms);
+        if sidecar_res.is_ok() {
+            tracing::debug!(
+                page = %page_id.relative_path.display(),
+                ctd_ms = ctd_elapsed_ms,
+                koharu_ms,
+                total_segment_ms,
+                "hybrid_segment_breakdown"
+            );
+        }
         self.finalize_koharu_result(
             sidecar_res,
             ctd_prior,
             processed_top,
             page_id,
             config,
-            elapsed_ms,
+            total_segment_ms,
         )
     }
 
