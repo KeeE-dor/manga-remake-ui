@@ -316,7 +316,6 @@ impl AppState {
                                         gen: req.gen,
                                         row_idx: req.row_idx,
                                         png_path,
-                                        issue_pixel_count: 0,
                                         data: None,
                                         result: Err(err_msg),
                                     });
@@ -341,7 +340,6 @@ impl AppState {
                                         gen: req.gen,
                                         row_idx: req.row_idx,
                                         png_path,
-                                        issue_pixel_count: 0,
                                         data: None,
                                         result: Err(err_msg),
                                     });
@@ -353,18 +351,6 @@ impl AppState {
                             .mask
                             .clone()
                             .unwrap_or_else(|| GrayImage::from_pixel(w, h, image::Luma([255])));
-                        let issue_pixel_count = layers.review_text.as_ref().map_or(0, |text| {
-                            manga_core::overlay_quality::audit_issue_mask(
-                                &layers.base,
-                                &layers.top,
-                                &mask_u8,
-                                text,
-                            )
-                            .as_raw()
-                            .iter()
-                            .filter(|&&v| v > 0)
-                            .count()
-                        });
                         let meta = ProjectMeta {
                             version: 1,
                             raw_path: req.raw_page.path.clone(),
@@ -374,7 +360,6 @@ impl AppState {
                             height: h,
                             saved_png_path: Some(png_path.clone()),
                             edited: false,
-                            issue_pixel_count: Some(issue_pixel_count),
                         };
                         let save_res = (|| -> Result<(), String> {
                             if let Some(parent) = png_path.parent() {
@@ -420,7 +405,6 @@ impl AppState {
                                 gen: req.gen,
                                 row_idx: req.row_idx,
                                 png_path,
-                                issue_pixel_count,
                                 data: None,
                                 result: Err(err),
                             });
@@ -461,7 +445,6 @@ impl AppState {
                                     gen: req.gen,
                                     row_idx: req.row_idx,
                                     png_path,
-                                    issue_pixel_count,
                                     data: None,
                                     result: Err(msg),
                                 });
@@ -472,7 +455,6 @@ impl AppState {
                         tracing::info!(
                             row_idx = req.row_idx,
                             elapsed_ms,
-                            issue_px = issue_pixel_count,
                             "editor_remake_done"
                         );
                         let data = PreviewData {
@@ -491,7 +473,6 @@ impl AppState {
                             gen: req.gen,
                             row_idx: req.row_idx,
                             png_path,
-                            issue_pixel_count,
                             data: Some(data),
                             result: Ok(()),
                         });
@@ -969,109 +950,10 @@ impl AppState {
                 (!self.excluded(item) && item.match_page.is_some()).then_some(idx)
             })
             .collect();
-        if self.editor_sort_anomalies {
-            rows.sort_by(|&a, &b| {
-                let issue_a = self.editor_row_issue_pixels(a);
-                let issue_b = self.editor_row_issue_pixels(b);
-                let rev_a = self.page_needs_review(a);
-                let rev_b = self.page_needs_review(b);
-                let ord = issue_b.cmp(&issue_a).then(rev_b
-                    .cmp(&rev_a))
-                    .then_with(|| {
-                        let mae_a = self.page_alignment_metrics(a).map(|m| m.mae_after);
-                        let mae_b = self.page_alignment_metrics(b).map(|m| m.mae_after);
-                        match (mae_a, mae_b) {
-                            (Some(x), Some(y)) => y.total_cmp(&x),
-                            (Some(_), None) => std::cmp::Ordering::Less,
-                            (None, Some(_)) => std::cmp::Ordering::Greater,
-                            (None, None) => std::cmp::Ordering::Equal,
-                        }
-                    })
-                    .then_with(|| a.cmp(&b));
-                if self.editor_sort_desc {
-                    ord.reverse()
-                } else {
-                    ord
-                }
-            });
-        } else if self.editor_sort_desc {
+        if self.editor_sort_desc {
             rows.reverse();
         }
         rows
-    }
-
-    pub fn editor_row_issue_pixels(&self, row_idx: usize) -> usize {
-        if let Some(editor) = self.preview.as_ref().and_then(|p| p.editor.as_ref()) {
-            if editor.row_idx == row_idx {
-                return editor.issue_pixel_count;
-            }
-        }
-        self.editor_issue_pixels.get(&row_idx).copied().unwrap_or(0)
-    }
-
-    pub fn trigger_editor_anomaly_scan(&mut self, force: bool) {
-        if self.editor_anomaly_scanning {
-            return;
-        }
-        let targets: Vec<(usize, PathBuf)> = self
-            .match_items
-            .iter()
-            .enumerate()
-            .filter_map(|(row_idx, item)| {
-                if self.excluded(item) || item.match_page.is_none() {
-                    return None;
-                }
-                if !force && self.editor_issue_pixels.contains_key(&row_idx) {
-                    return None;
-                }
-                let mrp_path =
-                    resolve_existing_project_path(&self.config.match_to_dir, &item.raw_page);
-                Some((row_idx, mrp_path))
-            })
-            .collect();
-        if targets.is_empty() {
-            return;
-        }
-        self.editor_anomaly_scanning = true;
-        self.editor_anomaly_scan_seq = self.editor_anomaly_scan_seq.wrapping_add(1);
-        let scan_seq = self.editor_anomaly_scan_seq;
-        let tx = self.runtime.event_tx.clone();
-        if std::thread::Builder::new()
-            .name("editor-anomaly-scan".into())
-            .spawn(move || {
-                use rayon::prelude::*;
-                static ANOMALY_SCAN_POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> =
-                    std::sync::OnceLock::new();
-                let pool = ANOMALY_SCAN_POOL.get_or_init(|| {
-                    rayon::ThreadPoolBuilder::new()
-                        .num_threads(2)
-                        .thread_name(|idx| format!("editor-anomaly-scan-{idx}"))
-                        .build()
-                        .ok()
-                });
-                let compute = || {
-                    targets
-                        .into_par_iter()
-                        .filter_map(|(row_idx, mrp_path)| {
-                            if !mrp_path.is_file() {
-                                return None;
-                            }
-                            compute_project_issue_pixels(&mrp_path)
-                                .ok()
-                                .map(|cnt| (row_idx, cnt))
-                        })
-                        .collect()
-                };
-                let counts: BTreeMap<usize, usize> = match pool {
-                    Some(p) => p.install(compute),
-                    None => compute(),
-                };
-                let _ = tx.send(WorkerEvent::EditorAnomaliesScanned { scan_seq, counts });
-            })
-            .is_err()
-        {
-            self.editor_anomaly_scanning = false;
-        }
     }
 
     pub fn editor_row_has_saved_project(&self, row_idx: usize) -> bool {
@@ -1199,19 +1081,6 @@ impl AppState {
         Vec::new()
     }
 
-    pub fn editor_toggle_issue_overlay(&mut self) -> Option<Arc<gpui::RenderImage>> {
-        self.show_issue_overlay = !self.show_issue_overlay;
-        if self.show_issue_overlay {
-            if let Some(editor) = self.preview.as_mut().and_then(|p| p.editor.as_mut()) {
-                let old = editor.ensure_issue_overlay();
-                self.editor_issue_pixels
-                    .insert(editor.row_idx, editor.issue_pixel_count);
-                return old;
-            }
-        }
-        None
-    }
-
     pub fn editor_adjust_hardness(&mut self, delta: i32) {
         let next = (self.editor_brush_hardness as i32 + delta).clamp(0, 100);
         self.editor_brush_hardness = next as u32;
@@ -1257,33 +1126,22 @@ impl AppState {
 
     pub fn editor_end_stroke(&mut self) -> Vec<Arc<gpui::RenderImage>> {
         let sync_mask = self.show_mask_overlay;
-        let sync_issue = self.show_issue_overlay;
         if let Some(editor) = self.preview.as_mut().and_then(|p| p.editor.as_mut()) {
-            let dropped = editor.end_stroke(sync_mask, sync_issue);
-            if !editor.issue_overlay_dirty {
-                self.editor_issue_pixels
-                    .insert(editor.row_idx, editor.issue_pixel_count);
-            }
-            return dropped;
+            return editor.end_stroke(sync_mask);
         }
         Vec::new()
     }
 
     pub fn editor_undo(&mut self) -> (bool, Vec<Arc<gpui::RenderImage>>) {
         let sync_mask = self.show_mask_overlay;
-        let sync_issue = self.show_issue_overlay;
         let top_opacity = self.editor_top_opacity;
         let Some(editor) = self.preview.as_mut().and_then(|p| p.editor.as_mut()) else {
             return (false, Vec::new());
         };
         let mut dropped = editor.sync_display_style(sync_mask, top_opacity);
-        let (ok, undo_dropped) = editor.undo(sync_mask, sync_issue);
+        let (ok, undo_dropped) = editor.undo(sync_mask);
         dropped.extend(undo_dropped);
         if ok {
-            if !editor.issue_overlay_dirty {
-                self.editor_issue_pixels
-                    .insert(editor.row_idx, editor.issue_pixel_count);
-            }
             self.status_message = "已撤销".to_string();
         }
         (ok, dropped)
@@ -1317,8 +1175,6 @@ impl AppState {
             .unwrap_or_else(|| output_png_path_for_page(&raw_root, &editor.raw_page));
         let mrp_path = resolve_existing_project_path(&raw_root, &editor.raw_page);
         let (w, h) = editor.dimensions();
-        let recompute_issue_pixels = editor.issue_overlay_dirty;
-        let issue_pixel_count = editor.issue_pixel_count;
         let meta = ProjectMeta {
             version: 1,
             raw_path: editor.raw_page.path.clone(),
@@ -1328,11 +1184,6 @@ impl AppState {
             height: h,
             saved_png_path: Some(png_path.clone()),
             edited: true,
-            issue_pixel_count: if recompute_issue_pixels {
-                None
-            } else {
-                Some(issue_pixel_count)
-            },
         };
         let base = Arc::clone(&editor.base);
         let top = Arc::clone(&editor.top);
@@ -1352,22 +1203,7 @@ impl AppState {
                 .spawn(move || {
                     while let Ok(req) = save_rx.recv() {
                         let start = Instant::now();
-                        let mut meta = req.meta;
-                        let issue_pixel_count = if req.recompute_issue_pixels {
-                            let cnt = req.review_text.as_ref().map_or(0, |text| {
-                                let issue_mask = manga_core::overlay_quality::audit_issue_mask(
-                                    &req.base,
-                                    &req.top,
-                                    &req.mask,
-                                    text,
-                                );
-                                issue_mask.as_raw().iter().filter(|&&v| v > 0).count()
-                            });
-                            meta.issue_pixel_count = Some(cnt);
-                            cnt
-                        } else {
-                            meta.issue_pixel_count.unwrap_or(0)
-                        };
+                        let meta = req.meta;
                         let res = (|| -> Result<(), String> {
                             if let Some(parent) = req.png_path.parent() {
                                 fs::create_dir_all(parent)
@@ -1424,7 +1260,6 @@ impl AppState {
                             row_idx: req.row_idx,
                             png_path: req.png_path,
                             mrp_path: req.mrp_path,
-                            issue_pixel_count,
                             result: res,
                         });
                     }
@@ -1452,7 +1287,6 @@ impl AppState {
             save_seq,
             match_epoch,
             row_idx,
-            recompute_issue_pixels,
             png_path: png_path.clone(),
             mrp_path: mrp_path.clone(),
             meta,
@@ -1488,9 +1322,6 @@ impl AppState {
         }
         self.bump_prefetch_gen();
         self.evict_editor_prefetch_row(row_idx);
-        if !recompute_issue_pixels {
-            self.editor_issue_pixels.insert(row_idx, issue_pixel_count);
-        }
         self.editor_saved_rows.insert(row_idx);
         self.error_message = None;
         Ok(png_path)
@@ -1516,7 +1347,6 @@ impl AppState {
         {
             if let Some((_, mut data)) = self.editor_prefetch_cache.remove(pos) {
                 let title = data.title.clone();
-                let mut dropped_issue = None;
                 if let Some(ed) = data.editor.as_mut() {
                     if self.editor_left_show_top {
                         ed.ensure_top_image();
@@ -1524,14 +1354,6 @@ impl AppState {
                     if self.show_mask_overlay {
                         let _ = ed.sync_dirty_mask_tiles();
                     }
-                    if self.show_issue_overlay {
-                        dropped_issue = ed.sync_issue_overlay();
-                    }
-                    self.editor_issue_pixels
-                        .insert(ed.row_idx, ed.issue_pixel_count);
-                }
-                if let Some(old) = dropped_issue {
-                    self.runtime.pending_drop_images.push(old);
                 }
                 self.preview_seq = self.preview_seq.wrapping_add(1);
                 self.latest_preview_seq
@@ -1818,7 +1640,6 @@ impl AppState {
             if self.match_items.is_empty() {
                 self.start_editor_queue_load_async();
             } else {
-                self.trigger_editor_anomaly_scan(false);
                 let need_load = self.preview.as_ref().and_then(|p| p.editor.as_ref()).is_none();
                 if need_load {
                     let rows = self.editable_rows();

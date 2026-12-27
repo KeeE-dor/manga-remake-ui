@@ -43,7 +43,7 @@
         fs::remove_dir_all(&tmp).unwrap();
         assert!(bytes.is_ok(), "{:?} {:?}", st.error_message, st.page_outcomes);
         let psd = manga_core::psd_writer::inspect_psd_bytes(&bytes.unwrap()).unwrap();
-        assert_eq!(psd.layer_count, 5);
+        assert_eq!(psd.layer_count, 4);
         let names: Vec<&str> = psd
             .layers
             .iter()
@@ -51,13 +51,12 @@
             .collect();
         assert_eq!(
             names,
-            vec!["高清原图", "汉化覆盖蒙版", "汉化覆盖层", "检测参考", "异常标记"]
+            vec!["高清原图", "汉化覆盖蒙版", "汉化覆盖层", "检测参考"]
         );
         assert!(psd.layers[0].visible && psd.layers[0].opacity == 255);
         assert!(psd.layers[1].visible && psd.layers[1].opacity == 0);
         assert!(psd.layers[2].visible && psd.layers[2].opacity == 255);
         assert!(!psd.layers[3].visible);
-        assert!(!psd.layers[4].visible);
         let top = &psd.layers[2];
         assert!(top.channel_ids.contains(&-2));
         let mask = top.mask_image.as_ref().unwrap();
@@ -618,7 +617,6 @@
             sort_locked: false,
             sort_desc: false,
             sort_menu_open: false,
-            editor_sort_anomalies: false,
             editor_sort_desc: false,
             editor_sort_menu_open: false,
             large_pairs: false,
@@ -658,7 +656,6 @@
             preview_loading: false,
             preview_owns_running: false,
             show_mask_overlay: false,
-            show_issue_overlay: false,
             editor_stage_layer: crate::editor::EditorStageLayer::Output,
             editor_left_show_top: false,
             editor_view_mode: EditorViewMode::SideBySide,
@@ -680,9 +677,6 @@
             hovered_setting_id: None,
             editor_saved_rows: HashSet::new(),
             editor_last_saved_path: None,
-            editor_issue_pixels: BTreeMap::new(),
-            editor_anomaly_scanning: false,
-            editor_anomaly_scan_seq: 0,
             editor_queue_loading: false,
             editor_queue_load_seq: 0,
             editor_save_in_flight: 0,
@@ -1434,7 +1428,7 @@
         };
         let ed = preview.editor.as_mut().unwrap();
         let _ = ed.begin_stroke(BrushStrokeMode::RevealTop, 10.0, 10.0, 4, 1.0, false);
-        let _ = ed.end_stroke(false, false);
+        let _ = ed.end_stroke(false);
         assert!(ed.has_stroke_tiles());
         let tile_ptr = ed.stroke_tiles.iter().flatten().next().unwrap().clone();
 
@@ -1605,7 +1599,7 @@
     }
 
     #[test]
-    fn test_batch_page_finished_updates_editor_saved_and_issue_pixels_while_running() {
+    fn test_batch_page_finished_updates_editor_saved_while_running() {
         let mut st = make_test_state();
         st.active_job_id = 7;
         st.batch_lifecycle = BatchLifecycleState::Running;
@@ -1631,13 +1625,11 @@
             outcome,
             reports: Vec::new(),
             mrp_saved: true,
-            issue_pixel_count: Some(42),
         });
         assert!(st.poll_channels());
         assert_eq!(st.batch_lifecycle, BatchLifecycleState::Running);
         assert!(st.run_state.is_running);
         assert!(st.editor_saved_rows.contains(&2));
-        assert_eq!(st.editor_issue_pixels.get(&2).copied(), Some(42));
     }
 
     #[test]
@@ -2361,7 +2353,6 @@
             height: 160,
             saved_png_path: Some(png0.clone()),
             edited: false,
-            issue_pixel_count: Some(0),
         };
         save_lightweight_project(&mrp0, &stale_meta, &top, &GrayImage::new(128, 160), None)
             .unwrap();
@@ -2465,7 +2456,6 @@
             gen: st.editor_remake_gen,
             row_idx: 0,
             png_path: PathBuf::from("01.png"),
-            issue_pixel_count: 0,
             data: None,
             result: Ok(()),
         });
@@ -2551,7 +2541,6 @@
             gen: st.editor_remake_gen,
             row_idx: 0,
             png_path: PathBuf::from("01.png"),
-            issue_pixel_count: 0,
             data: Some(mk_preview("remade")),
             result: Ok(()),
         });
@@ -2688,7 +2677,6 @@
             gen: st.editor_remake_gen,
             row_idx: 0,
             png_path: PathBuf::from("01.png"),
-            issue_pixel_count: 0,
             data: Some(PreviewData {
                 title: "01".to_string(),
                 raw_image: None,
@@ -2931,7 +2919,7 @@
         )
         .unwrap();
         let _ = session.begin_stroke(BrushStrokeMode::RevealTop, 2.0, 2.0, 4, 1.0, false);
-        let _ = session.end_stroke(false, false);
+        let _ = session.end_stroke(false);
         session.mark_saved();
         assert!(!session.dirty);
 
@@ -2956,7 +2944,6 @@
             row_idx: 0,
             png_path: PathBuf::from("01.png"),
             mrp_path: PathBuf::from("01.mrp"),
-            issue_pixel_count: 10,
             result: Err("disk full".to_string()),
         });
         assert!(st.poll_channels());
@@ -2964,10 +2951,10 @@
         let ed = st.preview.as_mut().unwrap().editor.as_mut().unwrap();
         assert!(ed.dirty);
         // Even an undo back to the pre-save stroke must remain dirty until a save succeeds.
-        assert!(ed.undo(false, false).0);
+        assert!(ed.undo(false).0);
         assert!(ed.dirty);
 
-        // Stale match_epoch must NOT pollute editor_issue_pixels or editor_last_saved_path.
+        // Stale match_epoch must NOT pollute editor_last_saved_path.
         st.editor_save_in_flight = 1;
         let _ = st.runtime.event_tx.send(WorkerEvent::EditorPageSaved {
             save_seq: 1,
@@ -2975,12 +2962,10 @@
             row_idx: 0,
             png_path: PathBuf::from("stale.png"),
             mrp_path: PathBuf::from("stale.mrp"),
-            issue_pixel_count: 999,
             result: Ok(()),
         });
         assert!(st.poll_channels());
         assert_eq!(st.editor_save_in_flight, 0);
-        assert_ne!(st.editor_issue_pixels.get(&0), Some(&999));
         assert_ne!(
             st.editor_last_saved_path.as_deref(),
             Some(Path::new("stale.png"))
@@ -3067,7 +3052,7 @@
     }
 
     #[test]
-    fn test_preview_and_remake_finished_ensure_top_and_lazy_issue_overlay() {
+    fn test_preview_and_remake_finished_ensure_top_image() {
         let mut st = make_test_state();
         let raw_page = PageRef {
             path: PathBuf::from("raw/01.png"),
@@ -3104,13 +3089,9 @@
             .unwrap()
         };
 
-        // EditorSession::new computes issue_pixel_count lazily without building issue_image.
         let s0 = mk_session();
-        assert!(s0.issue_pixel_count > 0);
-        assert!(s0.issue_image.is_none());
 
-        // PreviewFinished with show_issue_overlay == false & stage_layer == Output keeps both None.
-        st.show_issue_overlay = false;
+        // PreviewFinished with stage_layer == Output keeps top_image None.
         st.editor_stage_layer = crate::editor::EditorStageLayer::Output;
         st.preview_seq = 1;
         let _ = st.runtime.event_tx.send(WorkerEvent::PreviewFinished {
@@ -3131,10 +3112,8 @@
         assert!(st.poll_channels());
         let ed0 = st.preview.as_ref().unwrap().editor.as_ref().unwrap();
         assert!(ed0.top_image.is_none());
-        assert!(ed0.issue_image.is_none());
 
-        // PreviewFinished with stage_layer == Top & show_issue_overlay == true builds both.
-        st.show_issue_overlay = true;
+        // PreviewFinished with stage_layer == Top builds top_image.
         st.editor_stage_layer = crate::editor::EditorStageLayer::Top;
         st.preview_seq = 2;
         let _ = st.runtime.event_tx.send(WorkerEvent::PreviewFinished {
@@ -3155,14 +3134,12 @@
         assert!(st.poll_channels());
         let ed1 = st.preview.as_ref().unwrap().editor.as_ref().unwrap();
         assert!(ed1.top_image.is_some());
-        assert!(ed1.issue_image.is_some());
 
-        // EditorRemakePageFinished also builds top_image and issue_image when flags are active.
+        // EditorRemakePageFinished also builds top_image when stage_layer == Top.
         let _ = st.runtime.event_tx.send(WorkerEvent::EditorRemakePageFinished {
             gen: st.editor_remake_gen,
             row_idx: 0,
             png_path: PathBuf::from("01.png"),
-            issue_pixel_count: 64,
             data: Some(PreviewData {
                 title: "01".to_string(),
                 raw_image: None,
@@ -3180,7 +3157,6 @@
         assert!(st.poll_channels());
         let ed2 = st.preview.as_ref().unwrap().editor.as_ref().unwrap();
         assert!(ed2.top_image.is_some());
-        assert!(ed2.issue_image.is_some());
     }
 
     #[test]
@@ -3303,7 +3279,6 @@
                     height: 8,
                     saved_png_path: None,
                     edited: true,
-                    issue_pixel_count: Some(0),
                 },
                 base: Arc::new(RgbImage::new(8, 8)),
                 top: Arc::new(RgbImage::new(8, 8)),
@@ -3328,7 +3303,6 @@
             row_idx: 0,
             png_path: PathBuf::from("01.png"),
             mrp_path,
-            issue_pixel_count: 0,
             result: Ok(()),
         });
         assert!(st.poll_channels());
@@ -3395,7 +3369,6 @@
             outcome: outcome.clone(),
             reports: Vec::new(),
             mrp_saved: true,
-            issue_pixel_count: Some(0),
         });
         assert!(st.poll_channels());
         assert_eq!(st.editor_prefetch_gen, 6);
@@ -3410,7 +3383,6 @@
             outcome,
             reports: Vec::new(),
             mrp_saved: true,
-            issue_pixel_count: Some(0),
         });
         assert!(st.poll_channels());
         assert!(st.preview.is_some());
@@ -3469,7 +3441,6 @@
                     height: 8,
                     saved_png_path: None,
                     edited: true,
-                    issue_pixel_count: Some(0),
                 },
                 base: Arc::new(RgbImage::new(8, 8)),
                 top: Arc::new(RgbImage::new(8, 8)),
@@ -3487,7 +3458,6 @@
             row_idx: 0,
             png_path: PathBuf::from("01.png"),
             mrp_path: missing_mrp.clone(),
-            issue_pixel_count: 0,
             result: Err("old write err".to_string()),
         });
         assert!(st.poll_channels());
@@ -3551,7 +3521,6 @@
                 height: 8,
                 saved_png_path: None,
                 edited: true,
-                issue_pixel_count: Some(0),
             },
             base: Arc::new(RgbImage::new(8, 8)),
             top: Arc::new(RgbImage::new(8, 8)),
@@ -3723,7 +3692,6 @@
                 height: 8,
                 saved_png_path: None,
                 edited: true,
-                issue_pixel_count: Some(0),
             },
             base: Arc::new(RgbImage::new(8, 8)),
             top: Arc::new(RgbImage::new(8, 8)),
@@ -3754,7 +3722,6 @@
             outcome: mk_outcome(&p0),
             reports: Vec::new(),
             mrp_saved: true,
-            issue_pixel_count: Some(0),
         });
         let _ = st.runtime.event_tx.send(WorkerEvent::BatchPageFinished {
             job_id: 77,
@@ -3762,7 +3729,6 @@
             outcome: mk_outcome(&p1),
             reports: Vec::new(),
             mrp_saved: true,
-            issue_pixel_count: Some(0),
         });
         assert!(st.poll_channels());
 

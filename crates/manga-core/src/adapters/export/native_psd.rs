@@ -40,7 +40,7 @@ fn verify_psd_structure_and_pixels(
         .with_page_id(page_id.clone()));
     }
 
-    let expected_layers = if review { 5 } else { 2 };
+    let expected_layers = if review { 4 } else { 2 };
     if info.layer_count != expected_layers as i16 || info.layers.len() != expected_layers {
         return Err(EngineError::new(
             PipelineStage::Export,
@@ -72,11 +72,11 @@ fn verify_psd_structure_and_pixels(
             .iter()
             .map(|l| l.unicode_name.as_deref().unwrap_or(""))
             .collect();
-        if names != ["高清原图", "汉化覆盖蒙版", "汉化覆盖层", "检测参考", "异常标记"] {
+        if names != ["高清原图", "汉化覆盖蒙版", "汉化覆盖层", "检测参考"] {
             return Err(EngineError::new(
                 PipelineStage::Export,
                 ErrorCode::Other,
-                format!("PSD 五层名称校验失败: {names:?}"),
+                format!("PSD 四层名称校验失败: {names:?}"),
             )
             .with_page_id(page_id.clone()));
         }
@@ -114,12 +114,12 @@ fn verify_psd_structure_and_pixels(
             .with_page_id(page_id.clone()));
         }
 
-        // Layers 3 & 4: hidden RGBA overlays (检测参考, 异常标记)
+        // Layer 3: hidden RGBA overlay (检测参考)
         if info.layers[3..].iter().any(|l| l.visible || l.flags != 0x02 || l.channel_ids != [-1, 0, 1, 2]) {
             return Err(EngineError::new(
                 PipelineStage::Export,
                 ErrorCode::Other,
-                "PSD 复核辅助图层（检测参考/异常标记）可见性或通道校验失败",
+                "PSD 复核辅助图层（检测参考）可见性或通道校验失败",
             )
             .with_page_id(page_id.clone()));
         }
@@ -185,18 +185,11 @@ impl Exporter for NativePsdExporter {
         let has_mask = layers.mask.is_some();
         if let Some(mask) = layers.mask.as_ref() {
             let zero_ref;
-            let (reference, issues) = if let Some(ref_mask) = layers.review_text.as_ref() {
-                let issues = crate::overlay_quality::audit_issue_mask(
-                    &layers.base,
-                    &layers.top,
-                    mask,
-                    ref_mask,
-                );
-                (ref_mask, issues)
+            let reference = if let Some(ref_mask) = layers.review_text.as_ref() {
+                ref_mask
             } else {
                 zero_ref = GrayImage::new(mask.width(), mask.height());
-                let issues = GrayImage::new(mask.width(), mask.height());
-                (&zero_ref, issues)
+                &zero_ref
             };
             crate::psd_writer::write_review_psd(
                 &tmp_path,
@@ -205,7 +198,6 @@ impl Exporter for NativePsdExporter {
                 mask,
                 &layers.flattened,
                 reference,
-                &issues,
             )
         } else {
             write_layered_psd(&tmp_path, &layers.base, &layers.top, None)

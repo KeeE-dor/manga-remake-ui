@@ -322,7 +322,7 @@ pub fn compute_algorithm_signature(
 
 pub fn compute_config_fingerprint(config: &ConfigV2) -> String {
     let raw = format!(
-        "v={}|align={}|mask={}|blend={}|out={}|fmt={:?}|q={}|koharu={}|roma={}|anomaly_fill={}",
+        "v={}|align={}|mask={}|blend={}|out={}|fmt={:?}|q={}|koharu={}|roma={}",
         config.version,
         config.align.algorithm_id,
         config.mask.model_id,
@@ -332,7 +332,6 @@ pub fn compute_config_fingerprint(config: &ConfigV2) -> String {
         config.output.jpeg_quality,
         config.mask.koharu_layout,
         config.mask.roma_refine,
-        config.mask.fill_anomaly_mask,
     );
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in raw.as_bytes() {

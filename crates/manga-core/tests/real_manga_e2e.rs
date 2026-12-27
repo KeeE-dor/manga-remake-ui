@@ -334,7 +334,7 @@ fn e2e_real_manga_all_features() {
             report_summary.join("; ")
         );
 
-        // [6/7] 导出五层 PSD 并用独立解析器重读验证
+        // [6/7] 导出四层 PSD 并用独立解析器重读验证
         let psd_plan = OutputPlan {
             page_id: page_id.clone(),
             output_root: psd_dir.clone(),
@@ -345,11 +345,11 @@ fn e2e_real_manga_all_features() {
         };
         let psd_manifest = psd_exporter
             .export(&layers, &psd_plan, &ctx)
-            .expect("export 5-layer PSD");
+            .expect("export 4-layer PSD");
         let psd_path = &psd_manifest.written_files[0];
         let psd_bytes = std::fs::read(psd_path).expect("read exported psd");
         let info = inspect_psd_bytes(&psd_bytes).expect("inspect exported PSD");
-        assert_eq!(info.layers.len(), 5, "PSD must have 5 layers");
+        assert_eq!(info.layers.len(), 4, "PSD must have 4 layers");
         let names: Vec<&str> = info
             .layers
             .iter()
@@ -361,12 +361,11 @@ fn e2e_real_manga_all_features() {
                 "高清原图",
                 "汉化覆盖蒙版",
                 "汉化覆盖层",
-                "检测参考",
-                "异常标记"
+                "检测参考"
             ]
         );
         let vis: Vec<bool> = info.layers.iter().map(|l| l.visible).collect();
-        assert_eq!(vis, vec![true, true, true, false, false]);
+        assert_eq!(vis, vec![true, true, true, false]);
         assert_eq!(info.layers[1].opacity, 0, "汉化覆盖蒙版 opacity must be 0");
         assert_eq!(info.layers[2].opacity, 255, "汉化覆盖层 opacity must be 255");
 
@@ -407,7 +406,6 @@ fn e2e_real_manga_all_features() {
             height: base.height(),
             saved_png_path: Some(png_manifest.written_files[0].clone()),
             edited: false,
-            issue_pixel_count: None,
         };
         save_lightweight_project(
             &mrp_path,

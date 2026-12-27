@@ -320,7 +320,6 @@ impl AppState {
                     outcome,
                     reports,
                     mrp_saved,
-                    issue_pixel_count,
                 } => {
                     if job_id != self.active_job_id {
                         continue;
@@ -329,9 +328,6 @@ impl AppState {
                     self.page_outcomes.insert(row_idx, outcome);
                     if !reports.is_empty() {
                         self.page_reports.insert(row_idx, reports);
-                    }
-                    if let Some(px) = issue_pixel_count {
-                        self.editor_issue_pixels.insert(row_idx, px);
                     }
                     if mrp_saved {
                         if let Some(item) = self.match_items.get(row_idx) {
@@ -479,7 +475,6 @@ impl AppState {
                         self.status_message = format!("预览就绪：{title}（{elapsed_ms} ms）");
                     }
                     let loaded_row = data.editor.as_ref().map(|ed| ed.row_idx);
-                    let mut dropped_issue = None;
                     if let Some(ed) = data.editor.as_mut() {
                         if self.editor_left_show_top
                             || self.editor_stage_layer == crate::editor::EditorStageLayer::Top
@@ -489,14 +484,6 @@ impl AppState {
                         if self.show_mask_overlay {
                             let _ = ed.sync_dirty_mask_tiles();
                         }
-                        if self.show_issue_overlay {
-                            dropped_issue = ed.sync_issue_overlay();
-                        }
-                        self.editor_issue_pixels
-                            .insert(ed.row_idx, ed.issue_pixel_count);
-                    }
-                    if let Some(old) = dropped_issue {
-                        self.runtime.pending_drop_images.push(old);
                     }
                     if let Some(old) = self.preview.replace(data) {
                         self.queue_drop_preview(old);
@@ -553,7 +540,6 @@ impl AppState {
                     row_idx,
                     png_path,
                     mrp_path,
-                    issue_pixel_count,
                     result,
                 } => {
                     changed = true;
@@ -562,15 +548,6 @@ impl AppState {
                         Ok(()) => {
                             if match_epoch == self.match_epoch {
                                 self.editor_last_saved_path = Some(png_path);
-                                self.editor_issue_pixels.insert(row_idx, issue_pixel_count);
-                                if let Some(ed) =
-                                    self.preview.as_mut().and_then(|p| p.editor.as_mut())
-                                {
-                                    if ed.row_idx == row_idx && ed.issue_overlay_dirty && !ed.dirty
-                                    {
-                                        ed.issue_pixel_count = issue_pixel_count;
-                                    }
-                                }
                             }
                         }
                         Err(err) => {
@@ -596,7 +573,6 @@ impl AppState {
                     gen,
                     row_idx,
                     png_path,
-                    issue_pixel_count,
                     data,
                     result,
                 } => {
@@ -613,7 +589,6 @@ impl AppState {
                     match result {
                         Ok(()) => {
                             self.editor_saved_rows.insert(row_idx);
-                            self.editor_issue_pixels.insert(row_idx, issue_pixel_count);
                             self.editor_last_saved_path = Some(png_path);
                             self.bump_prefetch_gen();
                             self.evict_editor_prefetch_row(row_idx);
@@ -627,7 +602,6 @@ impl AppState {
                                 finished_title = preview_data.title.clone();
                                 elapsed_ms = preview_data.elapsed_ms;
                                 if self.editor_active_row() == Some(row_idx) {
-                                    let mut dropped_issue = None;
                                     if let Some(ed) = preview_data.editor.as_mut() {
                                         if self.editor_left_show_top
                                             || self.editor_stage_layer
@@ -638,12 +612,6 @@ impl AppState {
                                         if self.show_mask_overlay {
                                             let _ = ed.sync_dirty_mask_tiles();
                                         }
-                                        if self.show_issue_overlay {
-                                            dropped_issue = ed.sync_issue_overlay();
-                                        }
-                                    }
-                                    if let Some(old) = dropped_issue {
-                                        self.runtime.pending_drop_images.push(old);
                                     }
                                     if let Some(old) = self.preview.replace(preview_data) {
                                         self.queue_drop_preview(old);
@@ -677,13 +645,6 @@ impl AppState {
                     self.dispatch_next_editor_remake();
                     if !self.has_active_editor_remake() && self.active_tab != ActiveTab::Editor {
                         self.release_idle_editor_workers();
-                    }
-                }
-                WorkerEvent::EditorAnomaliesScanned { scan_seq, counts } => {
-                    if scan_seq == self.editor_anomaly_scan_seq {
-                        self.editor_issue_pixels.extend(counts);
-                        self.editor_anomaly_scanning = false;
-                        changed = true;
                     }
                 }
                 WorkerEvent::EditorQueueLoaded {
@@ -728,7 +689,6 @@ impl AppState {
                                 .or_else(|| self.editable_rows().first().copied());
                             self.status_message =
                                 format!("已恢复匹配记录: {matched_cnt}/{total_cnt} 页");
-                            self.trigger_editor_anomaly_scan(false);
                             if self.active_tab == ActiveTab::Editor && self.preview.is_none() {
                                 if let Some(row) = self.selected_row {
                                     self.open_editor_row_if_remade(row);
@@ -860,10 +820,7 @@ impl AppState {
         self.last_results.clear();
         self.page_reports.clear();
         self.page_outcomes.clear();
-        self.editor_issue_pixels.clear();
         self.clear_prefetch_cache();
-        self.editor_anomaly_scanning = false;
-        self.editor_anomaly_scan_seq = self.editor_anomaly_scan_seq.wrapping_add(1);
     }
 
     // A modal Shell dialog pumps Windows messages. Never run it inside a GPUI entity update.

@@ -119,8 +119,7 @@ pub struct ProjectMeta {
     pub height: u32,
     pub saved_png_path: Option<PathBuf>,
     pub edited: bool,
-    #[serde(default)]
-    pub issue_pixel_count: Option<usize>,
+
 }
 
 #[derive(Debug, Clone)]
@@ -319,9 +318,7 @@ fn encode_meta(meta: &ProjectMeta) -> Vec<u8> {
         out.push_str(&format!("saved_png_path={}\n", sanitize_meta_path_str(p)));
     }
     out.push_str(&format!("edited={}\n", if meta.edited { 1 } else { 0 }));
-    if let Some(cnt) = meta.issue_pixel_count {
-        out.push_str(&format!("issue_pixels={cnt}\n"));
-    }
+
     out.into_bytes()
 }
 
@@ -336,7 +333,7 @@ fn decode_meta(bytes: &[u8]) -> Result<ProjectMeta, CoreError> {
     let mut height = 0u32;
     let mut saved_png_path = None;
     let mut edited = false;
-    let mut issue_pixel_count = None;
+
     for line in text.lines() {
         if let Some((k, v)) = line.split_once('=') {
             match k {
@@ -348,7 +345,7 @@ fn decode_meta(bytes: &[u8]) -> Result<ProjectMeta, CoreError> {
                 "height" => height = v.parse().unwrap_or(0),
                 "saved_png_path" if !v.is_empty() => saved_png_path = Some(parse_meta_path(v)),
                 "edited" => edited = v == "1" || v == "true",
-                "issue_pixels" => issue_pixel_count = v.parse().ok(),
+
                 _ => {}
             }
         }
@@ -365,7 +362,7 @@ fn decode_meta(bytes: &[u8]) -> Result<ProjectMeta, CoreError> {
         height,
         saved_png_path,
         edited,
-        issue_pixel_count,
+
     })
 }
 
@@ -495,85 +492,7 @@ pub fn read_project_meta(path: &Path) -> Result<ProjectMeta, CoreError> {
     decode_meta(&meta_bytes)
 }
 
-pub fn compute_project_issue_pixels(path: &Path) -> Result<usize, CoreError> {
-    let mut file = fs::File::open(path)?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).map_err(|_| {
-        CoreError::InvalidInput(format!("无效的轻量化工程文件头: {}", path.display()))
-    })?;
-    if &magic != MRP_MAGIC {
-        return Err(CoreError::InvalidInput(format!(
-            "无效的轻量化工程文件头: {}",
-            path.display()
-        )));
-    }
-    let total_len = file.metadata().ok().map(|m| m.len());
-    let rem = total_len.and_then(|t| file.stream_position().ok().map(|p| t.saturating_sub(p)));
-    let meta_bytes = read_chunk_bounded(&mut file, rem)?;
-    let meta = decode_meta(&meta_bytes)?;
-    if let Some(cnt) = meta.issue_pixel_count {
-        return Ok(cnt);
-    }
 
-    let rem = file.metadata().ok().map(|m| m.len()).and_then(|t| file.stream_position().ok().map(|p| t.saturating_sub(p)));
-    let mask_bytes = read_chunk_bounded(&mut file, rem)?;
-    let rem = file.metadata().ok().map(|m| m.len()).and_then(|t| file.stream_position().ok().map(|p| t.saturating_sub(p)));
-    let review_bytes = read_chunk_bounded(&mut file, rem)?;
-    let rem = file.metadata().ok().map(|m| m.len()).and_then(|t| file.stream_position().ok().map(|p| t.saturating_sub(p)));
-    let top_bytes = read_chunk_bounded(&mut file, rem)?;
-    if review_bytes.is_empty() {
-        return Ok(0);
-    }
-
-
-
-
-
-    let raw_ref = PageRef {
-        path: meta.raw_path.clone(),
-        region: meta.raw_region,
-        display_name: String::new(),
-        source_root_id: String::new(),
-        relative_path: PathBuf::new(),
-        content_fingerprint: None,
-    };
-    let ((base_res, top_res), (mask_res, review_res)) = rayon::join(
-        || rayon::join(|| load_page_rgb(&raw_ref), || decode_rgb_png(&top_bytes)),
-        || {
-            rayon::join(
-                || decode_gray_png(&mask_bytes),
-                || {
-                    if review_bytes.is_empty() {
-                        Ok(None)
-                    } else {
-                        decode_gray_png(&review_bytes).map(Some)
-                    }
-                },
-            )
-        },
-    );
-    let base = base_res?;
-    let top = top_res?;
-    let mask = mask_res?;
-    let review_text = review_res?;
-    if base.dimensions() != (meta.width, meta.height)
-        || top.dimensions() != (meta.width, meta.height)
-        || mask.dimensions() != (meta.width, meta.height)
-        || review_text
-            .as_ref()
-            .is_none_or(|rt| rt.dimensions() != (meta.width, meta.height))
-    {
-        return Err(CoreError::InvalidInput(
-            "轻量化工程与底图尺寸不一致（原图可能已被替换）".to_string(),
-        ));
-    }
-
-    let Some(review_text) = review_text else {
-        return Ok(0);
-    };
-    let issue_mask = crate::overlay_quality::audit_issue_mask(&base, &top, &mask, &review_text);
-    Ok(issue_mask.as_raw().iter().filter(|&&v| v > 0).count())
-}
 
 pub fn load_lightweight_project_layers(path: &Path) -> Result<LoadedProjectLayers, CoreError> {
     let t0 = std::time::Instant::now();
@@ -744,7 +663,7 @@ mod tests {
             height: 24,
             saved_png_path: Some(tmp.join("remake_output").join("page_001.png")),
             edited: true,
-            issue_pixel_count: None,
+
         };
         save_lightweight_project(&mrp_path, &meta, &top, &mask, Some(&review)).unwrap();
         let loaded = load_lightweight_project(&mrp_path).unwrap();
@@ -759,68 +678,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    #[test]
-    fn issue_pixel_count_roundtrip_and_legacy_compat() {
-        let tmp = std::env::temp_dir().join(format!(
-            "mrp_issue_test_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&tmp).unwrap();
-        let raw_path = tmp.join("page_002.png");
-        let base = RgbImage::from_pixel(32, 24, Rgb([240, 240, 240]));
-        base.save(&raw_path).unwrap();
 
-        let top = RgbImage::from_pixel(32, 24, Rgb([20, 20, 20]));
-        let mask = GrayImage::from_pixel(32, 24, Luma([0]));
-        let review = GrayImage::from_pixel(32, 24, Luma([255]));
-
-        let mrp_with_count = tmp.join("with_count.mrp");
-        let meta = ProjectMeta {
-            version: 1,
-            raw_path: raw_path.clone(),
-            raw_region: CropRegion::Full,
-            top_path: None,
-            width: 32,
-            height: 24,
-            saved_png_path: None,
-            edited: false,
-            issue_pixel_count: Some(42),
-        };
-        save_lightweight_project(&mrp_with_count, &meta, &top, &mask, Some(&review)).unwrap();
-        let read_meta = read_project_meta(&mrp_with_count).unwrap();
-        assert_eq!(read_meta, meta);
-        assert_eq!(read_meta.issue_pixel_count, Some(42));
-        assert_eq!(compute_project_issue_pixels(&mrp_with_count).unwrap(), 42);
-
-        let legacy_bytes = format!(
-            "version=1\nraw_path={}\nraw_region=full\nwidth=32\nheight=24\nedited=0\n",
-            raw_path.display()
-        );
-        let decoded_legacy = decode_meta(legacy_bytes.as_bytes()).unwrap();
-        assert_eq!(decoded_legacy.issue_pixel_count, None);
-
-        let mrp_legacy = tmp.join("legacy.mrp");
-        let legacy_meta = ProjectMeta {
-            issue_pixel_count: None,
-            ..meta
-        };
-        save_lightweight_project(&mrp_legacy, &legacy_meta, &top, &mask, Some(&review)).unwrap();
-        assert_eq!(
-            read_project_meta(&mrp_legacy).unwrap().issue_pixel_count,
-            None
-        );
-        let expected = crate::overlay_quality::audit_issue_mask(&base, &top, &mask, &review)
-            .as_raw()
-            .iter()
-            .filter(|&&v| v > 0)
-            .count();
-        assert_eq!(compute_project_issue_pixels(&mrp_legacy).unwrap(), expected);
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
 
     #[test]
     fn project_and_output_paths_live_under_remake_workspace() {
@@ -1005,7 +863,7 @@ mod tests {
             height: 16,
             saved_png_path: None,
             edited: false,
-            issue_pixel_count: None,
+
         };
         let mrp_path = tmp.join("bad_review.mrp");
         assert!(save_lightweight_project(&mrp_path, &meta, &top, &mask, Some(&bad_review)).is_err());

@@ -31,7 +31,7 @@ use manga_core::matcher::{
 use manga_core::ports::OutputPlan;
 use manga_core::ports::{FeatureExtractor, RunContext};
 use manga_core::project::{
-    compute_project_issue_pixels, load_lightweight_project_layers, load_match_state,
+    load_lightweight_project_layers, load_match_state,
     output_png_path_for_page, project_path_for_page, resolve_existing_project_path,
     save_lightweight_project, save_match_state, PersistedExcludedKey, PersistedMatchEntry,
     PersistedMatchState, ProjectMeta,
@@ -144,7 +144,6 @@ pub(super) struct EditorSaveRequest {
     pub(super) save_seq: u64,
     pub(super) match_epoch: u64,
     pub(super) row_idx: usize,
-    pub(super) recompute_issue_pixels: bool,
     pub(super) png_path: PathBuf,
     pub(super) mrp_path: PathBuf,
     pub(super) meta: ProjectMeta,
@@ -209,7 +208,6 @@ pub enum WorkerEvent {
         outcome: PageOutcome,
         reports: Vec<StageReport>,
         mrp_saved: bool,
-        issue_pixel_count: Option<usize>,
     },
     BatchCancelled {
         job_id: u64,
@@ -238,20 +236,14 @@ pub enum WorkerEvent {
         row_idx: usize,
         png_path: PathBuf,
         mrp_path: PathBuf,
-        issue_pixel_count: usize,
         result: Result<(), String>,
     },
     EditorRemakePageFinished {
         gen: u64,
         row_idx: usize,
         png_path: PathBuf,
-        issue_pixel_count: usize,
         data: Option<PreviewData>,
         result: Result<(), String>,
-    },
-    EditorAnomaliesScanned {
-        scan_seq: u64,
-        counts: BTreeMap<usize, usize>,
     },
     EditorQueueLoaded {
         load_seq: u64,
@@ -335,7 +327,6 @@ pub struct AppState {
     pub sort_locked: bool,
     pub sort_desc: bool,
     pub sort_menu_open: bool,
-    pub editor_sort_anomalies: bool,
     pub editor_sort_desc: bool,
     pub editor_sort_menu_open: bool,
     pub large_pairs: bool,
@@ -375,7 +366,6 @@ pub struct AppState {
     pub preview_loading: bool,
     pub preview_owns_running: bool,
     pub show_mask_overlay: bool,
-    pub show_issue_overlay: bool,
     pub editor_stage_layer: EditorStageLayer,
     pub editor_left_show_top: bool,
     pub editor_view_mode: EditorViewMode,
@@ -397,9 +387,6 @@ pub struct AppState {
     pub hovered_setting_id: Option<&'static str>,
     pub editor_saved_rows: HashSet<usize>,
     pub editor_last_saved_path: Option<PathBuf>,
-    pub editor_issue_pixels: BTreeMap<usize, usize>,
-    pub editor_anomaly_scanning: bool,
-    editor_anomaly_scan_seq: u64,
     pub editor_queue_loading: bool,
     editor_queue_load_seq: u64,
     pub editor_save_in_flight: usize,
@@ -433,7 +420,6 @@ impl AppState {
             sort_locked: false,
             sort_desc: false,
             sort_menu_open: false,
-            editor_sort_anomalies: false,
             editor_sort_desc: false,
             editor_sort_menu_open: false,
             large_pairs: false,
@@ -473,7 +459,6 @@ impl AppState {
             preview_loading: false,
             preview_owns_running: false,
             show_mask_overlay: false,
-            show_issue_overlay: false,
             editor_stage_layer: EditorStageLayer::Output,
             editor_left_show_top: false,
             editor_view_mode: EditorViewMode::SideBySide,
@@ -495,9 +480,6 @@ impl AppState {
             hovered_setting_id: None,
             editor_saved_rows: HashSet::new(),
             editor_last_saved_path: None,
-            editor_issue_pixels: BTreeMap::new(),
-            editor_anomaly_scanning: false,
-            editor_anomaly_scan_seq: 0,
             editor_queue_loading: false,
             editor_queue_load_seq: 0,
             editor_save_in_flight: 0,
@@ -643,9 +625,6 @@ impl AppState {
                 self.runtime.pending_drop_images.push(img);
             }
             if let Some(img) = editor.mask_image {
-                self.runtime.pending_drop_images.push(img);
-            }
-            if let Some(img) = editor.issue_image {
                 self.runtime.pending_drop_images.push(img);
             }
             for tile in editor.stroke_tiles.into_iter().flatten() {

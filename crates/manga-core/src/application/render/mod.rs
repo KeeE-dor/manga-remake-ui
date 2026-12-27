@@ -107,16 +107,6 @@ pub fn blend_soft_alpha_exact(base: &RgbImage, top: &RgbImage, mask: &GrayImage)
     crate::blend::blend_soft_alpha_opt(base, top, Some(mask))
 }
 
-pub(super) fn append_detail(target: &mut Option<String>, item: &str) {
-    match target.as_mut() {
-        Some(d) if !d.is_empty() => {
-            d.push_str("; ");
-            d.push_str(item);
-        }
-        _ => *target = Some(item.to_string()),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn blend_stage(
     base: &RgbImage,
@@ -252,15 +242,10 @@ impl<'a> RenderEngine<'a> {
         )?;
         reports.push(segmented.report);
 
-        // c) Mask post-processing and quality audit stage
+        // c) Mask post-processing stage
         let final_mask = mask_post::postprocess_mask_stage(
-            base,
-            &segmented.processed_top,
             segmented.raw_mask_opt,
-            segmented.review_text.as_ref(),
             effective_mask_mode,
-            config,
-            &mut reports,
         );
 
         // d) Blending stage -> flattened (processed_top remains untouched in PageLayers.top)

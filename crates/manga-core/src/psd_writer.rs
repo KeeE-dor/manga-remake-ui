@@ -409,15 +409,14 @@ pub fn write_layered_psd_with_preview(
     write_psd_file(path, w, h, &layer_info_buf, &comp_planes)
 }
 
-/// Writes a 5-layer review PSD (Version 1, 8-bit RGB, Big-Endian) ordered bottom-to-top:
+/// Writes a 4-layer review PSD (Version 1, 8-bit RGB, Big-Endian) ordered bottom-to-top:
 /// 0. `高清原图` (visible, `opacity = 255`, full HD original RGB)
 /// 1. `汉化覆盖蒙版` (visible, `opacity = 0`, mask replicated to R/G/B + editable `-2` mask channel)
 /// 2. `汉化覆盖层` (visible, `opacity = 255`, full aligned translated RGB + editable `-2` mask channel)
 /// 3. `检测参考` (hidden, `flags = 0x02`, `opacity = 255`, blue RGBA with `-1` alpha = `reference`)
-/// 4. `异常标记` (hidden, `flags = 0x02`, `opacity = 255`, red RGBA with `-1` alpha = `issues`)
 ///
 /// The composite preview image data is written directly from `preview` without
-/// blending the hidden overlay layers.
+/// blending the hidden overlay layer.
 pub fn write_review_psd(
     path: &Path,
     bg: &RgbImage,
@@ -425,7 +424,6 @@ pub fn write_review_psd(
     mask: &GrayImage,
     preview: &RgbImage,
     reference: &GrayImage,
-    issues: &GrayImage,
 ) -> Result<(), CoreError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -448,7 +446,6 @@ pub fn write_review_psd(
     let mask_resized = resize_gray_if_needed(mask, w, h);
     let preview_resized = resize_rgb_if_needed(preview, w, h);
     let reference_resized = resize_gray_if_needed(reference, w, h);
-    let issues_resized = resize_gray_if_needed(issues, w, h);
 
     let bg_planes = extract_rgb_planes(bg);
     let top_planes = extract_rgb_planes(&top_resized);
@@ -458,20 +455,18 @@ pub fn write_review_psd(
     let full_plane = vec![255u8; plane_len];
 
     let mut layer_info_buf = Vec::new();
-    let layer_count: i16 = 5;
+    let layer_count: i16 = 4;
     layer_info_buf.extend_from_slice(&layer_count.to_be_bytes());
 
     let bg_rec = build_layer_record_with_opacity("OriginalHD", "高清原图", w, h, true, 255, false, false)?;
     let mask_rec = build_layer_record_with_opacity("OverlayMask", "汉化覆盖蒙版", w, h, true, 0, false, true)?;
     let top_rec = build_layer_record_with_opacity("TranslatedOverlay", "汉化覆盖层", w, h, true, 255, false, true)?;
     let ref_rec = build_layer_record_with_opacity("DetectionRef", "检测参考", w, h, false, 255, true, false)?;
-    let issues_rec = build_layer_record_with_opacity("ReviewIssues", "异常标记", w, h, false, 255, true, false)?;
 
     layer_info_buf.extend_from_slice(&bg_rec);
     layer_info_buf.extend_from_slice(&mask_rec);
     layer_info_buf.extend_from_slice(&top_rec);
     layer_info_buf.extend_from_slice(&ref_rec);
-    layer_info_buf.extend_from_slice(&issues_rec);
 
     // Layer 0: 高清原图 (R, G, B)
     for plane in &bg_planes {
@@ -494,12 +489,6 @@ pub fn write_review_psd(
     write_channel_raw(&mut layer_info_buf, &zero_plane)?;
     write_channel_raw(&mut layer_info_buf, &zero_plane)?;
     write_channel_raw(&mut layer_info_buf, &full_plane)?;
-
-    // Layer 4: 异常标记 (-1 alpha, R=255, G=0, B=0, hidden)
-    write_channel_raw(&mut layer_info_buf, issues_resized.as_raw())?;
-    write_channel_raw(&mut layer_info_buf, &full_plane)?;
-    write_channel_raw(&mut layer_info_buf, &zero_plane)?;
-    write_channel_raw(&mut layer_info_buf, &zero_plane)?;
 
     // Pad layer_info to even (2-byte) boundary
     if layer_info_buf.len() % 2 != 0 {
@@ -1083,14 +1072,7 @@ mod tests {
             }
         }
 
-        let mut issues = GrayImage::new(w, h);
-        for y in 4..11 {
-            for x in 6..15 {
-                issues.put_pixel(x, y, image::Luma([200]));
-            }
-        }
-
-        write_review_psd(&psd_path, &bg, &top, &mask, &preview, &reference, &issues)
+        write_review_psd(&psd_path, &bg, &top, &mask, &preview, &reference)
             .expect("write review psd");
         let bytes = fs::read(&psd_path).expect("read review psd");
         let info = inspect_psd_bytes(&bytes).expect("inspect review psd");
@@ -1100,8 +1082,8 @@ mod tests {
         assert_eq!((info.width, info.height), (w, h));
         assert_eq!(info.depth, 8);
         assert_eq!(info.color_mode, 3);
-        assert_eq!(info.layer_count, 5);
-        assert_eq!(info.layers.len(), 5);
+        assert_eq!(info.layer_count, 4);
+        assert_eq!(info.layers.len(), 4);
         assert_eq!(info.layer_info_len % 2, 0);
         assert_eq!(
             info.layer_and_mask_len,
@@ -1115,7 +1097,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["高清原图", "汉化覆盖蒙版", "汉化覆盖层", "检测参考", "异常标记"]
+            vec!["高清原图", "汉化覆盖蒙版", "汉化覆盖层", "检测参考"]
         );
 
         // Layer 0: 高清原图 (visible, opacity=255)
@@ -1170,26 +1152,13 @@ mod tests {
             RgbImage::from_pixel(w, h, Rgb([0, 0, 255]))
         );
 
-        // Layer 4: 异常标记 (hidden, red RGBA)
-        assert_eq!(info.layers[4].ascii_name, "ReviewIssues");
-        assert!(!info.layers[4].visible);
-        assert_eq!(info.layers[4].opacity, 255);
-        assert_eq!(info.layers[4].flags, 0x02);
-        assert_eq!(info.layers[4].channel_ids, vec![-1, 0, 1, 2]);
-        assert!(!info.layers[4].has_mask_data);
-        assert_eq!(
-            info.layers[4].rgb_image,
-            RgbImage::from_pixel(w, h, Rgb([255, 0, 0]))
-        );
-
-        // Verify alpha (-1) planes match reference and issues exactly
+        // Verify alpha (-1) plane matches reference exactly
         let alphas = extract_layer_alpha_planes(&bytes).expect("extract alpha planes");
-        assert_eq!(alphas.len(), 5);
+        assert_eq!(alphas.len(), 4);
         assert!(alphas[0].is_none());
         assert!(alphas[1].is_none());
         assert!(alphas[2].is_none());
         assert_eq!(alphas[3].as_deref(), Some(reference.as_raw().as_slice()));
-        assert_eq!(alphas[4].as_deref(), Some(issues.as_raw().as_slice()));
 
         // Hiding 汉化覆盖层 (index 2) leaves only 高清原图 (opacity=255) and 汉化覆盖蒙版 (opacity=0)
         // so visible composite equals 100% 高清原图.

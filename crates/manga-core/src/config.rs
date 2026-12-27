@@ -60,14 +60,15 @@ pub struct RemakeConfig {
     pub tile_overlap: u32,
     pub roma_refine: bool,
     pub koharu_layout: bool,
-    #[serde(default)]
-    pub fill_anomaly_mask: bool,
+
+
     pub align_review_mae_threshold: f32,
     pub blend_mode: BlendMode,
     pub output_mode: OutputMode,
     pub output_format: OutputFormat,
     pub jpeg_quality: u8,
     pub rename_copy: bool,
+
     #[serde(default)]
     pub overwrite_existing_remake: bool,
 }
@@ -94,7 +95,7 @@ impl Default for RemakeConfig {
             tile_overlap: 128,
             roma_refine: true,
             koharu_layout: true,
-            fill_anomaly_mask: false,
+
             align_review_mae_threshold: 28.0,
             blend_mode: BlendMode::SoftAlpha,
             output_mode: OutputMode::DirectImage,

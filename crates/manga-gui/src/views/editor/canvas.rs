@@ -359,17 +359,6 @@ pub(super) fn render_editor_canvas(
                         .inset_0(),
                     );
                 }
-                if state.show_issue_overlay && top_alpha > 0.001 {
-                    if let Some(issue_ri) = editor.and_then(|ed| ed.issue_image.clone()) {
-                        stage = stage.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .opacity(top_alpha)
-                                .child(img(issue_ri).w_full().h_full()),
-                        );
-                    }
-                }
             }
         }
 

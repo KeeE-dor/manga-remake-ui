@@ -1,5 +1,4 @@
 use image::{GrayImage, Luma, RgbImage, RgbaImage};
-use manga_core::overlay_quality::audit_issue_mask;
 use manga_core::project::composite_direct_overlay;
 use manga_core::split::PageRef;
 use std::sync::Arc;
@@ -112,9 +111,6 @@ pub struct EditorSession {
     display_opacity_pct: u8,
     tile_settle_deadline: Option<Instant>,
     last_image_flush: Option<Instant>,
-    pub issue_image: Option<Arc<gpui::RenderImage>>,
-    pub issue_pixel_count: usize,
-    pub issue_overlay_dirty: bool,
     pub undo_stack: Vec<MaskUndoPatch>,
     stroke_baseline: Option<Vec<u8>>,
     stroke_bbox: Option<(u32, u32, u32, u32)>,
@@ -181,7 +177,6 @@ impl EditorSession {
 
         let out_image = bgra_to_render_image(w, h, out_bgra.clone());
 
-        let issue_pixel_count = count_issue_pixels(&base, &top, &mask, review_text.as_ref());
         let stroke_tile_cols = w.div_ceil(STROKE_TILE_SIZE);
         let stroke_tile_rows = h.div_ceil(STROKE_TILE_SIZE);
         let tile_count = (stroke_tile_cols as usize) * (stroke_tile_rows as usize);
@@ -210,9 +205,6 @@ impl EditorSession {
             display_opacity_pct: 100,
             tile_settle_deadline: None,
             last_image_flush: None,
-            issue_image: None,
-            issue_pixel_count,
-            issue_overlay_dirty: false,
             undo_stack: Vec::new(),
             stroke_baseline: None,
             stroke_bbox: None,
@@ -541,15 +533,11 @@ impl EditorSession {
         true
     }
 
-    pub fn end_stroke(
-        &mut self,
-        sync_mask_overlay: bool,
-        sync_issue_overlay: bool,
-    ) -> Vec<Arc<gpui::RenderImage>> {
+    pub fn end_stroke(&mut self, sync_mask_overlay: bool) -> Vec<Arc<gpui::RenderImage>> {
         let mut dropped = Vec::new();
         if self.active_brush.take().is_some() {
             self.last_img_pos = None;
-            let had_changes = self.commit_stroke_patch();
+            let _ = self.commit_stroke_patch();
             dropped.extend(self.flush_dirty_stroke_tiles(sync_mask_overlay));
             let live_tiles = self.stroke_tiles.iter().filter(|s| s.is_some()).count();
             if live_tiles >= MAX_LIVE_STROKE_TILES {
@@ -557,25 +545,12 @@ impl EditorSession {
             } else if self.has_stroke_tiles() {
                 self.tile_settle_deadline = Some(Instant::now() + TILE_SETTLE_DELAY);
             }
-            if had_changes {
-                if sync_issue_overlay {
-                    if let Some(old_issue) = self.refresh_issue_overlay() {
-                        dropped.push(old_issue);
-                    }
-                } else {
-                    self.issue_overlay_dirty = true;
-                }
-            }
             self.dirty = self.mask.as_raw() != &self.saved_mask;
         }
         dropped
     }
 
-    pub fn undo(
-        &mut self,
-        sync_mask_overlay: bool,
-        sync_issue_overlay: bool,
-    ) -> (bool, Vec<Arc<gpui::RenderImage>>) {
+    pub fn undo(&mut self, sync_mask_overlay: bool) -> (bool, Vec<Arc<gpui::RenderImage>>) {
         if self.active_brush.is_some() {
             self.active_brush = None;
             self.last_img_pos = None;
@@ -626,42 +601,7 @@ impl EditorSession {
         self.stroke_baseline = None;
         self.stroke_bbox = None;
         self.dirty = self.mask.as_raw() != &self.saved_mask;
-        if sync_issue_overlay {
-            if let Some(old_issue) = self.refresh_issue_overlay() {
-                dropped.push(old_issue);
-            }
-        } else {
-            self.issue_overlay_dirty = true;
-        }
         (true, dropped)
-    }
-
-    pub fn refresh_issue_overlay(&mut self) -> Option<Arc<gpui::RenderImage>> {
-        let (img, cnt) = build_issue_overlay(
-            &self.base,
-            &self.top,
-            &self.mask,
-            self.review_text.as_ref(),
-        );
-        self.issue_pixel_count = cnt;
-        self.issue_overlay_dirty = false;
-        std::mem::replace(&mut self.issue_image, img)
-    }
-
-    pub fn sync_issue_overlay(&mut self) -> Option<Arc<gpui::RenderImage>> {
-        if self.issue_overlay_dirty
-            || (self.issue_image.is_none()
-                && self.review_text.is_some()
-                && self.issue_pixel_count > 0)
-        {
-            self.refresh_issue_overlay()
-        } else {
-            None
-        }
-    }
-
-    pub fn ensure_issue_overlay(&mut self) -> Option<Arc<gpui::RenderImage>> {
-        self.sync_issue_overlay()
     }
 
     pub fn compose_flattened_rgb(&self) -> RgbImage {
@@ -931,88 +871,6 @@ fn fill_full_bgra(
     }
 }
 
-fn count_issue_pixels(
-    base: &RgbImage,
-    top: &RgbImage,
-    mask: &GrayImage,
-    review_text: Option<&GrayImage>,
-) -> usize {
-    let Some(text) = review_text else {
-        return 0;
-    };
-    if text.dimensions() != base.dimensions() {
-        return 0;
-    }
-    audit_issue_mask(base, top, mask, text)
-        .as_raw()
-        .iter()
-        .filter(|&&v| v > 0)
-        .count()
-}
-
-fn build_issue_overlay(
-    base: &RgbImage,
-    top: &RgbImage,
-    mask: &GrayImage,
-    review_text: Option<&GrayImage>,
-) -> (Option<Arc<gpui::RenderImage>>, usize) {
-    let Some(text) = review_text else {
-        return (None, 0);
-    };
-    let (w, h) = base.dimensions();
-    if text.dimensions() != (w, h) {
-        return (None, 0);
-    }
-    let issue_mask = audit_issue_mask(base, top, mask, text);
-    let raw = issue_mask.as_raw();
-    let issue_pixels = raw.iter().filter(|&&v| v > 0).count();
-    if issue_pixels == 0 {
-        return (None, 0);
-    }
-    let w_i = w as i32;
-    let h_i = h as i32;
-    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-    for y in 0..h_i {
-        for x in 0..w_i {
-            let idx = (y as usize) * (w as usize) + (x as usize);
-            if raw[idx] > 0 {
-                let off = idx * 4;
-                rgba[off] = 255;
-                rgba[off + 1] = 45;
-                rgba[off + 2] = 45;
-                rgba[off + 3] = 195;
-            } else {
-                let mut near = false;
-                'halo: for dy in -2..=2 {
-                    let ny = y + dy;
-                    if ny < 0 || ny >= h_i {
-                        continue;
-                    }
-                    for dx in -2..=2 {
-                        let nx = x + dx;
-                        if nx < 0 || nx >= w_i {
-                            continue;
-                        }
-                        if raw[(ny as usize) * (w as usize) + (nx as usize)] > 0 {
-                            near = true;
-                            break 'halo;
-                        }
-                    }
-                }
-                if near {
-                    let off = idx * 4;
-                    rgba[off] = 255;
-                    rgba[off + 1] = 220;
-                    rgba[off + 2] = 0;
-                    rgba[off + 3] = 210;
-                }
-            }
-        }
-    }
-    let img = RgbaImage::from_raw(w, h, rgba).map(crate::thumbs::rgba_to_render_image);
-    (img, issue_pixels)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1064,7 +922,7 @@ mod tests {
         assert!(dropped_cont.is_empty());
         assert!(session.out_dirty);
 
-        let dropped_end = session.end_stroke(true, true);
+        let dropped_end = session.end_stroke(true);
         assert!(!dropped_end.is_empty());
         assert!(session.has_stroke_tiles());
         assert!(session.has_pending_tile_settle());
@@ -1091,7 +949,7 @@ mod tests {
         assert!(changed_restore);
         assert!(dropped_restore.is_empty());
         assert!(Arc::ptr_eq(&settled_out, session.out_image.as_ref().unwrap()));
-        let _ = session.end_stroke(true, true);
+        let _ = session.end_stroke(true);
         assert_eq!(session.mask.get_pixel(15, 10)[0], 0);
         assert_eq!(
             &session.out_bgra[(10 * 40 + 15) * 4..(10 * 40 + 15) * 4 + 3],
@@ -1118,18 +976,18 @@ mod tests {
             assert!(p == b || p == t);
         }
 
-        let (undone1, dropped_u1) = session.undo(true, true);
+        let (undone1, dropped_u1) = session.undo(true);
         assert!(undone1);
         assert!(!dropped_u1.is_empty());
         assert!(session.has_stroke_tiles());
         assert!(Arc::ptr_eq(&settled_out, session.out_image.as_ref().unwrap()));
         assert!(session.dirty);
         assert_eq!(session.mask.get_pixel(15, 10)[0], 255);
-        let (undone2, _) = session.undo(true, true);
+        let (undone2, _) = session.undo(true);
         assert!(undone2);
         assert!(!session.dirty);
         assert_eq!(session.mask.get_pixel(15, 10)[0], 0);
-        assert!(!session.undo(true, true).0);
+        assert!(!session.undo(true).0);
         let _ = session.settle_stroke_tiles(true);
         assert!(!session.has_stroke_tiles());
     }
@@ -1160,7 +1018,7 @@ mod tests {
             session.begin_stroke(BrushStrokeMode::RestoreBase, 50.0, 50.0, 4, 1.0, true);
         assert!(changed);
         assert!(dropped.is_empty());
-        let _ = session.end_stroke(true, false);
+        let _ = session.end_stroke(true);
         assert!(Arc::ptr_eq(&initial_out, session.out_image.as_ref().unwrap()));
 
         // Only tile (0, 0) should be populated; the other 8 tiles remain None.
@@ -1192,7 +1050,7 @@ mod tests {
         let (changed2, _) =
             session.begin_stroke(BrushStrokeMode::RestoreBase, 100.0, 100.0, 4, 1.0, true);
         assert!(changed2);
-        let _ = session.end_stroke(true, false);
+        let _ = session.end_stroke(true);
         assert!(session.has_stroke_tiles());
 
         let (_, _, bgra_half) = session.build_stroke_tile_bgra(0, 0, true, 50);
@@ -1231,42 +1089,39 @@ mod tests {
 
         // Two strokes then undo both back to initial state -> dirty == false.
         let _ = session.begin_stroke(BrushStrokeMode::RevealTop, 8.0, 8.0, 4, 1.0, false);
-        let _ = session.end_stroke(false, false);
+        let _ = session.end_stroke(false);
         assert!(session.dirty);
-        assert!(session.issue_overlay_dirty);
-        assert!(session.ensure_issue_overlay().is_none());
-        assert!(!session.issue_overlay_dirty);
 
         let _ = session.begin_stroke(BrushStrokeMode::RevealTop, 28.0, 28.0, 4, 1.0, false);
-        let _ = session.end_stroke(false, false);
+        let _ = session.end_stroke(false);
         assert!(session.dirty);
 
-        assert!(session.undo(false, false).0);
+        assert!(session.undo(false).0);
         assert!(session.dirty);
-        assert!(session.undo(false, false).0);
+        assert!(session.undo(false).0);
         assert!(!session.dirty);
 
         // Stroke -> mark_saved -> dirty == false -> another stroke -> dirty == true -> undo -> dirty == false.
         let _ = session.begin_stroke(BrushStrokeMode::RevealTop, 10.0, 10.0, 4, 1.0, false);
-        let _ = session.end_stroke(false, false);
+        let _ = session.end_stroke(false);
         assert!(session.dirty);
 
         session.mark_saved();
         assert!(!session.dirty);
 
         let _ = session.begin_stroke(BrushStrokeMode::RevealTop, 30.0, 30.0, 4, 1.0, false);
-        let _ = session.end_stroke(false, false);
+        let _ = session.end_stroke(false);
         assert!(session.dirty);
 
-        assert!(session.undo(false, false).0);
+        assert!(session.undo(false).0);
         assert!(!session.dirty);
 
         // Painting back to the exact saved mask clears dirty on end_stroke.
         let _ = session.begin_stroke(BrushStrokeMode::RevealTop, 30.0, 30.0, 4, 1.0, false);
-        let _ = session.end_stroke(false, false);
+        let _ = session.end_stroke(false);
         assert!(session.dirty);
         let _ = session.begin_stroke(BrushStrokeMode::RestoreBase, 30.0, 30.0, 4, 1.0, false);
-        let _ = session.end_stroke(false, false);
+        let _ = session.end_stroke(false);
         assert!(!session.dirty);
     }
 
@@ -1337,7 +1192,7 @@ mod tests {
         assert_ne!(session.mask, before);
 
         // Pressing Ctrl+Z while still holding the mouse button reverts the active stroke.
-        let (undone, _) = session.undo(false, false);
+        let (undone, _) = session.undo(false);
         assert!(undone);
         assert!(session.active_brush.is_none());
         assert_eq!(session.mask, before);

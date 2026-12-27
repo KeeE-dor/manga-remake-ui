@@ -282,8 +282,8 @@
     }
 
     #[test]
-    fn test_native_psd_exporter_five_layers_without_models() {
-        let dir = make_temp_dir("native_psd_5layers");
+    fn test_native_psd_exporter_four_layers_without_models() {
+        let dir = make_temp_dir("native_psd_4layers");
         let layers = make_sample_layers(); // review_text = None, mask = Some(...)
         let exporter = NativePsdExporter::new();
         let plan = OutputPlan {
@@ -296,10 +296,10 @@
         };
         let manifest = exporter
             .export(&layers, &plan, &RunContext::new())
-            .expect("NativePsdExporter must export 5-layer PSD without any model");
+            .expect("NativePsdExporter must export 4-layer PSD without any model");
         assert_eq!(manifest.written_files.len(), 1);
         let bytes = fs::read(&manifest.written_files[0]).expect("read psd");
-        let info = inspect_psd_bytes(&bytes).expect("inspect 5-layer psd");
+        let info = inspect_psd_bytes(&bytes).expect("inspect 4-layer psd");
 
         let names: Vec<&str> = info
             .layers
@@ -308,13 +308,12 @@
             .collect();
         assert_eq!(
             names,
-            vec!["高清原图", "汉化覆盖蒙版", "汉化覆盖层", "检测参考", "异常标记"]
+            vec!["高清原图", "汉化覆盖蒙版", "汉化覆盖层", "检测参考"]
         );
         assert!(info.layers[0].visible && info.layers[0].opacity == 255);
         assert!(info.layers[1].visible && info.layers[1].opacity == 0);
         assert!(info.layers[2].visible && info.layers[2].opacity == 255);
         assert!(!info.layers[3].visible && info.layers[3].flags == 0x02);
-        assert!(!info.layers[4].visible && info.layers[4].flags == 0x02);
 
         // Both -2 mask channels contain valid 0 and 255 values
         for idx in [1, 2] {

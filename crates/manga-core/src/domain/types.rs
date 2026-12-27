@@ -235,7 +235,9 @@ pub fn warning_requires_review(code: &str) -> bool {
             | WARN_ALIGN_FALLBACK
             | WARN_MASK_EMPTY
             | WARN_MASK_EXCESSIVE_DIFF
-    ) || code.starts_with("overlay.") || code.starts_with("对齐需复核")
+            | "overlay.no_layout"
+            | "overlay.poor_alignment"
+    ) || code.starts_with("对齐需复核")
         || code.starts_with("自动蒙版为空")
 }
 

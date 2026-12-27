@@ -747,12 +747,6 @@ pub fn handle_editor_key_down(
             app.state.editor_reset_view();
             cx.notify();
         }
-        "r" | "R" if !ctrl => {
-            if let Some(old) = app.state.editor_toggle_issue_overlay() {
-                let _ = win.drop_image(old);
-            }
-            cx.notify();
-        }
         "v" | "V" if !ctrl => {
             app.state.editor_cycle_stage_layer();
             cx.notify();

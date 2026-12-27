@@ -1031,7 +1031,6 @@ pub(super) fn handle_reused_page(
         export_ms = 0u128,
         mrp_ms = 0u128,
         elapsed_ms = 0u128,
-        issue_px = 0usize,
         "batch_page_done"
     );
     let _ = ctx.event_tx.send(WorkerEvent::BatchPageFinished {
@@ -1040,7 +1039,6 @@ pub(super) fn handle_reused_page(
         outcome,
         reports,
         mrp_saved,
-        issue_pixel_count: None,
     });
     let _ = ctx.event_tx.send(WorkerEvent::BatchProgress {
         job_id: ctx.job_id,
@@ -1100,7 +1098,6 @@ fn handle_render_failed(
         export_ms = 0u128,
         mrp_ms = 0u128,
         elapsed_ms,
-        issue_px = 0usize,
         fatal,
         error = %message,
         "batch_page_done"
@@ -1111,7 +1108,6 @@ fn handle_render_failed(
         outcome,
         reports: Vec::new(),
         mrp_saved: false,
-        issue_pixel_count: None,
     });
     if fatal {
         let _ = ctx.event_tx.send(WorkerEvent::JobError {
@@ -1140,7 +1136,7 @@ fn save_lightweight_mrp(
     relative_path: &Path,
     layers: &manga_core::domain::PageLayers,
     output_path: &Path,
-) -> (bool, Option<usize>, Option<String>) {
+) -> (bool, Option<String>) {
     let raw_ref = PageRef {
         path: page_plan.raw.path.clone(),
         region: page_plan.raw.region,
@@ -1155,21 +1151,6 @@ fn save_lightweight_mrp(
         .mask
         .clone()
         .unwrap_or_else(|| GrayImage::from_pixel(w, h, Luma([0])));
-    let issue_pixel_count = if let Some(ref text) = layers.review_text {
-        if text.dimensions() == (w, h) {
-            let issue_mask = manga_core::overlay_quality::audit_issue_mask(
-                &layers.base,
-                &layers.top,
-                &mask_for_mrp,
-                text,
-            );
-            Some(issue_mask.as_raw().iter().filter(|&&v| v > 0).count())
-        } else {
-            Some(0)
-        }
-    } else {
-        Some(0)
-    };
     let meta = ProjectMeta {
         version: 1,
         raw_path: page_plan.raw.path.clone(),
@@ -1179,7 +1160,6 @@ fn save_lightweight_mrp(
         height: h,
         saved_png_path: Some(output_path.to_path_buf()),
         edited: false,
-        issue_pixel_count,
     };
     match save_lightweight_project(
         &mrp_path,
@@ -1188,8 +1168,8 @@ fn save_lightweight_mrp(
         &mask_for_mrp,
         layers.review_text.as_ref(),
     ) {
-        Ok(()) => (true, issue_pixel_count, None),
-        Err(err) => (false, None, Some(format!("轻量工程保存失败: {err}"))),
+        Ok(()) => (true, None),
+        Err(err) => (false, Some(format!("轻量工程保存失败: {err}"))),
     }
 }
 
@@ -1253,11 +1233,10 @@ fn handle_rendered_page(
     match export_res {
         Ok((output_path, files)) => {
             let mut mrp_saved = false;
-            let mut saved_issue_pixel_count = None;
             let mut mrp_ms = 0u128;
             if matches!(ctx.cfg.output_mode, OutputMode::DirectImage) {
                 let mrp_start = Instant::now();
-                let (saved, issue_px, mrp_warn) = save_lightweight_mrp(
+                let (saved, mrp_warn) = save_lightweight_mrp(
                     &ctx.cfg.match_to_dir,
                     &page_plan,
                     &target.relative_path,
@@ -1266,7 +1245,6 @@ fn handle_rendered_page(
                 );
                 mrp_ms = mrp_start.elapsed().as_millis();
                 mrp_saved = saved;
-                saved_issue_pixel_count = issue_px;
                 if let Some(mrp_warn) = mrp_warn {
                     warning = match warning {
                         Some(existing) => Some(format!("{existing}; {mrp_warn}")),
@@ -1328,7 +1306,6 @@ fn handle_rendered_page(
                 export_ms,
                 mrp_ms,
                 elapsed_ms,
-                issue_px = saved_issue_pixel_count.unwrap_or(0),
                 "batch_page_done"
             );
             let _ = ctx.event_tx.send(WorkerEvent::BatchPageFinished {
@@ -1337,7 +1314,6 @@ fn handle_rendered_page(
                 outcome,
                 reports: layers.reports,
                 mrp_saved,
-                issue_pixel_count: saved_issue_pixel_count,
             });
             let _ = ctx.event_tx.send(WorkerEvent::BatchProgress {
                 job_id: ctx.job_id,
@@ -1386,7 +1362,6 @@ fn handle_rendered_page(
                 export_ms,
                 mrp_ms = 0u128,
                 elapsed_ms,
-                issue_px = 0usize,
                 error = %e,
                 "batch_page_done"
             );
@@ -1396,7 +1371,6 @@ fn handle_rendered_page(
                 outcome,
                 reports: layers.reports,
                 mrp_saved: false,
-                issue_pixel_count: None,
             });
             let _ = ctx.event_tx.send(WorkerEvent::BatchProgress {
                 job_id: ctx.job_id,

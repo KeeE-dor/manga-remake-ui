@@ -825,11 +825,9 @@ impl AppState {
                     } else if w == WARN_ALIGN_NEEDS_REVIEW || w.starts_with("对齐需复核") {
                         push_unique("对齐需复核".to_string());
                     } else if w.starts_with("overlay.") {
-                        push_unique(match w.as_str(){
-                            "overlay.source_left"=>"可能仍有原文字迹",
-                            "overlay.translation_missing"=>"可能漏贴译文",
-                            "overlay.no_layout"=>"版面检测为空",
-                            _=>"局部对齐不可靠，请核对覆盖区域",
+                        push_unique(match w.as_str() {
+                            "overlay.no_layout" => "版面检测为空",
+                            _ => "局部对齐不可靠，请核对覆盖区域",
                         }.to_string());
                     } else if warning_requires_review(w) {
                         push_unique(w.clone());
