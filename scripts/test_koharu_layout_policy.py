@@ -959,5 +959,133 @@ class CheckDependenciesTests(unittest.TestCase):
         self.assertIn("No module named 'cv2'", stderr_text)
 
 
+class MpsFallbackAndRoMaDtypeTests(unittest.TestCase):
+    def setUp(self):
+        self._orig_roma_device = kl._ROMA_DEVICE
+        kl._ROMA_DEVICE = 'cpu'
+
+    def tearDown(self):
+        kl._ROMA_DEVICE = self._orig_roma_device
+
+    def test_refine_mps_fallback_on_runtime_and_type_errors(self):
+        class _MpsFailRoMa(_FakeRoMa):
+            def __init__(self, exc):
+                super().__init__(fail_first_oom=False)
+                self._exc = exc
+
+            def match(self, base, top):
+                if self.match_calls == 0:
+                    self.match_calls += 1
+                    raise self._exc
+                return super().match(base, top)
+
+        for exc in (RuntimeError('generic kernel failure'), TypeError('unsupported bfloat16')):
+            detector = _FakeDetector(device='cpu')
+            detector._on_device = 'mps'
+            roma = _MpsFailRoMa(exc)
+            base = np.zeros((4, 4, 3), dtype=np.uint8)
+            stderr_buf = io.StringIO()
+            with mock.patch.object(kl, 'load_roma', return_value=roma), \
+                 mock.patch.object(kl, '_resolve_device', return_value='mps'), \
+                 mock.patch.object(kl, '_release_cuda'), \
+                 mock.patch.object(kl, '_set_roma_device') as set_dev, \
+                 mock.patch.object(kl, '_apply_roma_warp', side_effect=lambda b, *_a: b), \
+                 contextlib.redirect_stderr(stderr_buf):
+                out = kl.refine(base, base.copy(), [[], [], [], []], Path('.'), detector=detector)
+            self.assertEqual(out.shape, base.shape)
+            self.assertEqual(roma.match_calls, 2)
+            self.assertIn('@KHL_LOG', stderr_buf.getvalue())
+            self.assertIn('roma_oom_downgrade', stderr_buf.getvalue())
+            self.assertIn('cpu', detector.moves)
+            set_dev.assert_any_call('cpu')
+
+    def test_detector_detect_mps_fallback_to_cpu(self):
+        class _FakeInputTensor:
+            def __init__(self, device='cpu'):
+                self.device = device
+
+            def to(self, dev):
+                return _FakeInputTensor(str(dev))
+
+            def float(self):
+                return self
+
+            def new_tensor(self, _val):
+                return self
+
+            def __sub__(self, _other):
+                return self
+
+            def __truediv__(self, _other):
+                return self
+
+            def permute(self, *_dims):
+                return self
+
+            def unsqueeze(self, _dim):
+                return self
+
+        class _FakeNet:
+            def __init__(self):
+                self.calls = 0
+                self.moved = []
+
+            def to(self, dev):
+                self.moved.append(str(dev))
+                return self
+
+            def __call__(self, x):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError('metal backend error')
+                self.last_input_device = getattr(x, 'device', None)
+                return {'pred_logits': [np.zeros((1, 4))], 'pred_masks': [np.zeros((1, 4, 4))]}
+
+        det = object.__new__(kl.Detector)
+        det.device = 'mps'
+        det._on_device = 'mps'
+        det.net = _FakeNet()
+        det._prepare_canvas = lambda rgb: (np.zeros((8, 8, 3), dtype=np.uint8), rgb.shape[0], rgb.shape[1])
+        det._extract_kept_masks = lambda _logits, _masks: []
+        stderr_buf = io.StringIO()
+        with mock.patch.object(kl, '_release_cuda'), \
+             mock.patch.object(kl.torch, 'from_numpy', side_effect=lambda _arr: _FakeInputTensor()), \
+             contextlib.redirect_stderr(stderr_buf):
+            result = det.detect(np.zeros((8, 8, 3), dtype=np.uint8))
+        self.assertEqual(det.device, 'cpu')
+        self.assertEqual(det._on_device, 'cpu')
+        self.assertEqual(det.net.calls, 2)
+        self.assertEqual(det.net.last_input_device, 'cpu')
+        self.assertEqual(result, [[], [], [], []])
+        self.assertIn('detector_mps_fallback_cpu', stderr_buf.getvalue())
+
+    def test_romav2_wrap_model_keeps_fp32_on_non_cuda(self):
+        roma_src = str(_SCRIPTS_DIR / 'vision' / 'roma' / 'src')
+        added = roma_src not in sys.path
+        if added:
+            sys.path.insert(0, roma_src)
+        try:
+            import romav2.features as rf
+            import romav2.device as rd
+        finally:
+            if added and roma_src in sys.path:
+                sys.path.remove(roma_src)
+
+        for dev_str in ('cpu', 'mps'):
+            model = kl.torch.nn.Linear(2, 2)
+            with mock.patch.object(rf, 'device', kl.torch.device(dev_str)), \
+                 mock.patch.object(rd, 'device', kl.torch.device(dev_str)):
+                wrapped = rf.wrap_model(
+                    model,
+                    normalizer=lambda x: x,
+                    patch_size=1,
+                    enable_amp=True,
+                    frozen=True,
+                    normalize_feats=False,
+                    func=lambda x: [x],
+                )
+            self.assertEqual(wrapped.weight.dtype, kl.torch.float32)
+
+
 if __name__ == '__main__':
     unittest.main()

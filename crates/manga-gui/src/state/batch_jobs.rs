@@ -623,11 +623,11 @@ impl AppState {
                     .unwrap_or_else(|_| p.to_path_buf())
                     .to_string_lossy()
                     .into_owned();
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 {
                     s.to_ascii_lowercase()
                 }
-                #[cfg(not(windows))]
+                #[cfg(all(not(windows), not(target_os = "macos")))]
                 {
                     s
                 }

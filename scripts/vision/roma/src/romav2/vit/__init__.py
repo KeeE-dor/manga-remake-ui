@@ -164,6 +164,14 @@ class MatchTransformer(nn.Module):
             self.local_cls_norm = None
         # self.mask_token = nn.Parameter(torch.empty(1, dim, device=device))
         if use_rope:
+            rope_dtype = dtype_dict[pos_embed_rope_dtype]
+            if pos_embed_rope_dtype == "bf16":
+                target_device = torch.device(device) if device is not None else None
+                if target_device is None:
+                    from romav2.device import device as roma_device
+                    target_device = roma_device
+                if target_device.type != "cuda":
+                    rope_dtype = torch.float32
             self.rope_embed = RopePositionEmbedding(
                 dim,
                 num_heads=num_heads,
@@ -175,7 +183,7 @@ class MatchTransformer(nn.Module):
                 shift_coords=pos_embed_rope_shift_coords,
                 jitter_coords=pos_embed_rope_jitter_coords,
                 rescale_coords=pos_embed_rope_rescale_coords,
-                dtype=dtype_dict[pos_embed_rope_dtype],
+                dtype=rope_dtype,
             )
         else:
             self.rope_embed = None

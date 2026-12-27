@@ -233,7 +233,16 @@ class Detector:
         canvas, h, w = self._prepare_canvas(rgb)
         x = torch.from_numpy(canvas).to(self.device).float() / 255
         x = ((x - x.new_tensor([.485, .456, .406])) / x.new_tensor([.229, .224, .225])).permute(2, 0, 1).unsqueeze(0)
-        with (torch.autocast('cuda', dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()) if self.device == 'cuda' else contextlib.nullcontext()):
+        try:
+            with (torch.autocast('cuda', dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()) if self.device == 'cuda' else contextlib.nullcontext()):
+                out = self.net(x)
+        except (RuntimeError, TypeError, NotImplementedError) as _exc:
+            if self.device != 'mps':
+                raise
+            _log('warn', 'detector_mps_fallback_cpu', reason=str(_exc)[:200])
+            self.device = 'cpu'
+            self.move_to('cpu')
+            x = x.to('cpu')
             out = self.net(x)
         del x
         try:
@@ -1302,11 +1311,11 @@ def refine(base,top,raw,root,detector=None):
                 detector.move_to('cpu')
             _release_cuda()
             pred=_run_match()
-        except RuntimeError as _exc:
-            if target_device != 'mps' or ('out of memory' not in str(_exc).lower() and 'mps' not in str(_exc).lower()):
+        except (RuntimeError, TypeError, NotImplementedError) as _exc:
+            if target_device != 'mps':
                 raise
             _log('warn', 'roma_oom_downgrade', device='mps', reason=str(_exc)[:200])
-            if detector is not None and detector.device == 'mps':
+            if detector is not None and getattr(detector, '_on_device', detector.device) == 'mps':
                 detector.move_to('cpu')
             if model is not None:
                 model.to('cpu')

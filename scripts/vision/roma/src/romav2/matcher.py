@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import contextlib
 from dataclasses import dataclass
 from typing import Literal
 from romav2.geometry import get_normalized_grid
@@ -136,7 +137,7 @@ class Matcher(nn.Module):
         ).reshape(B, H_B, W_B, -1)
         pos_emb_grid = torch.cat((x_emb.sin(), x_emb.cos()), dim=-1)
 
-        with torch.autocast(device.type, torch.bfloat16, enabled=self.cfg.enable_amp):
+        with (torch.autocast("cuda", torch.bfloat16, enabled=self.cfg.enable_amp) if (self.cfg.enable_amp and device.type == "cuda") else contextlib.nullcontext()):
             assert self.mv_vit is not None
             f_mv_AB = self.mv_vit(torch.stack((f_A, f_B), dim=1))[
                 "x_norm_patchtokens"

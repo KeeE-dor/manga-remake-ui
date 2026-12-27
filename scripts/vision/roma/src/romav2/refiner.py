@@ -1,3 +1,4 @@
+import contextlib
 from functools import partial
 
 from torch.nn import functional as F
@@ -55,8 +56,8 @@ class Block(nn.Module):
         self.enable_amp = enable_amp
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        with torch.autocast(
-            device_type=device.type, enabled=self.enable_amp, dtype=torch.bfloat16
+        with (
+            torch.autocast(device_type="cuda", dtype=torch.bfloat16) if (self.enable_amp and device.type == "cuda") else contextlib.nullcontext()
         ):
             x = self.conv_depthwise(x)
             x = self.norm(x)

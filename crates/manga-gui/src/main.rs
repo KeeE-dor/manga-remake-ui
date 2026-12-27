@@ -17,14 +17,21 @@ fn default_log_dir() -> std::path::PathBuf {
 
 fn init_logging(is_cli: bool) -> Option<manga_core::logging::LogGuard> {
     let log_dir = default_log_dir();
-    let guard = manga_core::logging::init(manga_core::logging::LogConfig {
+    let guard = match manga_core::logging::init(manga_core::logging::LogConfig {
         log_dir: log_dir.clone(),
         level: manga_core::logging::LogLevel::Info,
         write_jsonl: true,
         mirror_stderr: cfg!(debug_assertions) || is_cli,
         ..Default::default()
-    })
-    .ok();
+    }) {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            if is_cli {
+                eprintln!("logging init failed: {err}");
+            }
+            None
+        }
+    };
     manga_core::logging::install_panic_hook();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -42,7 +49,9 @@ fn main() {
     let is_cli = std::env::args_os().any(|v| v == "--check-models");
     let _log_guard = init_logging(is_cli);
     if is_cli {
-        if let Err(e) = check_models(std::env::args_os().any(|v| v == "--directml")) {
+        if let Err(e) = check_models(
+            std::env::args_os().any(|v| v == "--directml" || v == "--coreml" || v == "--gpu"),
+        ) {
             tracing::error!(error = %e, "check_models_failed");
             manga_core::logging::flush_now();
             eprintln!("{e}");

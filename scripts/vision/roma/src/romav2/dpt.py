@@ -8,6 +8,7 @@
 # Inspired by https://github.com/DepthAnything/Depth-Anything-V2
 
 
+import contextlib
 from typing import List, Tuple, Union
 
 import torch
@@ -158,7 +159,7 @@ class DPTHead(nn.Module):
         Returns:
             Tensor or Tuple[Tensor, Tensor]: Feature maps or (predictions, confidence).
         """
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+        with (torch.autocast(device_type="cuda", dtype=torch.bfloat16) if device.type == "cuda" else contextlib.nullcontext()):
             assert not isinstance(aggregated_tokens_list_or_tokens, torch.Tensor), (
                 "aggregated_tokens_list_or_tokens should be a list of tensors"
             )
