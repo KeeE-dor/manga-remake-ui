@@ -1,10 +1,10 @@
 # manga-remake-ui (Rust) 发布说明与迁移指南
 
-版本阶段：v1.0.5（全局 GPU/CPU 开关 + 滚动条拖动手感与缩略图优先加载）  
-更新日期：2026-12-25  
+版本阶段：v1.1.0（始终强制便携独立分发 + 内置便携 Python 运行时 + 沙箱验收）  
+更新日期：2026-12-27  
 独立启动入口：Windows `manga-remake-ui.exe` / `start-rust.bat` · macOS `manga-remake-ui.app` · Linux `start.sh`
 
-## v1.0.6（待发布 · Unreleased）
+## v1.1.0（2026-12-27）
 
 - **核心稳定与模块化重构**：
   - 拆分融合逻辑至独立 `blend.rs`，引入 `scripts/models_manifest.json` 统一模型清单管理；
