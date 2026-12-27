@@ -1,0 +1,10 @@
+# Runtime dependencies for the portable Python inference environment.
+# torch / torchvision are installed separately by build_portable_python.ps1 from the
+# PyTorch wheel index selected by -Backend (cu130 / cu128 / cu126 / cpu).
+rfdetr>=1.7.0,<2
+safetensors>=0.8.0
+# OpenCV 5.x changes warpAffine boundary rounding; stay on verified 4.x for pixel-exact ROI masks.
+opencv-python-headless>=4.10.0,<5
+numpy>=2.0.0,<3
+einops>=0.8.0
+rich>=13.0.0

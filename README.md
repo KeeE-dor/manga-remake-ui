@@ -156,6 +156,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build_portable_python.ps1 -Back
 
 `-PythonBackend` 支持 `cu130`（默认，对齐已验证的 PyTorch CUDA 13.0）、`cu128`、`cu126` 与 `cpu`；旧 NVIDIA 驱动机器建议改用 `cu128` / `cu126` 或 `cpu`。脚本会将 MSVC App-Local CRT DLL 打入程序根目录、创建空的 `config/` 与 `logs/` 占位目录，并在剥离宿主机 `PATH`/`CONDA_*`/`PYTHON*` 且重定向 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE` 的沙箱中完成验收。
 
+> 网络较慢时可选用镜像加速：`build_portable_python.ps1` 支持 `-PythonInstallMirror <python-build-standalone 镜像>`、`-PyPiMirror <PyPI 镜像>` 与 `-TorchFindLinks <PyTorch wheel 平铺目录镜像>`（例如 `https://mirrors.aliyun.com/pytorch-wheels/cu130/`，使用 `--no-index --no-deps --find-links` 仅从该目录装 `torch` / `torchvision`，其余依赖仍由 PyPI 解析）。
+
 ## 目录结构
 
 ```text
