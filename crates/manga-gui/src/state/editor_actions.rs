@@ -26,8 +26,27 @@ impl AppState {
     }
 
     pub fn editor_editing_locked(&self) -> bool {
+        if self.preview_loading {
+            return true;
+        }
         self.editor_loaded_row().is_some_and(|row| {
             self.is_editor_row_remaking(row) || self.is_editor_row_queued_for_remake(row)
+        })
+    }
+
+    /// Short label explaining why the current editor canvas is read-only, if it is.
+    pub fn editor_lock_badge(&self) -> Option<&'static str> {
+        if self.preview_loading && self.editor_loaded_row().is_some() {
+            return Some("加载中 · 只读");
+        }
+        self.editor_loaded_row().and_then(|row| {
+            if self.is_editor_row_remaking(row) {
+                Some("重嵌中 · 只读")
+            } else if self.is_editor_row_queued_for_remake(row) {
+                Some("排队中 · 只读")
+            } else {
+                None
+            }
         })
     }
 
@@ -68,7 +87,6 @@ impl AppState {
             return false;
         }
         if self.editor_save_in_flight > 0 {
-            self.quit_failed_baseline = self.failed_pending_save_count();
             self.quit_intent = Some(QuitIntent::SaveThenQuit);
             self.status_message = "正在等待后台保存完成，随后自动退出...".into();
             tracing::info!(in_flight = self.editor_save_in_flight, "quit_waiting_for_saves");
@@ -98,14 +116,19 @@ impl AppState {
             }
             QuitIntent::SaveThenQuit => {
                 let dirty = self.has_unsaved_editor_edits();
-                let new_failures =
-                    self.failed_pending_save_count() > self.quit_failed_baseline;
-                if dirty || new_failures {
-                    if self.error_message.is_none() {
-                        self.error_message = Some("保存失败，已取消退出".into());
+                let failed = self.has_failed_save_snapshots();
+                if dirty || failed {
+                    if failed {
+                        let msg = "存在保存失败的页面，无法完成保存并退出；请选择「放弃修改并退出」或先处理失败页面".to_string();
+                        self.error_message = Some(msg.clone());
+                        self.status_message = msg;
+                    } else {
+                        if self.error_message.is_none() {
+                            self.error_message = Some("保存失败，已取消退出".into());
+                        }
+                        self.status_message = "保存失败，窗口保持打开，请处理后重试".into();
                     }
-                    self.status_message = "保存失败，窗口保持打开，请处理后重试".into();
-                    tracing::warn!(dirty, new_failures, "quit_aborted_save_failed");
+                    tracing::warn!(dirty, failed, "quit_aborted_save_failed");
                     false
                 } else {
                     self.quit_confirmed = true;
@@ -158,6 +181,13 @@ impl AppState {
             return;
         };
         if !self.has_unsaved_editor_edits() {
+            if matches!(prompt.action, PendingUnsavedAction::Quit)
+                && self.has_failed_save_snapshots()
+            {
+                let msg = "存在保存失败的页面，无法通过「保存并退出」关闭；请选择「放弃修改并退出」或先处理失败页面".to_string();
+                self.set_unsaved_prompt_error(msg);
+                return;
+            }
             self.unsaved_prompt = None;
             return;
         }
@@ -167,9 +197,12 @@ impl AppState {
                 let action_name = prompt.action.log_name();
                 match prompt.action {
                     PendingUnsavedAction::Quit => {
-                        self.quit_failed_baseline = self.failed_pending_save_count();
                         self.quit_intent = Some(QuitIntent::SaveThenQuit);
-                        self.status_message = "正在保存当前编辑，完成后自动退出...".into();
+                        self.status_message = if self.has_failed_save_snapshots() {
+                            "正在保存当前页；存在保存失败的页面，完成后不会自动退出".into()
+                        } else {
+                            "正在保存当前编辑，完成后自动退出...".into()
+                        };
                     }
                     PendingUnsavedAction::ChangeFolder { raw, folder } => {
                         self.pending_folder_switch = Some((raw, folder));
@@ -196,7 +229,6 @@ impl AppState {
         tracing::info!(action = prompt.action.log_name(), "unsaved_prompt_discarded");
         match prompt.action {
             PendingUnsavedAction::Quit => {
-                self.quit_failed_baseline = self.failed_pending_save_count();
                 self.quit_intent = Some(QuitIntent::DiscardThenQuit);
                 self.status_message = "正在放弃未保存修改并退出...".into();
             }
@@ -313,6 +345,7 @@ impl AppState {
     }
 
     pub(crate) fn clear_preview_loading_state(&mut self) {
+        self.editor_target_row = None;
         if self.preview_loading {
             self.preview_loading = false;
             if self.preview_owns_running && !self.batch_lifecycle.is_active() {
@@ -838,6 +871,7 @@ impl AppState {
         let seq = self.preview_seq;
         self.latest_preview_seq.store(seq, Ordering::Relaxed);
         self.preview_loading = true;
+        self.editor_target_row = Some(row_idx);
         if !batch_active && !other_job_running {
             self.run_state.is_running = true;
             self.preview_owns_running = true;
@@ -1422,6 +1456,9 @@ impl AppState {
                 Err("当前预览不支持编辑保存".to_string())
             };
         };
+        if self.preview_loading {
+            return Err("页面正在加载，请稍后再保存".to_string());
+        }
         if self.is_editor_row_remaking(row_idx) || self.is_editor_row_queued_for_remake(row_idx) {
             return Err("这一页正在重嵌或排队，完成后再保存".to_string());
         }
@@ -1594,6 +1631,17 @@ impl AppState {
             return;
         }
         if self.editor_loaded_row() == Some(target_row) {
+            // Clicking back on the page still shown cancels any in-flight switch to another page.
+            if self.preview_loading {
+                self.preview_seq = self.preview_seq.wrapping_add(1);
+                self.latest_preview_seq
+                    .store(self.preview_seq, Ordering::Relaxed);
+                self.clear_preview_loading_state();
+            }
+            self.selected_row = Some(target_row);
+            return;
+        }
+        if self.preview_loading && self.editor_target_row == Some(target_row) {
             self.selected_row = Some(target_row);
             return;
         }
@@ -1662,7 +1710,9 @@ impl AppState {
         if rows.is_empty() {
             return None;
         }
-        let active_row = self.editor_active_row();
+        // Rapid stepping keeps advancing from the page currently being requested, not the
+        // still-visible old canvas.
+        let active_row = self.editor_target_row.or_else(|| self.editor_active_row());
         let next_pos = match active_row.and_then(|r| rows.iter().position(|&x| x == r)) {
             Some(pos) => {
                 let target = pos.checked_add_signed(delta)?;

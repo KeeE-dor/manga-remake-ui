@@ -291,6 +291,7 @@ pub(super) fn render_editor_toolbar(
     let is_saving = loaded_row.is_some_and(|row| state.editor_row_is_saving(row));
     let save_failed = loaded_row.is_some_and(|row| state.editor_save_failed_rows.contains(&row));
     let editing_locked = state.editor_editing_locked();
+    let lock_badge = state.editor_lock_badge();
 
     // Continuous brush size slider (4..=120 px)
     let brush_ratio = ((state.editor_brush_radius.saturating_sub(MIN_BRUSH_RADIUS)) as f32
@@ -412,7 +413,7 @@ pub(super) fn render_editor_toolbar(
                                     .child("保存失败"),
                             )
                         })
-                        .when(editing_locked, |el| {
+                        .when_some(lock_badge, |el, lock_label| {
                             el.child(
                                 div()
                                     .px(px(6.0))
@@ -421,7 +422,7 @@ pub(super) fn render_editor_toolbar(
                                     .bg(rgb(pal.bg_panel))
                                     .text_xs()
                                     .text_color(rgb(pal.text_muted))
-                                    .child("重嵌中 · 只读"),
+                                    .child(lock_label),
                             )
                         })
                         .when_some(preview.warning.as_ref(), |el, w| {

@@ -640,6 +640,7 @@
             editor_remake_active_row: None,
             editor_remake_queue: std::collections::VecDeque::new(),
             editor_remake_gen: 0,
+            editor_target_row: None,
             batch_lifecycle: BatchLifecycleState::Idle,
             pause_flag: Arc::new(AtomicBool::new(false)),
             pause_notify: Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new())),
@@ -688,7 +689,6 @@
             editor_save_seq: 0,
             unsaved_prompt: None,
             quit_intent: None,
-            quit_failed_baseline: 0,
             quit_confirmed: false,
             pending_folder_switch: None,
             pending_folder_switch_failed_baseline: 0,
@@ -4379,5 +4379,192 @@
         assert!(!st.editor_save_failed_rows.contains(&0));
         let saved_png = st.editor_last_saved_path.clone().expect("saved png path");
         assert!(saved_png.is_file());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_editor_loading_lock_blocks_edits_allows_view_and_unlocks() {
+        let mut st = make_test_state();
+        st.match_items = vec![
+            guard_test_matched_item("01"),
+            guard_test_matched_item("02"),
+            guard_test_matched_item("03"),
+        ];
+        st.preview = Some(guard_test_preview(0, guard_test_page("raw", "01")));
+        st.preview_loading = true;
+        st.editor_target_row = Some(1);
+        st.selected_row = Some(1);
+
+        assert!(st.editor_editing_locked());
+        assert_eq!(st.editor_lock_badge(), Some("加载中 · 只读"));
+        assert!(!st.editor_begin_stroke(BrushStrokeMode::RevealTop, 2.0, 2.0).0);
+        assert!(!st.editor_undo().0);
+        let save_err = st.save_current_editor_page_async().unwrap_err();
+        assert!(save_err.contains("正在加载"));
+        assert!(!st.preview.as_ref().unwrap().editor.as_ref().unwrap().dirty);
+
+        // A remake finishing for the old page must not hijack an in-flight page switch.
+        let mut remade = guard_test_preview(0, guard_test_page("raw", "01"));
+        remade.title = "remade".to_string();
+        let _ = st.runtime.event_tx.send(WorkerEvent::EditorRemakePageFinished {
+            gen: st.editor_remake_gen,
+            row_idx: 0,
+            png_path: PathBuf::from("01.png"),
+            data: Some(remade),
+            result: Ok(()),
+        });
+        assert!(st.poll_channels());
+        assert_eq!(st.preview.as_ref().unwrap().title, "test");
+        assert!(st.preview_loading);
+        assert_eq!(st.editor_target_row, Some(1));
+
+        // Zoom/pan remain available while the old canvas is locked.
+        let old_zoom = st.editor_zoom;
+        st.editor_zoom_by(1.25);
+        assert!(st.editor_zoom > old_zoom);
+        st.editor_pan = (12.0, -8.0);
+
+        // Switching to another page is still allowed and records a new target.
+        st.runtime.capabilities = CapabilityRegistry::default();
+        let (worker_tx, worker_rx) = flume::unbounded();
+        st.runtime.editor_worker_tx = Some(worker_tx);
+        let cfg_v2 = ConfigV2::from_legacy(&st.config);
+        st.runtime.editor_worker_cfg_key = Some(format!("{cfg_v2:?}:{}", st.blank_patch()));
+        for row in 0..3 {
+            st.editor_saved_rows.insert(row);
+        }
+        st.editor_navigate_to(2, true);
+        assert_eq!(st.selected_row, Some(2));
+        assert_eq!(st.editor_target_row, Some(2));
+        assert!(st.preview_loading);
+        assert_eq!(worker_rx.len(), 1);
+
+        // Clicking the still-visible loaded page cancels the pending switch and unlocks.
+        st.editor_navigate_to(0, true);
+        assert!(!st.preview_loading);
+        assert_eq!(st.editor_target_row, None);
+        assert_eq!(st.selected_row, Some(0));
+        assert!(!st.editor_editing_locked());
+        assert!(st.editor_begin_stroke(BrushStrokeMode::RevealTop, 2.0, 2.0).0);
+    }
+
+    #[test]
+    fn test_rapid_step_during_loading_uses_target_row_and_dedupes_requests() {
+        let mut st = make_test_state();
+        st.match_items = (1..=4)
+            .map(|i| guard_test_matched_item(&format!("{i:02}")))
+            .collect();
+        st.preview = Some(guard_test_preview(0, guard_test_page("raw", "01")));
+        st.runtime.capabilities = CapabilityRegistry::default();
+        for row in 0..4 {
+            st.editor_saved_rows.insert(row);
+        }
+        let (worker_tx, worker_rx) = flume::unbounded();
+        st.runtime.editor_worker_tx = Some(worker_tx);
+        let cfg_v2 = ConfigV2::from_legacy(&st.config);
+        st.runtime.editor_worker_cfg_key = Some(format!("{cfg_v2:?}:{}", st.blank_patch()));
+
+        assert_eq!(st.editor_step_page(1), Some(1));
+        assert_eq!(st.selected_row, Some(1));
+        assert_eq!(st.editor_target_row, Some(1));
+        assert!(st.preview_loading);
+        let seq1 = st.preview_seq;
+
+        // Clicking the already-requested target while loading does not reload it.
+        st.editor_navigate_to(1, false);
+        assert_eq!(st.preview_seq, seq1);
+        assert_eq!(worker_rx.len(), 1);
+
+        // Rapid right-arrow steps advance from the requested page, not the old canvas.
+        assert_eq!(st.editor_step_page(1), Some(2));
+        assert_eq!(st.selected_row, Some(2));
+        assert_eq!(st.editor_target_row, Some(2));
+        assert_eq!(st.editor_step_page(1), Some(3));
+        assert_eq!(st.selected_row, Some(3));
+        assert_eq!(st.editor_target_row, Some(3));
+        assert_eq!(worker_rx.len(), 3);
+
+        // Stepping backward also uses the target while earlier loads are pending.
+        assert_eq!(st.editor_step_page(-1), Some(2));
+        assert_eq!(st.selected_row, Some(2));
+        assert_eq!(st.editor_target_row, Some(2));
+        assert_eq!(worker_rx.len(), 4);
+    }
+
+    #[test]
+    fn test_quit_save_then_quit_blocked_by_preexisting_failed_snapshot() {
+        let tmp = std::env::temp_dir().join(format!(
+            "manga-gui-quit-failed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let mut st = make_test_state();
+        st.config.match_to_dir = tmp.clone();
+        let mut raw = guard_test_page("raw", "01");
+        raw.path = tmp.join("01.png");
+        st.preview = Some(guard_test_preview(0, raw));
+        assert!(st.editor_begin_stroke(BrushStrokeMode::RevealTop, 2.0, 2.0).0);
+        let failed_key = tmp.join("other_page.mrp");
+        st.runtime
+            .editor_pending_saves
+            .lock()
+            .unwrap()
+            .insert(failed_key.clone(), guard_test_failed_snapshot());
+        assert!(st.has_failed_save_snapshots());
+
+        assert!(!st.begin_quit_request());
+        assert!(matches!(
+            st.unsaved_prompt.as_ref().map(|p| &p.action),
+            Some(PendingUnsavedAction::Quit)
+        ));
+        st.resolve_unsaved_prompt_save();
+        assert!(st.unsaved_prompt.is_none());
+        assert_eq!(st.quit_intent, Some(QuitIntent::SaveThenQuit));
+        assert!(!st.tick_quit_intent());
+
+        let started = std::time::Instant::now();
+        while st.editor_save_in_flight > 0 && started.elapsed().as_secs() < 10 {
+            st.poll_channels();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(st.editor_save_in_flight, 0);
+        assert!(!st.has_unsaved_editor_edits());
+        assert!(st.has_failed_save_snapshots());
+
+        // Current page saved fine, but the older failed snapshot still blocks quit.
+        assert!(!st.tick_quit_intent());
+        assert!(!st.quit_confirmed);
+        assert!(st
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("保存失败"));
+        assert!(st.status_message.contains("保存失败"));
+
+        // Re-requesting quit and choosing save again refuses to close and keeps the prompt.
+        assert!(!st.begin_quit_request());
+        assert!(st.unsaved_prompt.is_some());
+        st.resolve_unsaved_prompt_save();
+        assert!(st.unsaved_prompt.is_some());
+        assert!(st
+            .unsaved_prompt
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("保存失败"));
+        assert!(st.has_failed_save_snapshots());
+
+        // Explicitly discarding is the only path that exits.
+        st.resolve_unsaved_prompt_discard();
+        assert_eq!(st.quit_intent, Some(QuitIntent::DiscardThenQuit));
+        assert!(st.tick_quit_intent());
+        assert!(st.quit_confirmed);
+        assert!(st.runtime.editor_pending_saves.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&tmp);
     }

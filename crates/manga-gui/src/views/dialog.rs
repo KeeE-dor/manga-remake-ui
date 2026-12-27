@@ -18,11 +18,11 @@ fn prompt_body(state: &AppState, prompt: &UnsavedPrompt) -> String {
     match &prompt.action {
         PendingUnsavedAction::Quit => {
             if dirty && failed {
-                "当前页有未保存的修改，且存在保存失败的页面。退出将丢失这些未保存内容。".to_string()
+                "当前页有未保存的修改，且存在保存失败的页面。无法全部保存后退出，可仅保存当前页，或放弃修改并退出。".to_string()
             } else if dirty {
                 "当前页有未保存的修改，退出前是否保存？".to_string()
             } else {
-                "存在保存失败且尚未处理的页面，退出将丢失这些修改。".to_string()
+                "存在保存失败且尚未处理的页面，无法保存退出；只能选择放弃修改并退出，或取消后先处理失败页面。".to_string()
             }
         }
         PendingUnsavedAction::ChangeFolder { folder, .. } => {
@@ -85,8 +85,10 @@ pub fn render_unsaved_prompt(
     let prompt = state.unsaved_prompt.as_ref()?;
     let action = &prompt.action;
     let is_remake = matches!(action, PendingUnsavedAction::RemakeCurrentPage);
+    let failed = state.has_failed_save_snapshots();
     let can_save = state.has_unsaved_editor_edits() && !is_remake;
     let save_label = match action {
+        PendingUnsavedAction::Quit if failed => "仅保存当前页",
         PendingUnsavedAction::Quit => "保存并退出",
         _ => "保存并切换",
     };

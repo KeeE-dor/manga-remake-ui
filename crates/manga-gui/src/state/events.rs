@@ -478,6 +478,7 @@ impl AppState {
                     }
                     changed = true;
                     self.preview_loading = false;
+                    self.editor_target_row = None;
                     let title = data.title.clone();
                     let elapsed_ms = data.elapsed_ms;
                     let preview_owned = self.preview_owns_running;
@@ -630,7 +631,11 @@ impl AppState {
                             if let Some(mut preview_data) = data {
                                 finished_title = preview_data.title.clone();
                                 elapsed_ms = preview_data.elapsed_ms;
-                                if self.editor_active_row() == Some(row_idx) {
+                                let switching_away = self.preview_loading
+                                    && self
+                                        .editor_target_row
+                                        .is_some_and(|target| target != row_idx);
+                                if self.editor_active_row() == Some(row_idx) && !switching_away {
                                     if let Some(ed) = preview_data.editor.as_mut() {
                                         if self.editor_left_show_top
                                             || self.editor_stage_layer
@@ -767,6 +772,7 @@ impl AppState {
                         if preview_owned && !self.batch_lifecycle.is_active() {
                             self.run_state.is_running = false;
                         }
+                        self.editor_target_row = None;
                     } else if !self.batch_lifecycle.is_active() || is_batch_error {
                         self.run_state.is_running = false;
                     }
@@ -788,6 +794,7 @@ impl AppState {
                     changed = true;
                     self.preview_loading = false;
                     self.preview_owns_running = false;
+                    self.editor_target_row = None;
                     if !self.batch_lifecycle.is_active() {
                         self.run_state.is_running = false;
                     }
@@ -860,6 +867,7 @@ impl AppState {
         if let Some(old) = self.preview.take() {
             self.queue_drop_preview(old);
         }
+        self.clear_preview_loading_state();
         self.preview_open = false;
         self.reset_editor_remake_queue();
         self.match_epoch = self.match_epoch.wrapping_add(1);
