@@ -260,6 +260,14 @@ foreach ($file in Get-ChildItem -LiteralPath $Vision -Recurse -File) {
     }
 }
 
+$Layout = Join-Path $RepoRoot "scripts\layout"
+foreach ($file in Get-ChildItem -LiteralPath $Layout -Recurse -File) {
+    if ($file.FullName -notmatch '\\__pycache__\\' -and $file.Extension -eq '.py') {
+        $rel = $file.FullName.Substring($RepoRoot.Length + 1)
+        $ItemsToCopy += @{ Source = $rel; Dest = $rel }
+    }
+}
+
 foreach ($item in $ItemsToCopy) {
     $srcPath = Join-Path $RepoRoot $item.Source
     if (-not (Test-Path -LiteralPath $srcPath -PathType Leaf)) {
@@ -398,6 +406,15 @@ try {
         if ($pyRes.StdErr) { Write-Host $pyRes.StdErr.TrimEnd() }
         if ($pyRes.ExitCode -ne 0) {
             throw "Packaged Python dependency check failed: $($pyRes.ExitCode)"
+        }
+        $importCode = 'import sys; sys.path.insert(0, sys.argv[1]); import koharu_layout; assert koharu_layout.MASK_COVERAGE_TEXT_ONLY == 0'
+        $impRes = Invoke-SandboxedProcess -FilePath (Join-Path $DistRoot "python\python.exe") `
+            -Arguments @('-I', '-c', $importCode, (Join-Path $DistRoot "scripts")) `
+            -WorkingDirectory $DistRoot -DecoyRoot $SandboxRoot -TimeoutSeconds 60
+        if ($impRes.StdOut) { Write-Host $impRes.StdOut.TrimEnd() }
+        if ($impRes.StdErr) { Write-Host $impRes.StdErr.TrimEnd() }
+        if ($impRes.ExitCode -ne 0) {
+            throw "Packaged Python layout import check failed: $($impRes.ExitCode)"
         }
     }
     Assert-NoFilesInDir -Dir $decoyAppData -Label "APPDATA"

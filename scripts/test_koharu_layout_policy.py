@@ -104,6 +104,7 @@ _ensure_stub_deps()
 
 import numpy as np  # noqa: E402
 import koharu_layout as kl  # noqa: E402
+from layout import align as align_mod, runtime as runtime_mod  # noqa: E402
 
 GIB = 1024 ** 3
 
@@ -157,10 +158,10 @@ class _FakeRoMa:
 
 class KeepBothOnCudaPolicyTests(unittest.TestCase):
     def setUp(self):
-        self._orig_oom_disabled = kl._KEEP_BOTH_OOM_DISABLED
-        self._orig_roma_device = kl._ROMA_DEVICE
-        kl._KEEP_BOTH_OOM_DISABLED = False
-        kl._ROMA_DEVICE = 'cpu'
+        self._orig_oom_disabled = runtime_mod._KEEP_BOTH_OOM_DISABLED
+        self._orig_roma_device = runtime_mod._ROMA_DEVICE
+        runtime_mod._KEEP_BOTH_OOM_DISABLED = False
+        runtime_mod._ROMA_DEVICE = 'cpu'
         self._env_patch = mock.patch.dict(os.environ, {}, clear=False)
         self._env_patch.start()
         for key in (
@@ -172,8 +173,8 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
 
     def tearDown(self):
         self._env_patch.stop()
-        kl._KEEP_BOTH_OOM_DISABLED = self._orig_oom_disabled
-        kl._ROMA_DEVICE = self._orig_roma_device
+        runtime_mod._KEEP_BOTH_OOM_DISABLED = self._orig_oom_disabled
+        runtime_mod._ROMA_DEVICE = self._orig_roma_device
 
     def test_legacy_keep_both_global_removed(self):
         self.assertFalse(hasattr(kl, '_KEEP_BOTH_ON_CUDA'))
@@ -202,7 +203,7 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
                 self.assertFalse(kl._should_keep_both_on_cuda(), f'expected False for {val!r}')
 
     def test_oom_disabled_flag_overrides_env_and_vram(self):
-        kl._KEEP_BOTH_OOM_DISABLED = True
+        runtime_mod._KEEP_BOTH_OOM_DISABLED = True
         os.environ['MANGA_LAYOUT_KEEP_BOTH_ON_CUDA'] = '1'
         with mock.patch.object(kl.torch.cuda, 'is_available', return_value=True), \
              mock.patch.object(kl.torch.cuda, 'mem_get_info', return_value=(24 * GIB, 24 * GIB)):
@@ -243,9 +244,9 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
         top = np.zeros((4, 4, 3), dtype=np.uint8)
         raw = [[], [], [], []]
 
-        with mock.patch.object(kl, 'load_roma', return_value=roma), \
-             mock.patch.object(kl, '_resolve_device', return_value='cuda'), \
-             mock.patch.object(kl, '_release_cuda') as release_mock, \
+        with mock.patch.object(runtime_mod, 'load_roma', return_value=roma), \
+             mock.patch.object(runtime_mod, '_resolve_device', return_value='cuda'), \
+             mock.patch.object(runtime_mod, '_release_cuda') as release_mock, \
              mock.patch.object(kl.torch.cuda, 'is_available', return_value=True), \
              mock.patch.object(kl.torch.cuda, 'is_bf16_supported', return_value=False), \
              mock.patch.object(kl.torch, 'set_float32_matmul_precision'), \
@@ -253,10 +254,10 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
             out = kl.refine(base, top, raw, Path('.'), detector=detector)
 
         self.assertEqual(out.shape, top.shape)
-        self.assertTrue(kl._KEEP_BOTH_OOM_DISABLED)
+        self.assertTrue(runtime_mod._KEEP_BOTH_OOM_DISABLED)
         self.assertEqual(roma.match_calls, 2)
         self.assertEqual(detector.moves, ['cpu'])
-        self.assertEqual(kl._ROMA_DEVICE, 'cpu')
+        self.assertEqual(runtime_mod._ROMA_DEVICE, 'cpu')
         self.assertGreaterEqual(release_mock.call_count, 2)
         with mock.patch.object(kl.torch.cuda, 'is_available', return_value=True):
             self.assertFalse(kl._should_keep_both_on_cuda())
@@ -270,12 +271,12 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
         raw = [[], [], [], []]
 
         with mock.patch.object(
-            kl,
+            runtime_mod,
             'load_roma',
             side_effect=[kl.torch.cuda.OutOfMemoryError('CUDA out of memory'), roma],
         ) as load_mock, \
-             mock.patch.object(kl, '_resolve_device', return_value='cuda'), \
-             mock.patch.object(kl, '_release_cuda') as release_mock, \
+             mock.patch.object(runtime_mod, '_resolve_device', return_value='cuda'), \
+             mock.patch.object(runtime_mod, '_release_cuda') as release_mock, \
              mock.patch.object(kl.torch.cuda, 'is_available', return_value=True), \
              mock.patch.object(kl.torch.cuda, 'is_bf16_supported', return_value=False), \
              mock.patch.object(kl.torch, 'set_float32_matmul_precision'), \
@@ -283,11 +284,11 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
             out = kl.refine(base, top, raw, Path('.'), detector=detector)
 
         self.assertEqual(out.shape, top.shape)
-        self.assertTrue(kl._KEEP_BOTH_OOM_DISABLED)
+        self.assertTrue(runtime_mod._KEEP_BOTH_OOM_DISABLED)
         self.assertEqual(load_mock.call_count, 2)
         self.assertEqual(roma.match_calls, 1)
         self.assertEqual(detector.moves, ['cpu'])
-        self.assertEqual(kl._ROMA_DEVICE, 'cpu')
+        self.assertEqual(runtime_mod._ROMA_DEVICE, 'cpu')
         self.assertGreaterEqual(release_mock.call_count, 2)
 
     def test_refine_keeps_both_on_cuda_when_no_oom(self):
@@ -298,18 +299,18 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
         top = np.zeros((4, 4, 3), dtype=np.uint8)
         raw = [[], [], [], []]
 
-        with mock.patch.object(kl, 'load_roma', return_value=roma), \
-             mock.patch.object(kl, '_resolve_device', return_value='cuda'), \
-             mock.patch.object(kl, '_release_cuda') as release_mock, \
+        with mock.patch.object(runtime_mod, 'load_roma', return_value=roma), \
+             mock.patch.object(runtime_mod, '_resolve_device', return_value='cuda'), \
+             mock.patch.object(runtime_mod, '_release_cuda') as release_mock, \
              mock.patch.object(kl.torch.cuda, 'is_available', return_value=True), \
              mock.patch.object(kl.torch.cuda, 'is_bf16_supported', return_value=False), \
              mock.patch.object(kl.torch, 'set_float32_matmul_precision'), \
              mock.patch.object(kl.torch, 'autocast', return_value=contextlib.nullcontext()):
             kl.refine(base, top, raw, Path('.'), detector=detector)
 
-        self.assertFalse(kl._KEEP_BOTH_OOM_DISABLED)
+        self.assertFalse(runtime_mod._KEEP_BOTH_OOM_DISABLED)
         self.assertEqual(detector.moves, [])
-        self.assertEqual(kl._ROMA_DEVICE, 'cuda')
+        self.assertEqual(runtime_mod._ROMA_DEVICE, 'cuda')
         self.assertEqual(release_mock.call_count, 0)
 
     def test_serve_end_of_page_unload_respects_keep_both_policy(self):
@@ -463,11 +464,11 @@ class KeepBothOnCudaPolicyTests(unittest.TestCase):
 
         for dev in ('cpu', 'mps'):
             prec_mock = mock.MagicMock()
-            with mock.patch.object(kl, '_resolve_device', return_value=dev), \
-                 mock.patch.object(kl, 'load_roma', return_value=_CheckingRoma()), \
-                 mock.patch.object(kl, '_set_roma_device'), \
-                 mock.patch.object(kl, '_release_cuda'), \
-                 mock.patch.object(kl, '_apply_roma_warp', return_value=top), \
+            with mock.patch.object(runtime_mod, '_resolve_device', return_value=dev), \
+                 mock.patch.object(runtime_mod, 'load_roma', return_value=_CheckingRoma()), \
+                 mock.patch.object(runtime_mod, '_set_roma_device'), \
+                 mock.patch.object(runtime_mod, '_release_cuda'), \
+                 mock.patch.object(align_mod, '_apply_roma_warp', return_value=top), \
                  mock.patch.object(kl.torch, 'set_float32_matmul_precision', prec_mock):
                 kl.refine(base, top, raw, Path('.'), detector=None)
             prec_mock.assert_called_with('highest')
@@ -1004,7 +1005,7 @@ class KoharuWeightCompatTests(unittest.TestCase):
                 return ['backbone._kp_active_mask'], []
 
         net = _Net()
-        with mock.patch.object(kl, 'load_file', return_value={'w': 1}):
+        with mock.patch.object(runtime_mod, 'load_file', return_value={'w': 1}):
             kl._load_koharu_weights(net, 'koharu.safetensors')
         self.assertFalse(net.strict)
 
@@ -1013,17 +1014,17 @@ class KoharuWeightCompatTests(unittest.TestCase):
             def load_state_dict(self, _state, strict=True):
                 return ['backbone.weight'], ['extra.key']
 
-        with mock.patch.object(kl, 'load_file', return_value={}), self.assertRaises(RuntimeError):
+        with mock.patch.object(runtime_mod, 'load_file', return_value={}), self.assertRaises(RuntimeError):
             kl._load_koharu_weights(_Net(), 'koharu.safetensors')
 
 
 class MpsFallbackAndRoMaDtypeTests(unittest.TestCase):
     def setUp(self):
-        self._orig_roma_device = kl._ROMA_DEVICE
-        kl._ROMA_DEVICE = 'cpu'
+        self._orig_roma_device = runtime_mod._ROMA_DEVICE
+        runtime_mod._ROMA_DEVICE = 'cpu'
 
     def tearDown(self):
-        kl._ROMA_DEVICE = self._orig_roma_device
+        runtime_mod._ROMA_DEVICE = self._orig_roma_device
 
     def test_refine_mps_fallback_on_runtime_and_type_errors(self):
         class _MpsFailRoMa(_FakeRoMa):
@@ -1043,11 +1044,11 @@ class MpsFallbackAndRoMaDtypeTests(unittest.TestCase):
             roma = _MpsFailRoMa(exc)
             base = np.zeros((4, 4, 3), dtype=np.uint8)
             stderr_buf = io.StringIO()
-            with mock.patch.object(kl, 'load_roma', return_value=roma), \
-                 mock.patch.object(kl, '_resolve_device', return_value='mps'), \
-                 mock.patch.object(kl, '_release_cuda'), \
-                 mock.patch.object(kl, '_set_roma_device') as set_dev, \
-                 mock.patch.object(kl, '_apply_roma_warp', side_effect=lambda b, *_a: b), \
+            with mock.patch.object(runtime_mod, 'load_roma', return_value=roma), \
+                 mock.patch.object(runtime_mod, '_resolve_device', return_value='mps'), \
+                 mock.patch.object(runtime_mod, '_release_cuda'), \
+                 mock.patch.object(runtime_mod, '_set_roma_device') as set_dev, \
+                 mock.patch.object(align_mod, '_apply_roma_warp', side_effect=lambda b, *_a: b), \
                  contextlib.redirect_stderr(stderr_buf):
                 out = kl.refine(base, base.copy(), [[], [], [], []], Path('.'), detector=detector)
             self.assertEqual(out.shape, base.shape)
@@ -1106,7 +1107,7 @@ class MpsFallbackAndRoMaDtypeTests(unittest.TestCase):
         det._prepare_canvas = lambda rgb: (np.zeros((8, 8, 3), dtype=np.uint8), rgb.shape[0], rgb.shape[1])
         det._extract_kept_masks = lambda _logits, _masks: []
         stderr_buf = io.StringIO()
-        with mock.patch.object(kl, '_release_cuda'), \
+        with mock.patch.object(runtime_mod, '_release_cuda'), \
              mock.patch.object(kl.torch, 'from_numpy', side_effect=lambda _arr: _FakeInputTensor()), \
              contextlib.redirect_stderr(stderr_buf):
             result = det.detect(np.zeros((8, 8, 3), dtype=np.uint8))
@@ -1697,9 +1698,9 @@ class AlignmentAndMaskingFixesTests(unittest.TestCase):
 
         # Mocked _apply_roma_warp with top_prior falls back cleanly to resized top_prior
         mock_tp = np.full((6, 4), 240, dtype=np.uint8)
-        with mock.patch.object(kl, 'load_roma', return_value=_FakeRoMa()), \
-             mock.patch.object(kl, '_resolve_device', return_value='cpu'), \
-             mock.patch.object(kl, '_apply_roma_warp', side_effect=lambda b, *_a: b.copy()):
+        with mock.patch.object(runtime_mod, 'load_roma', return_value=_FakeRoMa()), \
+             mock.patch.object(runtime_mod, '_resolve_device', return_value='cpu'), \
+             mock.patch.object(align_mod, '_apply_roma_warp', side_effect=lambda b, *_a: b.copy()):
             w_out, ib_out, _m_out, wp_out = kl.refine(
                 np.zeros((10, 8, 3), np.uint8), np.zeros((6, 4, 3), np.uint8), [[], [], [], []],
                 Path('.'), return_bounds=True, top_prior=mock_tp,
@@ -2203,6 +2204,56 @@ class LayoutBoundaryFixTests(unittest.TestCase):
             non_plain_cover, plain_cover, base, top, valid_top, unchanged_wall, r=3,
         )
         self.assertEqual(int(np.count_nonzero(out[45:65, 90:103])), 0)
+
+    def test_isolated_mode_import_and_check_deps(self):
+        import subprocess
+        script_path = _SCRIPTS_DIR / 'koharu_layout.py'
+        res_deps = subprocess.run(
+            [sys.executable, '-I', '-u', str(script_path), '--check-deps'],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(res_deps.returncode, 0, msg=res_deps.stderr)
+        self.assertIn('OK', res_deps.stdout)
+        code = (
+            "import importlib.util; "
+            f"spec = importlib.util.spec_from_file_location('koharu_layout', r'{script_path}'); "
+            "mod = importlib.util.module_from_spec(spec); "
+            "spec.loader.exec_module(mod); "
+            "assert mod.MASK_COVERAGE_TEXT_ONLY == 0 and callable(mod.compose)"
+        )
+        res_imp = subprocess.run(
+            [sys.executable, '-I', '-c', code],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(res_imp.returncode, 0, msg=res_imp.stderr)
+
+    def test_select_connected_and_ink_evidence_invariants(self):
+        from layout import geometry as geom_mod, mask as mask_mod
+        m = np.zeros((5, 5), dtype=bool)
+        m[1, 1] = True
+        m[2, 2] = True  # diagonal neighbor of (1, 1)
+        m[4, 4] = True  # disconnected
+        seed = np.zeros((5, 5), dtype=bool)
+        seed[1, 1] = True
+        c4 = geom_mod.select_connected(m, seed, connectivity=4)
+        c8 = geom_mod.select_connected(m, seed, connectivity=8)
+        self.assertTrue(c4[1, 1] and not c4[2, 2] and not c4[4, 4])
+        self.assertTrue(c8[1, 1] and c8[2, 2] and not c8[4, 4])
+        self.assertFalse(geom_mod.select_connected(m, np.zeros_like(seed)).any())
+        self.assertFalse(geom_mod.select_connected(np.zeros_like(m), np.ones_like(seed)).any())
+        arr = np.arange(25, dtype=np.uint8).reshape(5, 5)
+        np.testing.assert_array_equal(geom_mod.roi_sub(arr, (1, 4, 2, 5)), arr[1:4, 2:5])
+        base = np.full((32, 32), 240, dtype=np.uint8)
+        top = base.copy()
+        base[10:18, 12:18] = 20
+        valid = np.ones((32, 32), dtype=bool)
+        ev = mask_mod.build_ink_evidence(base, top, valid)
+        diff, strong = mask_mod._strong_ink_mask(base, top)
+        np.testing.assert_array_equal(ev.diff, diff)
+        np.testing.assert_array_equal(ev.strong, strong & valid)
+        np.testing.assert_array_equal(ev.unchanged_wall, mask_mod._compute_unchanged_wall(base, top))
+        self.assertEqual(mask_mod.MASK_THRESH['dark_ink'], 110)
+        self.assertEqual(mask_mod.MASK_THRESH['strong_diff'], 95)
 
 
 if __name__ == '__main__':

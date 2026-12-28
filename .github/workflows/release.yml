@@ -51,6 +51,9 @@ jobs:
           find "$DIR/scripts/vision" -type f \
             ! -name '*.py' ! -name 'LICENSE' ! -name 'LICENSE.md' ! -name 'NOTICE' ! -name 'config.json' ! -name 'VERSIONS.txt' -delete
           find "$DIR/scripts/vision" -type d -empty -delete
+          cp -r scripts/layout "$DIR/scripts/"
+          find "$DIR/scripts/layout" -type f ! -name '*.py' -delete
+          find "$DIR/scripts/layout" -type d -empty -delete
           cat > "$DIR/start.sh" <<'SH'
           #!/usr/bin/env bash
           set -e
@@ -103,7 +106,7 @@ jobs:
           set -euo pipefail
           VER=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/manga-gui/Cargo.toml | head -1)
           NAME="manga-remake-ui-v${VER}-macos-${LABEL}"
-          python3 -m py_compile scripts/koharu_layout.py
+          python3 -m py_compile scripts/koharu_layout.py scripts/layout/*.py
           APP="pkg/${NAME}/manga-remake-ui.app"
           MACOS_DIR="${APP}/Contents/MacOS"
           RESOURCES_DIR="${APP}/Contents/Resources"
@@ -117,6 +120,9 @@ jobs:
           find "${RESOURCES_DIR}/scripts/vision" -type f \
             ! -name '*.py' ! -name 'LICENSE' ! -name 'LICENSE.md' ! -name 'NOTICE' ! -name 'config.json' ! -name 'VERSIONS.txt' -delete
           find "${RESOURCES_DIR}/scripts/vision" -type d -empty -delete
+          cp -r scripts/layout "${RESOURCES_DIR}/scripts/"
+          find "${RESOURCES_DIR}/scripts/layout" -type f ! -name '*.py' -delete
+          find "${RESOURCES_DIR}/scripts/layout" -type d -empty -delete
           cp scripts/setup_macos_python.sh "pkg/${NAME}/setup_macos_python.sh"
           chmod +x "pkg/${NAME}/setup_macos_python.sh"
           rm -rf AppIcon.iconset && mkdir AppIcon.iconset
@@ -184,6 +190,12 @@ jobs:
           Get-ChildItem "$dir/scripts/vision" -Recurse -File |
             Where-Object { $_.Extension -ne '.py' -and $_.Name -notin @('LICENSE', 'LICENSE.md', 'NOTICE', 'config.json', 'VERSIONS.txt') } |
             Remove-Item -Force
+          Copy-Item -Recurse scripts/layout "$dir/scripts/layout"
+          Get-ChildItem "$dir/scripts/layout" -Recurse -File |
+            Where-Object { $_.Extension -ne '.py' } |
+            Remove-Item -Force
+          Get-ChildItem "$dir/scripts/layout" -Recurse -Directory -Filter '__pycache__' |
+            Remove-Item -Recurse -Force
           Compress-Archive -Path $dir -DestinationPath "$name.zip" -Force
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
           Set-Content -Path "$name.zip.sha256" -Value "$hash  $name.zip" -Encoding ascii
