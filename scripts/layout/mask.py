@@ -727,7 +727,16 @@ def _apply_active_rooms(ws, rooms, room_parents, ev, prior, r, mask_coverage=MAS
             continue
         sl = _bbox_slices(p_bbox, r, h, w)
         core_s, parent_s = roi_in_window(core, None, sl), roi_in_window(parent, p_bbox, sl)
-        rc_s = core_s & ((ev.diff[sl] > 18) | ((ev.base_gray[sl] < 225) & (ev.top_gray[sl] > 200)) | ((ev.top_gray[sl] < 225) & (ev.base_gray[sl] > 200)))
+        base, top = ev.base_gray[sl], ev.top_gray[sl]
+        low, high = np.minimum(base, top), np.maximum(base, top)
+        rc_s = core_s & ((ev.diff[sl] > 18) | ((low < 225) & (high > 200)))
+        # The two brightness tests overlap on gray paper. Require a real
+        # local change there, discounting uniform drift between editions.
+        gray = core_s & (low > 200) & (low < MASK_THRESH['paper_med_min'])
+        if gray.any():
+            delta = base.astype(np.int16) - top
+            drift = np.median(delta[core_s])
+            rc_s[gray] = (ev.diff[sl][gray] > 18) & (np.abs(delta[gray] - drift) > MASK_THRESH['paper_tol'])
         rim_s = grow(parent_s, r) & (~core_s) & (prior[sl] >= 128) & ((ev.diff[sl] > 35) | ev.strong[sl])
         rim_grow = grow(rim_s, r) if rim_s.any() else rim_s
         ws.non_plain_cover[sl] |= (grow(rc_s, max(2, r // 2 + 1)) & core_s) | rim_grow

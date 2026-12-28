@@ -1757,6 +1757,27 @@ class AlignmentAndMaskingFixesTests(unittest.TestCase):
         # Surrounding screentone untouched
         self.assertEqual(int(np.count_nonzero(mask[:, 310:] >= 128)), 0)
 
+    def test_gray_room_paper_is_not_changed_ink(self):
+        room = np.zeros((140, 140), bool)
+        room[10:130, 10:130] = True
+        glyph = np.zeros_like(room)
+        glyph[48:90, 65:71] = True
+        raw = [[glyph], [], [room], []]
+        translated = [[], [], [room], []]
+        prior = np.zeros_like(room, np.uint8)
+        for gray in range(201, 220):
+            for source in (gray, 252):
+                base = np.full((140, 140, 3), source, np.uint8)
+                top = np.full_like(base, gray)
+                base[glyph] = 15
+                top[65:71, 48:90] = 15
+                for mode in (kl.MASK_COVERAGE_TEXT_ONLY, kl.MASK_COVERAGE_PLAIN_BUBBLE):
+                    with self.subTest(gray=gray, source=source, mode=mode):
+                        mask, _ = kl.compose(base, top, raw, translated, prior, mask_coverage=mode)
+                        self.assertFalse(mask[20:36, 20:120].any())
+                        self.assertTrue(mask[glyph].all())
+                        self.assertTrue(mask[65:71, 48:90].all())
+
     def test_mask_coverage_text_only_vs_plain_bubble_and_faded_paper_drift(self):
         h, w = 260, 260
         base = np.full((h, w, 3), 165, dtype=np.uint8)
