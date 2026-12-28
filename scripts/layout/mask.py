@@ -707,6 +707,39 @@ def _extend_oob_plain_bubbles(active_plain_cores, rooms, room_parents, base_gray
     return oob_ext
 
 
+def _trim_shifted_base_wall(exp_sub, exp_bb, base_gray, active_glyphs, r):
+    y0, y1, x0, x1 = exp_bb
+    bg_s = base_gray[y0:y1, x0:x1]
+    ag_s = active_glyphs[y0:y1, x0:x1]
+    wall_g = MASK_THRESH['bubble_wall_gray']
+    b_dark_c = cv2.morphologyEx((bg_s < wall_g).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) > 0
+    b_wall = select_connected(b_dark_c, grow(~exp_sub, 1), connectivity=8) & exp_sub
+    if not b_wall.any():
+        return exp_sub
+    cav = exp_sub & (~b_wall)
+    n_lbl, lbl, stats, _ = cv2.connectedComponentsWithStats(cav.astype(np.uint8), connectivity=4)
+    if n_lbl <= 2:
+        return exp_sub
+    areas = sorted([(int(stats[i, cv2.CC_STAT_AREA]), i) for i in range(1, n_lbl)], reverse=True)
+    exp_edge = grow(~exp_sub, 2)
+    min_cresc = max(48, r * r * 2)
+    dropped = np.zeros_like(exp_sub)
+    for area, cid in areas[1:]:
+        if area < min_cresc:
+            continue
+        comp = lbl == cid
+        if (comp & exp_edge).any() and int(np.count_nonzero(comp & ag_s)) < max(16, int(area * 0.05)):
+            dropped |= comp
+    if not dropped.any():
+        return exp_sub
+    rim_band = b_wall & (~ag_s) & (grow(dropped, max(8, r * 2)) | grow(~exp_sub, max(8, r * 2)))
+    div_wall = select_connected(rim_band, b_wall & (~ag_s) & grow(dropped, max(4, r)), connectivity=8)
+    if not div_wall.any():
+        return exp_sub
+    kept = exp_sub & (~(dropped | div_wall))
+    return select_connected(kept, lbl == areas[0][1], connectivity=4)
+
+
 def _apply_active_rooms(ws, rooms, room_parents, ev, prior, r, mask_coverage=MASK_COVERAGE_TEXT_ONLY):
     h, w = ev.base_gray.shape[:2]
     for idx in ws.active_room_indices:
@@ -721,11 +754,12 @@ def _apply_active_rooms(ws, rooms, room_parents, ev, prior, r, mask_coverage=MAS
             if exp_roi is None:
                 continue
             _write_roi_or(ws.plain_rooms, exp_roi[0], exp_roi[1])
+            safe_sub = _trim_shifted_base_wall(exp_roi[0], exp_roi[1], ev.base_gray, ws.active_glyphs, r)
             if mask_coverage == MASK_COVERAGE_PLAIN_BUBBLE:
-                _write_roi_or(ws.plain_cover, exp_roi[0], exp_roi[1])
-                _write_roi_or(ws.text, exp_roi[0], exp_roi[1])
+                _write_roi_or(ws.plain_cover, safe_sub, exp_roi[1])
+                _write_roi_or(ws.text, safe_sub, exp_roi[1])
             else:
-                tc = _room_changed_text_cover(exp_roi[0], exp_roi[1], ev.base_gray, ev.top_gray, ev.diff, ev.strong, r)
+                tc = _room_changed_text_cover(safe_sub, exp_roi[1], ev.base_gray, ev.top_gray, ev.diff, ev.strong, r)
                 _write_roi_or(ws.non_plain_cover, tc, exp_roi[1])
                 _write_roi_or(ws.text, tc, exp_roi[1])
                 _write_roi_or(ws.room_text_cover, tc, exp_roi[1])

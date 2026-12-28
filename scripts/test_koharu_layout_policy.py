@@ -2313,6 +2313,76 @@ class LayoutBoundaryFixTests(unittest.TestCase):
             self.assertTrue((mask[20:32, 98:112] == 255).all())
             self.assertEqual(int(np.count_nonzero(mask[6:12, 90:130] >= 128)), 0)
 
+    def test_shifted_top_bubble_preserves_base_outline_when_crescent_has_no_text(self):
+        h, w = 240, 220
+        base = np.full((h, w, 3), 235, dtype=np.uint8)
+        top = base.copy()
+        kl.cv2.ellipse(base, (110, 130), (52, 54), 0, 0, 360, (252, 252, 252), -1)
+        kl.cv2.ellipse(base, (110, 130), (52, 54), 0, 0, 360, (15, 15, 15), 4)
+        kl.cv2.ellipse(top, (110, 121), (52, 63), 0, 0, 360, (252, 252, 252), -1)
+        kl.cv2.ellipse(top, (110, 121), (52, 63), 0, 0, 360, (15, 15, 15), 4)
+        b_top_u8 = np.zeros((h, w), dtype=np.uint8)
+        kl.cv2.ellipse(b_top_u8, (110, 121), (52, 63), 0, 0, 360, 1, -1)
+        b_top = b_top_u8 > 0
+        # Changed text strictly inside base's interior.
+        kl.cv2.rectangle(base, (104, 110), (116, 158), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (98, 124), (122, 140), (15, 15, 15), -1)
+        g = np.zeros((h, w), dtype=bool)
+        g[110:158, 104:116] = True
+        for mc in (kl.MASK_COVERAGE_TEXT_ONLY, kl.MASK_COVERAGE_PLAIN_BUBBLE):
+            mask, _ = kl.compose(
+                base, top, [[g], [], [], []], [[], [], [b_top], []],
+                np.zeros((h, w), dtype=np.uint8), valid_bounds=np.ones((h, w), dtype=bool),
+                mask_coverage=mc,
+            )
+            self.assertTrue((mask[112:156, 106:114] == 255).all())
+            self.assertEqual(int(np.count_nonzero(mask[76, 100:121] >= 128)), 0)
+
+    def test_base_wall_trim_keeps_wall_touching_jp_glyph_and_crescent_cn_text(self):
+        # (a) Normal aligned bubble where a dark Japanese stroke physically touches the bubble outline.
+        h, w = 240, 220
+        base_a = np.full((h, w, 3), 235, dtype=np.uint8)
+        top_a = base_a.copy()
+        for img in (base_a, top_a):
+            kl.cv2.ellipse(img, (110, 120), (52, 54), 0, 0, 360, (252, 252, 252), -1)
+            kl.cv2.ellipse(img, (110, 120), (52, 54), 0, 0, 360, (15, 15, 15), 4)
+        b_u8 = np.zeros((h, w), dtype=np.uint8)
+        kl.cv2.ellipse(b_u8, (110, 120), (52, 54), 0, 0, 360, 1, -1)
+        b_mask = b_u8 > 0
+        kl.cv2.rectangle(base_a, (104, 68), (116, 118), (15, 15, 15), -1)
+        kl.cv2.rectangle(top_a, (94, 112), (126, 126), (15, 15, 15), -1)
+        g_a = np.zeros((h, w), dtype=bool)
+        g_a[68:118, 104:116] = True
+        mask_a, _ = kl.compose(
+            base_a, top_a, [[g_a], [], [b_mask], []], [[], [], [b_mask], []],
+            np.zeros((h, w), dtype=np.uint8), valid_bounds=np.ones((h, w), dtype=bool),
+            mask_coverage=kl.MASK_COVERAGE_TEXT_ONLY,
+        )
+        self.assertTrue((mask_a[70:116, 106:114] == 255).all())
+
+        # (b) Shifted taller top bubble where translated CN text sits in the upper shifted crescent.
+        base_b = np.full((h, w, 3), 235, dtype=np.uint8)
+        top_b = base_b.copy()
+        kl.cv2.ellipse(base_b, (110, 130), (52, 54), 0, 0, 360, (252, 252, 252), -1)
+        kl.cv2.ellipse(base_b, (110, 130), (52, 54), 0, 0, 360, (15, 15, 15), 4)
+        kl.cv2.ellipse(top_b, (110, 121), (52, 63), 0, 0, 360, (252, 252, 252), -1)
+        kl.cv2.ellipse(top_b, (110, 121), (52, 63), 0, 0, 360, (15, 15, 15), 4)
+        b_top_u8 = np.zeros((h, w), dtype=np.uint8)
+        kl.cv2.ellipse(b_top_u8, (110, 121), (52, 63), 0, 0, 360, 1, -1)
+        b_top = b_top_u8 > 0
+        kl.cv2.rectangle(base_b, (104, 110), (116, 158), (15, 15, 15), -1)
+        kl.cv2.rectangle(top_b, (96, 62), (124, 72), (15, 15, 15), -1)
+        g_jp = np.zeros((h, w), dtype=bool)
+        g_jp[110:158, 104:116] = True
+        g_cn = np.zeros((h, w), dtype=bool)
+        g_cn[62:72, 96:124] = True
+        mask_b, _ = kl.compose(
+            base_b, top_b, [[g_jp], [], [], []], [[g_cn], [], [b_top], []],
+            np.zeros((h, w), dtype=np.uint8), valid_bounds=np.ones((h, w), dtype=bool),
+            mask_coverage=kl.MASK_COVERAGE_TEXT_ONLY,
+        )
+        self.assertTrue((mask_b[63:71, 98:122] == 255).all())
+
 
 if __name__ == '__main__':
     unittest.main()
