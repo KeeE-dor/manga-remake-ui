@@ -2084,6 +2084,126 @@ class LayoutBoundaryFixTests(unittest.TestCase):
         self.assertFalse(out[46:50, 70:85].any())
         self.assertFalse(out[26:30, 32:48].any())
 
+    def test_text_only_ignores_shifted_bubble_outline_crescent(self):
+        h, w = 220, 220
+        base = np.full((h, w, 3), 210, dtype=np.uint8)
+        top = base.copy()
+        b_u8 = np.zeros((h, w), dtype=np.uint8)
+        kl.cv2.ellipse(b_u8, (110, 110), (60, 50), 0, 0, 360, 1, -1)
+        b_mask = b_u8 > 0
+        # Top has white bubble with black outline at (60, 50); base outline is shifted 2px inward at (58, 48).
+        kl.cv2.ellipse(base, (110, 110), (60, 50), 0, 0, 360, (250, 250, 250), -1)
+        kl.cv2.ellipse(base, (110, 110), (58, 48), 0, 0, 360, (15, 15, 15), 1)
+        kl.cv2.ellipse(top, (110, 110), (60, 50), 0, 0, 360, (250, 250, 250), -1)
+        kl.cv2.ellipse(top, (110, 110), (60, 50), 0, 0, 360, (15, 15, 15), 1)
+        # Real changed text inside bubble center.
+        kl.cv2.rectangle(base, (104, 88), (116, 132), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (88, 104), (132, 116), (15, 15, 15), -1)
+        g = np.zeros((h, w), dtype=bool)
+        g[88:132, 104:116] = True
+        mask, _ = kl.compose(
+            base, top, [[g], [], [b_mask], []], [[], [], [b_mask], []],
+            np.zeros((h, w), dtype=np.uint8), valid_bounds=np.ones((h, w), dtype=bool),
+            mask_coverage=kl.MASK_COVERAGE_TEXT_ONLY,
+        )
+        self.assertTrue((mask[92:128, 106:114] == 255).all())
+        # Shifted inner outline rim crescent at (110, 52) stays strictly 0.
+        self.assertEqual(int(mask[110, 52]), 0)
+
+    def test_oob_plain_bubble_does_not_leak_onto_top_screentone(self):
+        h, w = 220, 220
+        base = np.full((h, w, 3), 240, dtype=np.uint8)
+        # Gray halftone screentone band across the top OOB region.
+        yy, xx = np.indices((h, w))
+        tone = np.where((yy + xx) % 2 == 0, 110, 175).astype(np.uint8)
+        base[:70, :, :] = tone[:70, :, None]
+        top = base.copy()
+        b_u8 = np.zeros((h, w), dtype=np.uint8)
+        kl.cv2.ellipse(b_u8, (110, 48), (60, 44), 0, 0, 360, 1, -1)
+        b_mask = b_u8 > 0
+        for img in (base, top):
+            kl.cv2.ellipse(img, (110, 48), (60, 44), 0, 0, 360, (250, 250, 250), -1)
+            kl.cv2.ellipse(img, (110, 48), (60, 44), 0, 0, 360, (15, 15, 15), 3)
+        # Changed text strictly inside the in-bounds bubble region.
+        kl.cv2.rectangle(base, (104, 34), (116, 70), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (90, 46), (130, 58), (15, 15, 15), -1)
+        g = np.zeros((h, w), dtype=bool)
+        g[34:70, 104:116] = True
+        in_bounds = np.ones((h, w), dtype=bool)
+        in_bounds[:14, :] = False
+        mask, _ = kl.compose(
+            base, top, [[g], [], [b_mask], []], [[], [], [b_mask], []],
+            np.zeros((h, w), dtype=np.uint8), valid_bounds=in_bounds,
+            mask_coverage=kl.MASK_COVERAGE_TEXT_ONLY,
+        )
+        self.assertEqual(kl._LAST_COMPOSE_STATS['oob_plain_px'], 0)
+        self.assertEqual(int(np.count_nonzero(mask[:14, :70] >= 128)), 0)
+        self.assertEqual(int(np.count_nonzero(mask[:14, 150:] >= 128)), 0)
+
+    def test_text_only_keeps_faded_gray_bubble_text_and_thin_white_on_black_stroke(self):
+        # (a) Standalone faded gray text (135 on 250 paper) inside active plain bubble is preserved in TextOnly mode.
+        h, w = 220, 220
+        base = np.full((h, w, 3), 250, dtype=np.uint8)
+        top = base.copy()
+        b_u8 = np.zeros((h, w), dtype=np.uint8)
+        kl.cv2.ellipse(b_u8, (110, 110), (74, 56), 0, 0, 360, 1, -1)
+        b_mask = b_u8 > 0
+        for img in (base, top):
+            kl.cv2.ellipse(img, (110, 110), (74, 56), 0, 0, 360, (15, 15, 15), 3)
+        # Strong dark text on left activates the bubble.
+        kl.cv2.rectangle(base, (66, 86), (78, 132), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (56, 102), (88, 114), (15, 15, 15), -1)
+        # Standalone faded gray text (135) on right has zero strong_ink pixels.
+        kl.cv2.rectangle(base, (124, 92), (144, 128), (135, 135, 135), -1)
+        bg_g = kl.cv2.cvtColor(base, kl.cv2.COLOR_RGB2GRAY)
+        tg_g = kl.cv2.cvtColor(top, kl.cv2.COLOR_RGB2GRAY)
+        _, strong_a = kl._strong_ink_mask(bg_g, tg_g)
+        self.assertFalse(strong_a[92:128, 124:144].any())
+        g_left = np.zeros((h, w), dtype=bool)
+        g_left[86:132, 66:78] = True
+        mask_a, _ = kl.compose(
+            base, top, [[g_left], [], [b_mask], []], [[], [], [b_mask], []],
+            np.zeros((h, w), dtype=np.uint8), valid_bounds=np.ones((h, w), dtype=bool),
+            mask_coverage=kl.MASK_COVERAGE_TEXT_ONLY,
+        )
+        self.assertTrue((mask_a[96:124, 128:140] == 255).all())
+
+        # (b) 2px-thin white stroke (248) on solid black (12) produces strong == True and is preserved.
+        base_b = np.full((120, 120, 3), 12, dtype=np.uint8)
+        top_b = base_b.copy()
+        base_b[40:80, 59:61, :] = 248
+        bg_b = kl.cv2.cvtColor(base_b, kl.cv2.COLOR_RGB2GRAY)
+        tg_b = kl.cv2.cvtColor(top_b, kl.cv2.COLOR_RGB2GRAY)
+        _, strong_b = kl._strong_ink_mask(bg_b, tg_b)
+        self.assertTrue(strong_b[44:76, 59:61].all())
+        g_b = np.zeros((120, 120), dtype=bool)
+        g_b[36:84, 54:66] = True
+        mask_b, _ = kl.compose(
+            base_b, top_b, [[g_b], [], [], []], [[], [], [], []],
+            np.zeros((120, 120), dtype=np.uint8), valid_bounds=np.ones((120, 120), dtype=bool),
+        )
+        self.assertTrue((mask_b[44:76, 59:61] == 255).all())
+
+    def test_white_bubble_never_jumps_light_changed_into_adjacent_dark_hair(self):
+        h, w = 120, 160
+        base = np.full((h, w), 248, dtype=np.uint8)
+        top = base.copy()
+        # Pitch-black hair block sitting 10px to the right of the white bubble seed.
+        base[20:100, 74:140] = 12
+        top[20:100, 74:140] = 12
+        # 3px-shifted bright highlight inside the dark hair.
+        base[45:65, 90:100] = 240
+        top[45:65, 93:103] = 240
+        non_plain_cover = np.zeros((h, w), dtype=bool)
+        non_plain_cover[40:70, 34:64] = True
+        plain_cover = np.zeros((h, w), dtype=bool)
+        valid_top = np.ones((h, w), dtype=bool)
+        unchanged_wall = kl._compute_unchanged_wall(base, top)
+        out, _added = kl._trace_local_changed_ink(
+            non_plain_cover, plain_cover, base, top, valid_top, unchanged_wall, r=3,
+        )
+        self.assertEqual(int(np.count_nonzero(out[45:65, 90:103])), 0)
+
 
 if __name__ == '__main__':
     unittest.main()

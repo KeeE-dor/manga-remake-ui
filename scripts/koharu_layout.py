@@ -721,11 +721,14 @@ def _trace_protruding_ink(protruding, base_gray, top_gray, r):
 
 def _strong_ink_mask(base_gray, top_gray):
     diff = cv2.absdiff(base_gray, top_gray)
-    kernel = np.ones((3, 3), np.uint8)
-    ink = ((base_gray < 110) & (cv2.erode(top_gray, kernel) > 150)) | (
-        (top_gray < 110) & (cv2.erode(base_gray, kernel) > 150)
+    k3 = np.ones((3, 3), np.uint8)
+    dark_ink = ((base_gray < 110) & (cv2.erode(top_gray, k3) > 150)) | (
+        (top_gray < 110) & (cv2.erode(base_gray, k3) > 150)
     )
-    return diff, ink & (diff > 95)
+    light_ink = ((base_gray > 195) & (cv2.dilate(top_gray, k3) < 95)) | (
+        (top_gray > 195) & (cv2.dilate(base_gray, k3) < 95)
+    )
+    return diff, (dark_ink | light_ink) & (diff > 95)
 
 
 def _find_owner_room(region, reg_bbox, room_parents):
@@ -1063,9 +1066,37 @@ def _room_changed_text_cover(exp_sub, exp_bbox, base_gray, top_gray, diff, stron
     changed = exp_sub & (
         (b_ink & (~t_ink)) | (t_ink & (~b_ink)) | (b_ink & t_ink & (diff_s > 35)) | strong_s
     )
+    rim_r = min(6, max(4, r + 1))
+    inner = exp_sub & (~grow(~exp_sub, rim_r))
+    if inner.any():
+        k7 = np.ones((7, 7), np.uint8)
+        shifted_rim = (~inner) & (cv2.erode(bg_s, k7) < 165) & (cv2.erode(tg_s, k7) < 165)
+        changed = changed & (~shifted_rim)
+        n_c, c_lbl = cv2.connectedComponents(changed.astype(np.uint8), connectivity=8)
+        c_hit = np.zeros(n_c, dtype=bool)
+        c_hit[np.unique(c_lbl[changed & inner])] = True
+        c_hit[0] = False
+        changed = c_hit[c_lbl]
     if not changed.any():
         return changed
     return grow(changed, max(2, r)) & exp_sub
+
+
+def _filter_recovered_components(cand, base_gray, top_gray):
+    h, w = base_gray.shape[:2]
+    n_k, k_lbl, k_stats, _ = cv2.connectedComponentsWithStats(cand.astype(np.uint8), connectivity=8)
+    recovered = np.zeros((h, w), dtype=bool)
+    for i in range(1, n_k):
+        area = int(k_stats[i, cv2.CC_STAT_AREA])
+        if area < 12:
+            continue
+        x, y = int(k_stats[i, cv2.CC_STAT_LEFT]), int(k_stats[i, cv2.CC_STAT_TOP])
+        rw, rh = int(k_stats[i, cv2.CC_STAT_WIDTH]), int(k_stats[i, cv2.CC_STAT_HEIGHT])
+        sub = k_lbl[y:y + rh, x:x + rw] == i
+        if area >= 64 and _is_shifted_unchanged_art(sub, (y, y + rh, x, x + rw), base_gray, top_gray, area):
+            continue
+        recovered[y:y + rh, x:x + rw] |= sub
+    return recovered
 
 
 def _trace_local_changed_ink(
@@ -1074,7 +1105,6 @@ def _trace_local_changed_ink(
     seed = non_plain_cover & (~plain_cover) & valid_top
     if not seed.any():
         return non_plain_cover, 0
-    h, w = base_gray.shape[:2]
     search_r = min(64, max(28, r * 9))
     k5 = np.ones((5, 5), np.uint8)
     b_min5, t_min5 = cv2.erode(base_gray, k5), cv2.erode(top_gray, k5)
@@ -1091,30 +1121,26 @@ def _trace_local_changed_ink(
     c_hit = np.zeros(n_c, dtype=bool)
     c_hit[np.unique(c_lbl[seed])] = True
     c_hit[0] = False
-    light_r = float(max(16, r * 4))
-    cand = ((c_hit[c_lbl] & dark_changed) | ((dist <= light_r) & light_changed)) & (~non_plain_cover) & valid_top
-    if not cand.any():
+    cand_dark = c_hit[c_lbl] & dark_changed & (~non_plain_cover) & valid_top
+    dark_seed = seed & ((b_max5 < 90) | (t_max5 < 90))
+    if dark_seed.any() and light_changed.any():
+        d_dark = cv2.distanceTransform((~dark_seed).astype(np.uint8), cv2.DIST_L2, 3)
+        cand_light = (d_dark <= float(max(16, r * 4))) & light_changed & (~non_plain_cover) & valid_top
+    else:
+        cand_light = np.zeros_like(cand_dark)
+    if not (cand_dark.any() or cand_light.any()):
         return non_plain_cover, 0
-    n_k, k_lbl, k_stats, _ = cv2.connectedComponentsWithStats(cand.astype(np.uint8), connectivity=8)
-    recovered = np.zeros((h, w), dtype=bool)
-    for i in range(1, n_k):
-        area = int(k_stats[i, cv2.CC_STAT_AREA])
-        if area < 12:
-            continue
-        x, y = int(k_stats[i, cv2.CC_STAT_LEFT]), int(k_stats[i, cv2.CC_STAT_TOP])
-        rw, rh = int(k_stats[i, cv2.CC_STAT_WIDTH]), int(k_stats[i, cv2.CC_STAT_HEIGHT])
-        sub = k_lbl[y:y + rh, x:x + rw] == i
-        if area >= 64 and _is_shifted_unchanged_art(sub, (y, y + rh, x, x + rw), base_gray, top_gray, area):
-            continue
-        recovered[y:y + rh, x:x + rw] |= sub
-    if not recovered.any():
+    rec_dark = _filter_recovered_components(cand_dark, base_gray, top_gray) if cand_dark.any() else cand_dark
+    rec_light = _filter_recovered_components(cand_light, base_gray, top_gray) if cand_light.any() else cand_light
+    if not (rec_dark.any() or rec_light.any()):
         return non_plain_cover, 0
-    grown = grow(recovered, max(2, r)) & (~unchanged_wall) & valid_top
-    added = (recovered | grown) & (~non_plain_cover)
+    grown_dark = (grow(rec_dark, max(2, r)) & (~unchanged_wall) & valid_top) if rec_dark.any() else rec_dark
+    grown_light = (grow(rec_light, 2) & valid_top) if rec_light.any() else rec_light
+    added = (rec_dark | grown_dark | rec_light | grown_light) & (~non_plain_cover)
     return non_plain_cover | added, int(np.count_nonzero(added))
 
 
-def _extend_oob_plain_bubbles(active_plain_cores, seed_cover, rooms, room_parents, base_gray, valid_top, r, mask_coverage=MASK_COVERAGE_TEXT_ONLY):
+def _extend_oob_plain_bubbles(active_plain_cores, rooms, room_parents, base_gray, valid_top, r, mask_coverage=MASK_COVERAGE_TEXT_ONLY):
     h, w = base_gray.shape[:2]
     oob = ~valid_top
     oob_ext = np.zeros((h, w), dtype=bool)
@@ -1126,7 +1152,8 @@ def _extend_oob_plain_bubbles(active_plain_cores, seed_cover, rooms, room_parent
         if not (np.any(active_plain_cores[y0:y1, x0:x1] & p_sub) and np.any(oob[y0:y1, x0:x1] & p_sub)):
             continue
         sl = _bbox_slices(p_bbox, r + 4, h, w)
-        p_s, sc_s, oob_s, bg_s = _roi_to_window(p_sub, p_bbox, sl), seed_cover[sl], oob[sl], base_gray[sl]
+        p_s, oob_s, bg_s = _roi_to_window(p_sub, p_bbox, sl), oob[sl], base_gray[sl]
+        ap_s = active_plain_cores[sl] & valid_top[sl]
         dark = bg_s < 185
         wall_seed = dark & grow(~p_s, 2)
         bubble_wall = np.zeros_like(dark)
@@ -1136,8 +1163,8 @@ def _extend_oob_plain_bubbles(active_plain_cores, seed_cover, rooms, room_parent
             w_hit[np.unique(w_lbl[wall_seed])] = True
             w_hit[0] = False
             bubble_wall = w_hit[w_lbl]
-        passable = p_s & (~bubble_wall) & (sc_s | oob_s)
-        seed = passable & sc_s
+        passable = p_s & (~bubble_wall) & (ap_s | oob_s)
+        seed = passable & ap_s
         if not seed.any():
             continue
         n_f, f_lbl = cv2.connectedComponents(passable.astype(np.uint8), connectivity=4)
@@ -1158,6 +1185,7 @@ def _apply_active_rooms(
     base_gray, top_gray, diff, prior, strong, r,
     plain_cover, non_plain_cover, text, active_plain_cores,
     mask_coverage=MASK_COVERAGE_TEXT_ONLY,
+    room_text_cover=None,
 ):
     h, w = base_gray.shape[:2]
     for idx in active_room_indices:
@@ -1177,6 +1205,8 @@ def _apply_active_rooms(
                     tc = _room_changed_text_cover(exp_roi[0], exp_roi[1], base_gray, top_gray, diff, strong, r)
                     _write_roi_or(non_plain_cover, tc, exp_roi[1])
                     _write_roi_or(text, tc, exp_roi[1])
+                    if room_text_cover is not None:
+                        _write_roi_or(room_text_cover, tc, exp_roi[1])
             continue
         sl = _bbox_slices(p_bbox, r, h, w)
         core_s = _roi_to_window(core[0], core[1], sl) if isinstance(core, tuple) else core[sl]
@@ -1285,11 +1315,13 @@ def _collect_changed_regions(
         non_plain_cover |= prior_pad
         text |= prior_pad
     plain_cover = np.zeros((h, w), dtype=bool)
+    room_text_cover = np.zeros((h, w), dtype=bool)
     _apply_active_rooms(
         active_room_indices, rooms, room_parents,
         base_gray, top_gray, diff, prior, strong, r,
         plain_cover, non_plain_cover, text, active_plain_cores,
         mask_coverage=mask_coverage,
+        room_text_cover=room_text_cover,
     )
     non_plain_cover, recovered_ink_px = _trace_local_changed_ink(
         non_plain_cover, plain_cover, base_gray, top_gray, valid_top, unchanged_wall, r,
@@ -1305,7 +1337,7 @@ def _collect_changed_regions(
     non_plain_cover &= valid_top
     text = (text | non_plain_cover) & valid_top
     glyph_shield = cv2.erode(active_glyphs.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0 if active_glyphs.any() else np.zeros((h, w), dtype=bool)
-    return plain_cover | non_plain_cover, plain_cover, text, active_plain_cores, strong, glyph_shield, recovered_ink_px
+    return plain_cover | non_plain_cover, plain_cover, text, active_plain_cores, strong | (room_text_cover & valid_top), glyph_shield, recovered_ink_px
 
 
 def _protect_external_lineart(cover, active_plain_cores, base_gray, top_gray, glyph_shield=None):
@@ -1343,7 +1375,7 @@ def compose(base, top, raw, translated, prior, valid_bounds=None, mask_expand=MA
     oob_plain_px = 0
     if valid_bounds is not None and (~valid_top).any() and active_plain_cores.any():
         oob_ext = _extend_oob_plain_bubbles(
-            active_plain_cores, cover | active_plain_cores, rooms, room_parents, base_gray, valid_top, r,
+            active_plain_cores, rooms, room_parents, base_gray, valid_top, r,
             mask_coverage=mask_coverage,
         )
         oob_plain_px = int(np.count_nonzero(oob_ext))
