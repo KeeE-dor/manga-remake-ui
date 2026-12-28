@@ -1089,21 +1089,33 @@ def _unowned_glyphs(raw, translated, room_parents):
     return out
 
 
+def _pack_room_with_parent(reg, sl, h, w):
+    rb = _mask_bbox(reg)
+    reg_sub = np.ascontiguousarray(reg[rb[0]:rb[1], rb[2]:rb[3]])
+    reg_bbox = (sl[0].start + rb[0], sl[0].start + rb[1], sl[1].start + rb[2], sl[1].start + rb[3])
+    p_sl = _bbox_slices(reg_bbox, 2, h, w)
+    p_win = grow(_roi_to_window(reg_sub, reg_bbox, p_sl), 2)
+    pb = _mask_bbox(p_win)
+    p_sub = np.ascontiguousarray(p_win[pb[0]:pb[1], pb[2]:pb[3]])
+    p_bbox = (p_sl[0].start + pb[0], p_sl[0].start + pb[1], p_sl[1].start + pb[2], p_sl[1].start + pb[3])
+    return (reg_sub, reg_bbox), (p_sub, p_bbox)
+
+
 def _find_enclosed_room_for_glyph(
-    g_sub, g_bbox, wall, passable, base_gray, top_gray, valid_top, min_fill, interior_fn, open_r=0,
+    g_sub, g_bbox, wall, passable, base_gray, top_gray, valid_top, min_fill,
+    interior_fn, open_r=0, cand_union=None,
 ):
     h, w = base_gray.shape[:2]
     g_area = int(np.count_nonzero(g_sub))
     bh, bw = g_bbox[1] - g_bbox[0], g_bbox[3] - g_bbox[2]
-    pad = max(80, min(int(min(h, w) * 0.22), max(bh, bw) * 2))
+    pad = min(max(48, int(min(h, w) * 0.28)), max(80, max(bh, bw) * 4))
     sl = _bbox_slices(g_bbox, pad, h, w)
-    g_win = _roi_to_window(g_sub, g_bbox, sl)
     pass_win = passable[sl]
     flood_win = pass_win
     if open_r > 0:
         k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * open_r + 1, 2 * open_r + 1))
         flood_win = cv2.morphologyEx(pass_win.astype(np.uint8), cv2.MORPH_OPEN, k_open) > 0
-    seed = grow(g_win, 3) & flood_win
+    seed = grow(_roi_to_window(g_sub, g_bbox, sl), 3) & flood_win
     if int(np.count_nonzero(seed)) < 24:
         return None
     n_lbl, lbl = cv2.connectedComponents(flood_win.astype(np.uint8), connectivity=4)
@@ -1119,8 +1131,10 @@ def _find_enclosed_room_for_glyph(
             return None
     reg = _fill_holes_sub(reg)
     r_area = int(np.count_nonzero(reg))
-    max_area = min(int(h * w * 0.03), max(4000, g_area * 10))
-    if not (120 <= r_area <= max_area) or (g_area / float(r_area)) < min_fill:
+    occ_area = int(np.count_nonzero(cand_union[sl] & reg)) if cand_union is not None else 0
+    eff_g_area = max(g_area, occ_area)
+    max_area = min(int(h * w * 0.035), max(4000, eff_g_area * 10))
+    if not (120 <= r_area <= max_area) or (eff_g_area / float(r_area)) < min_fill:
         return None
     outer_rim = grow(reg, 2) & (~reg)
     if not outer_rim.any() or float(wall[sl][outer_rim].mean()) < 0.78:
@@ -1129,23 +1143,18 @@ def _find_enclosed_room_for_glyph(
     if not interior_fn(reg, bg_w, tg_w):
         return None
     _, strong_w = _strong_ink_mask(bg_w, tg_w)
-    if int(np.count_nonzero(strong_w & reg & valid_top[sl])) < 10:
+    if int(np.count_nonzero(strong_w & reg & valid_top[sl])) < max(10, int(r_area * 0.005)):
         return None
-    rb = _mask_bbox(reg)
-    wy0, wx0 = sl[0].start, sl[1].start
-    reg_sub = np.ascontiguousarray(reg[rb[0]:rb[1], rb[2]:rb[3]])
-    reg_bbox = (wy0 + rb[0], wy0 + rb[1], wx0 + rb[2], wx0 + rb[3])
-    p_sl = _bbox_slices(reg_bbox, 2, h, w)
-    p_win = grow(_roi_to_window(reg_sub, reg_bbox, p_sl), 2)
-    pb = _mask_bbox(p_win)
-    p_sub = np.ascontiguousarray(p_win[pb[0]:pb[1], pb[2]:pb[3]])
-    p_bbox = (p_sl[0].start + pb[0], p_sl[0].start + pb[1], p_sl[1].start + pb[2], p_sl[1].start + pb[3])
-    return (reg_sub, reg_bbox), (p_sub, p_bbox)
+    return _pack_room_with_parent(reg, sl, h, w)
 
 
 def _scan_enclosed_rooms(
     cands, room_parents, wall, passable, base_gray, top_gray, valid_top, min_fill, interior_fn, open_r=0,
 ):
+    h, w = base_gray.shape[:2]
+    cand_union = np.zeros((h, w), dtype=bool)
+    for g_sub, (y0, y1, x0, x1), _ in cands:
+        cand_union[y0:y1, x0:x1] |= g_sub
     all_parents = list(room_parents)
     found_rooms, found_parents = [], []
     for g_sub, g_bbox, g_area in cands:
@@ -1153,7 +1162,8 @@ def _scan_enclosed_rooms(
         if owner_idx is not None and ov >= 0.40 * g_area:
             continue
         res = _find_enclosed_room_for_glyph(
-            g_sub, g_bbox, wall, passable, base_gray, top_gray, valid_top, min_fill, interior_fn, open_r=open_r,
+            g_sub, g_bbox, wall, passable, base_gray, top_gray, valid_top,
+            min_fill, interior_fn, open_r=open_r, cand_union=cand_union,
         )
         if res is not None:
             found_rooms.append(res[0])

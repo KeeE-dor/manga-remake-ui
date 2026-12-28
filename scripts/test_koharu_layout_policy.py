@@ -2037,6 +2037,56 @@ class LayoutBoundaryFixTests(unittest.TestCase):
         self.assertLess(rx1, 290)
         self.assertTrue(reg_sub.any())
 
+    def test_discover_spiky_white_room_multi_glyph_long_tail_and_reject_noise(self):
+        h, w = 800, 800
+        base = np.full((h, w, 3), 155, dtype=np.uint8)
+        base[::2, ::2] = 205
+        top = base.copy()
+        # Closed spiky white bubble (~9000 px) with a long diagonal tail extending past old 80px pad
+        pts = np.array([
+            [260, 290], [320, 278], [368, 286], [395, 232], [386, 302],
+            [396, 355], [330, 368], [262, 358], [250, 324],
+        ], dtype=np.int32)
+        for img in (base, top):
+            kl.cv2.fillPoly(img, [pts], (252, 252, 252))
+            kl.cv2.polylines(img, [pts], True, (15, 15, 15), 4)
+        # 3 independent small glyphs (each ~576 px < 8% of room; union 1728 px > 15% of room)
+        glyphs = []
+        for x0 in (285, 318, 351):
+            kl.cv2.rectangle(base, (x0, 310), (x0 + 24, 334), (15, 15, 15), -1)
+            g = np.zeros((h, w), dtype=bool)
+            g[310:334, x0:x0 + 24] = True
+            glyphs.append(g)
+        # Undetected JP residual tail inside the spiky bubble
+        kl.cv2.rectangle(base, (330, 290), (354, 304), (15, 15, 15), -1)
+        # Reject case 1: large unchanged white box (~12000 px) with <0.5% edge noise (20 px)
+        for img in (base, top):
+            kl.cv2.rectangle(img, (100, 500), (200, 620), (252, 252, 252), -1)
+            kl.cv2.rectangle(img, (100, 500), (200, 620), (15, 15, 15), 4)
+        kl.cv2.rectangle(top, (110, 510), (114, 515), (15, 15, 15), -1)
+        g_noise = np.zeros((h, w), dtype=bool)
+        g_noise[530:560, 125:165] = True
+        # Reject case 2: single small glyph (~480 px, 4% fill ratio) on white box (~12000 px)
+        for img in (base, top):
+            kl.cv2.rectangle(img, (400, 500), (500, 620), (252, 252, 252), -1)
+            kl.cv2.rectangle(img, (400, 500), (500, 620), (15, 15, 15), 4)
+        kl.cv2.rectangle(base, (440, 548), (460, 572), (15, 15, 15), -1)
+        g_small = np.zeros((h, w), dtype=bool)
+        g_small[548:572, 440:460] = True
+
+        raw = [glyphs + [g_noise, g_small], [], [], []]
+        mask, _ = kl.compose(
+            base, top, raw, [[], [], [], []],
+            np.zeros((h, w), dtype=np.uint8), valid_bounds=np.ones((h, w), dtype=bool),
+        )
+        self.assertEqual(kl._LAST_COMPOSE_STATS['spiky_rooms'], 1)
+        # Residual JP tail erased and surrounding screentone stays untouched
+        self.assertTrue((mask[290:304, 330:354] == 255).all())
+        self.assertEqual(int(np.count_nonzero(mask[200:225, 250:420] >= 128)), 0)
+        # Noise box and low-fill single-glyph box remain unpromoted (below g_small y=548..572)
+        self.assertEqual(int(np.count_nonzero(mask[500:620, 100:200] >= 128)), 0)
+        self.assertEqual(int(np.count_nonzero(mask[585:615, 410:490] >= 128)), 0)
+
 
 if __name__ == '__main__':
     unittest.main()
