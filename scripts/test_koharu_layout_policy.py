@@ -21,6 +21,7 @@ def _ensure_stub_deps():
         cv2_mod = types.ModuleType('cv2')
         cv2_mod.COLOR_RGB2GRAY = 0
         cv2_mod.INTER_NEAREST = 0
+        cv2_mod.INTER_LINEAR = 1
         cv2_mod.INTER_CUBIC = 2
         cv2_mod.INTER_AREA = 3
         cv2_mod.BORDER_REPLICATE = 1
@@ -1514,6 +1515,527 @@ class AlignmentAndEnhancementTests(unittest.TestCase):
         # OOB zone must have strictly zero mask and zero review text
         self.assertEqual(int(np.count_nonzero(m_compact[~valid_bounds])), 0)
         self.assertEqual(int(np.count_nonzero(t_compact[~valid_bounds])), 0)
+
+
+@unittest.skipUnless(hasattr(kl.cv2, 'findContours'), 'requires real OpenCV')
+class AlignmentAndMaskingFixesTests(unittest.TestCase):
+    def _make_grid_page(self, h=280, w=220):
+        img = np.full((h, w, 3), 246, dtype=np.uint8)
+        for y in range(20, h - 20, 26):
+            kl.cv2.line(img, (14, y), (w - 14, y), (22, 22, 22), 3)
+        for x in range(20, w - 20, 26):
+            kl.cv2.line(img, (x, 14), (x, h - 14), (22, 22, 22), 3)
+        kl.cv2.circle(img, (w // 2, h // 2), 36, (25, 25, 25), 3)
+        return img
+
+    def _parse_logs(self, stderr_text):
+        return [kl.json.loads(ln[len('@KHL_LOG '):]) for ln in stderr_text.splitlines() if ln.startswith('@KHL_LOG ')]
+
+    def _unpack_response(self, data, w, h):
+        hdr = struct.unpack('<4sIII', data[:16])
+        body, s = data[16:], w * h
+        top = np.frombuffer(body[:s * 3], np.uint8).reshape(h, w, 3)
+        mask = np.frombuffer(body[s * 3:s * 4], np.uint8).reshape(h, w)
+        text = np.frombuffer(body[s * 4:s * 5], np.uint8).reshape(h, w)
+        return hdr, top, mask, text
+
+    def test_fix1_border_replicate_no_white_bleed_and_trim_white_scan_rim(self):
+        # 1A: BORDER_REPLICATE prevents bright white interpolation bleed on dark edges
+        h, w = 200, 200
+        dark_top = np.full((h, w, 3), 25, dtype=np.uint8)
+        H = np.float64([[1.0, 0.0, 6.4], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        warped, ib = kl._warp_perspective_with_bounds(dark_top, H, w, h, kl.cv2.INTER_CUBIC)
+        self.assertFalse(ib[:, :6].any())
+        self.assertTrue(ib[:, 7:].all())
+        # Boundary pixel right inside in_bounds must stay dark (~25), never pulled toward 255
+        self.assertLess(int(warped[100, 7, 0]), 35)
+
+        # 1B: _trim_white_scan_rim trims baked-in scanner white strips on dark base
+        bg = np.full((300, 300), 40, dtype=np.uint8)
+        tg = bg.copy()
+        tg[:, :7] = 252  # 7px left white scan strip
+        tg[:, 7] = 240   # 1px transition
+        tg[-6:, :] = 250  # 6px bottom white scan strip
+        ib_in = np.ones((300, 300), dtype=bool)
+        ib_out, removed = kl._trim_white_scan_rim(bg, tg, ib_in)
+        self.assertGreater(removed, 0)
+        self.assertFalse(ib_out[150, :9].any())
+        self.assertFalse(ib_out[-8:, 150].any())
+        self.assertTrue(ib_out[150, 150])
+
+        # Genuine shared white margins on both base and top must NOT be trimmed
+        bg_m = np.full((300, 300), 250, dtype=np.uint8)
+        bg_m[30:270, 30:270] = 45
+        ib_same, removed_same = kl._trim_white_scan_rim(bg_m, bg_m.copy(), ib_in)
+        self.assertEqual(removed_same, 0)
+        self.assertTrue(np.array_equal(ib_same, ib_in))
+
+        # serve() applies rim trimming in align_only mode too and logs rim_trim_px
+        base_rgb = np.repeat(bg[:, :, None], 3, axis=2)
+        top_rgb = np.repeat(tg[:, :, None], 3, axis=2)
+        prior = np.zeros((300, 300), dtype=np.uint8)
+        payload = struct.pack('<III', 300, 300, kl.FLAG_ALIGN_ONLY) + base_rgb.tobytes() + top_rgb.tobytes() + prior.tobytes()
+        writer, err_buf = io.BytesIO(), io.StringIO()
+        with mock.patch.object(kl, 'Detector', return_value=_FakeDetector(device='cpu')), \
+             contextlib.redirect_stderr(err_buf):
+            kl.serve(Path('.'), io.BytesIO(payload), writer)
+        _hdr, out_top, _m, _t = self._unpack_response(writer.getvalue(), 300, 300)
+        self.assertTrue((out_top[150, :7] == 40).all())
+        logs = self._parse_logs(err_buf.getvalue())
+        self.assertGreater(logs[-1]['rim_trim_px'], 0)
+        self.assertLess(logs[-1]['in_bounds_pct'], 100.0)
+
+    def test_fix1c_valid_bounds_skips_redundant_oob_border_clipping(self):
+        h, w = 240, 220
+        base = np.full((h, w, 3), 35, dtype=np.uint8)
+        top = base.copy()
+        # Top has a bright white strip on the right 28px (e.g. edge-bleeding white bubble)
+        # while base had dark art + a JP vertical bar erased in top.
+        top[:, w - 28:] = 255
+        kl.cv2.rectangle(base, (w - 22, 90), (w - 10, 140), (10, 10, 10), -1)
+        g = np.zeros((h, w), dtype=bool)
+        g[90:140, w - 22:w - 10] = True
+        raw, translated = [[g], [], [], []], [[], [], [], []]
+        prior = np.zeros((h, w), dtype=np.uint8)
+        # With explicit valid_bounds all-True, _detect_oob_border must NOT clip the right 28px
+        mask_explicit, _ = kl.compose(base, top, raw, translated, prior, valid_bounds=np.ones((h, w), dtype=bool))
+        self.assertTrue((mask_explicit[95:135, w - 20:w - 12] == 255).all())
+        # With valid_bounds=None, backward-compatible _detect_oob_border still clips it
+        mask_auto, _ = kl.compose(base, top, raw, translated, prior, valid_bounds=None)
+        self.assertEqual(int(np.count_nonzero(mask_auto[:, w - 28:] >= 128)), 0)
+
+    def test_fix2_native_top_prior_protocol_and_roma_warp_modes(self):
+        self.assertEqual(kl.FLAG_NATIVE_TOP_PRIOR, 16)
+        h, w, th, tw = 300, 240, 240, 192
+        base = self._make_grid_page(h, w)
+        # Homography warp of top_prior: native top is scaled (0.72, 0.70) and shifted
+        M_b2t = np.float64([[0.72, 0.0, -18.0], [0.0, 0.70, 12.0], [0.0, 0.0, 1.0]])
+        top_native = kl.cv2.warpPerspective(base, M_b2t, (tw, th), flags=kl.cv2.INTER_CUBIC, borderMode=kl.cv2.BORDER_REPLICATE)
+        base_spot = np.zeros((h, w), dtype=np.uint8)
+        base_spot[120:150, 100:140] = 255
+        top_prior_h = kl.cv2.warpPerspective(base_spot, M_b2t, (tw, th), flags=kl.cv2.INTER_LINEAR, borderMode=kl.cv2.BORDER_CONSTANT, borderValue=0)
+        ph, pw = 60, 48
+        yy, xx = np.mgrid[:ph, :pw]
+        bx, by = (xx + 0.5) / pw * w - 0.5, (yy + 0.5) / ph * h - 0.5
+        tx, ty = M_b2t[0, 0] * bx + M_b2t[0, 2], M_b2t[1, 1] * by + M_b2t[1, 2]
+        warp_h = np.stack([(tx + 0.5) / tw * 2.0 - 1.0, (ty + 0.5) / th * 2.0 - 1.0], axis=-1).astype(np.float32)
+        conf = np.full((ph, pw), 0.95, dtype=np.float32)
+        _al, ib_h, m_h, wp_h = kl._apply_roma_warp_with_bounds(
+            base, top_native, [[], [], [], []], warp_h, conf, warp_mode=kl.WARP_GLOBAL_H, top_prior=top_prior_h
+        )
+        self.assertEqual(m_h['mode'], 'homography')
+        self.assertGreater(int(wp_h[135, 120]), 220)
+        self.assertEqual(int(wp_h[~ib_h].max()) if (~ib_h).any() else 0, 0)
+
+        # Smooth nonrigid warp of top_prior
+        yy_f, xx_f = np.mgrid[:h, :w].astype(np.float32)
+        bend = 8.0 * np.sin(np.pi * yy_f / h)
+        top_bent = kl.cv2.remap(base, xx_f - bend, yy_f, interpolation=kl.cv2.INTER_CUBIC, borderMode=kl.cv2.BORDER_REPLICATE)
+        prior_bent = kl.cv2.remap(base_spot, xx_f - bend, yy_f, interpolation=kl.cv2.INTER_LINEAR, borderMode=kl.cv2.BORDER_CONSTANT, borderValue=0)
+        tx_b = bx + 8.0 * np.sin(np.pi * by / h)
+        warp_b = np.stack([(tx_b + 0.5) / w * 2.0 - 1.0, (by + 0.5) / h * 2.0 - 1.0], axis=-1).astype(np.float32)
+        _al_b, _ib_b, m_b, wp_b = kl._apply_roma_warp_with_bounds(
+            base, top_bent, [[], [], [], []], warp_b, conf, warp_mode=kl.WARP_SMOOTH_NONRIGID, top_prior=prior_bent
+        )
+        self.assertEqual(m_b['mode'], 'smooth_nonrigid')
+        self.assertGreater(int(wp_b[135, 120]), 200)
+
+        # Panel affine warp of top_prior
+        p1, p2 = np.zeros((h, w), dtype=bool), np.zeros((h, w), dtype=bool)
+        p1[10:142, 10:230] = True
+        p2[158:290, 10:230] = True
+        sx, sy = tw / float(w), th / float(h)
+        M_sh = np.float32([[1.0, 0.0, 9.0], [0.0, 1.0, -5.0]])
+        base_split = base.copy()
+        base_split[150:, :] = kl.cv2.warpAffine(base, M_sh, (w, h), borderMode=kl.cv2.BORDER_REPLICATE)[150:, :]
+        top_panel = kl.cv2.resize(base_split, (tw, th), interpolation=kl.cv2.INTER_AREA)
+        spot_bot = np.zeros((h, w), dtype=np.uint8)
+        spot_bot[205:235, 100:140] = 255
+        spot_bot_sh = kl.cv2.warpAffine(spot_bot, M_sh, (w, h), flags=kl.cv2.INTER_LINEAR, borderMode=kl.cv2.BORDER_CONSTANT, borderValue=0)
+        prior_panel = kl.cv2.resize(spot_bot_sh, (tw, th), interpolation=kl.cv2.INTER_LINEAR)
+        tx_p = np.where(by >= 150.0, (bx + 9.0) * sx, bx * sx)
+        ty_p = np.where(by >= 150.0, (by - 5.0) * sy, by * sy)
+        warp_p = np.stack([(tx_p + 0.5) / tw * 2.0 - 1.0, (ty_p + 0.5) / th * 2.0 - 1.0], axis=-1).astype(np.float32)
+        _al_p, _ib_p, m_p, wp_p = kl._apply_roma_warp_with_bounds(
+            base, top_panel, [[], [], [], [p1, p2]], warp_p, conf, warp_mode=kl.WARP_PANEL_AFFINE, top_prior=prior_panel
+        )
+        self.assertGreaterEqual(m_p['panel_hits'], 1)
+        self.assertGreater(int(wp_p[220, 120]), 200)
+
+        # Wire protocol + serve() merging warped top_prior masked by in_bounds into prior
+        pw_s, ph_s, tw_s, th_s = 12, 10, 6, 10
+        base_s = np.full((ph_s, pw_s, 3), 50, dtype=np.uint8)
+        top_s = np.full((th_s, tw_s, 3), 180, dtype=np.uint8)
+        prior_s = np.zeros((ph_s, pw_s), dtype=np.uint8)
+        prior_s[1:3, 1:3] = 200
+        top_prior_s = np.full((th_s, tw_s), 255, dtype=np.uint8)
+        flags = kl.FLAG_NATIVE_TOP | kl.FLAG_NATIVE_TOP_PRIOR
+        payload = (
+            struct.pack('<III', pw_s, ph_s, flags)
+            + struct.pack('<II', tw_s, th_s)
+            + base_s.tobytes() + top_s.tobytes() + prior_s.tobytes() + top_prior_s.tobytes()
+        )
+        seen = {}
+
+        def _cap_compose(_b, _t, _r, _tr, p, valid_bounds=None, mask_expand=1):
+            seen['prior'] = p.copy()
+            seen['vb'] = valid_bounds.copy()
+            return np.zeros((ph_s, pw_s), dtype=np.uint8), np.zeros((ph_s, pw_s), dtype=np.uint8)
+
+        with mock.patch.object(kl, 'Detector', return_value=_FakeDetector(device='cpu')), \
+             mock.patch.object(kl, 'compose', side_effect=_cap_compose):
+            kl.serve(Path('.'), io.BytesIO(payload), io.BytesIO())
+        # Center-resized 6x10 sits in cols 3..9; base prior (cols 1..3) kept, warped top_prior added only inside in_bounds
+        self.assertEqual(int(seen['prior'][1, 1]), 200)
+        self.assertTrue((seen['prior'][:, 3:9] == 255).all())
+        self.assertTrue((seen['prior'][5:, :3] == 0).all())
+
+        # Mocked _apply_roma_warp with top_prior falls back cleanly to resized top_prior
+        mock_tp = np.full((6, 4), 240, dtype=np.uint8)
+        with mock.patch.object(kl, 'load_roma', return_value=_FakeRoMa()), \
+             mock.patch.object(kl, '_resolve_device', return_value='cpu'), \
+             mock.patch.object(kl, '_apply_roma_warp', side_effect=lambda b, *_a: b.copy()):
+            w_out, ib_out, _m_out, wp_out = kl.refine(
+                np.zeros((10, 8, 3), np.uint8), np.zeros((6, 4, 3), np.uint8), [[], [], [], []],
+                Path('.'), return_bounds=True, top_prior=mock_tp,
+            )
+        self.assertEqual(w_out.shape, (10, 8, 3))
+        self.assertEqual(ib_out.shape, (10, 8))
+        self.assertEqual(wp_out.shape, (10, 8))
+        self.assertTrue((wp_out == 240).all())
+
+        # Mocked refine returning 3-tuple still handles top_prior cleanly in _align_page_top
+        m_mock = {'mode': 'mock', 'p90_res': 0.0, 'grad_before': 0.0, 'grad_after': 0.0, 'panel_hits': 0, 'in_bounds_pct': 100.0}
+        with mock.patch.object(kl, 'refine', return_value=(np.zeros((10, 8, 3), np.uint8), np.ones((10, 8), bool), m_mock)):
+            _a, _ib, _m, _ms, wp_fb = kl._align_page_top(
+                np.zeros((10, 8, 3), np.uint8), np.zeros((6, 4, 3), np.uint8), [[], [], [], []],
+                Path('.'), None, dict(kl._DEFAULT_ALIGN_OPTS), True, 8, 10, top_prior=mock_tp,
+            )
+        self.assertEqual(wp_fb.shape, (10, 8))
+        self.assertTrue((wp_fb == 240).all())
+
+    def test_fix3_prior_dilation_wide_halo_and_white_pill_box_on_black(self):
+        # Case A: white-outlined text on pitch-black bg where CTD prior only marks tight white interior
+        h, w = 360, 360
+        base = np.full((h, w, 3), 12, dtype=np.uint8)
+        top = base.copy()
+        # Base has white-filled dark-outlined text in top-left; top erases it to black
+        kl.cv2.rectangle(base, (34, 34), (72, 72), (250, 250, 250), -1)
+        kl.cv2.rectangle(base, (40, 40), (66, 66), (18, 18, 18), 4)
+        # Wide 8px white halo around black text on dark hair (replaced by dark hair in top)
+        kl.cv2.rectangle(base, (184, 34), (238, 78), (252, 252, 252), -1)
+        kl.cv2.rectangle(base, (193, 43), (229, 69), (15, 15, 15), -1)
+        kl.cv2.rectangle(base, (203, 50), (219, 62), (252, 252, 252), -1)
+        # Rounded white author credit pill box in top over pitch-black base at bottom (<2.5% page area)
+        kl.cv2.rectangle(top, (60, 240), (170, 268), (250, 250, 250), -1)
+        kl.cv2.rectangle(top, (84, 246), (146, 262), (15, 15, 15), -1)
+        # Add screentone strip on far right to verify zero leakage onto screentone
+        base[:, 310:] = 160
+        base[::2, 310::2] = 195
+        top[:, 310:] = base[:, 310:]
+
+        prior = np.zeros((h, w), dtype=np.uint8)
+        prior[42:64, 42:64] = 255     # tight inner patch of white-outlined text
+        prior[246:262, 84:146] = 255  # only inner black text of the white pill box
+        g_halo = np.zeros((h, w), dtype=bool)
+        g_halo[43:69, 193:229] = True  # tight black stroke, 9px halo extends to x=184..238
+
+        mask, _ = kl.compose(base, top, [[g_halo], [], [], []], [[], [], [], []], prior, valid_bounds=np.ones((h, w), dtype=bool))
+        # Tight white-outlined prior kept
+        self.assertTrue((mask[44:62, 44:62] == 255).all())
+        # Wide 7-8px white halo absorbed out to x=185..192 (beyond r+1=3px glyph dilation at x=190)
+        self.assertTrue((mask[46:66, 185:192] == 255).all())
+        # Rounded white pill box ends 22px away from text (x=62..84 and x=146..168) fully absorbed
+        self.assertTrue((mask[244:264, 62:84] == 255).all())
+        self.assertTrue((mask[244:264, 146:168] == 255).all())
+        # Surrounding screentone untouched
+        self.assertEqual(int(np.count_nonzero(mask[:, 310:] >= 128)), 0)
+
+    def test_fix4_and_fix5_enclosed_spiky_white_and_solid_black_rooms(self):
+        h, w = 560, 560
+        base = np.full((h, w, 3), 160, dtype=np.uint8)
+        base[::2, ::2] = 195  # gray screentone everywhere outside bubbles
+        top = base.copy()
+
+        # 1) Enclosed spiky white star bubble on top-left (RF-DETR missed BUBBLE class!)
+        angles = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+        radii = np.where(np.arange(24) % 2 == 0, 54.0, 38.0)
+        pts = np.stack([115 + radii * np.cos(angles), 115 + radii * np.sin(angles)], axis=1).astype(np.int32)
+        for img in (base, top):
+            kl.cv2.fillPoly(img, [pts], (255, 255, 255))
+            kl.cv2.polylines(img, [pts], True, (18, 18, 18), 4)
+        # Detected JP text in upper interior + undetected JP tail in lower interior; CN in center
+        kl.cv2.rectangle(base, (98, 82), (132, 110), (15, 15, 15), -1)
+        kl.cv2.rectangle(base, (104, 130), (124, 146), (15, 15, 15), -1)  # undetected tail!
+        kl.cv2.rectangle(top, (94, 108), (136, 124), (15, 15, 15), -1)
+        g_spiky = np.zeros((h, w), dtype=bool)
+        g_spiky[82:110, 98:132] = True
+
+        # 2) Enclosed solid-black oval bubble on bottom-left (RF-DETR missed BUBBLE class!)
+        for img in (base, top):
+            kl.cv2.ellipse(img, (115, 385), (44, 52), 0, 0, 360, (12, 12, 12), -1)
+        kl.cv2.rectangle(base, (100, 356), (130, 384), (250, 250, 250), -1)
+        kl.cv2.rectangle(top, (92, 388), (138, 412), (250, 250, 250), -1)
+        g_black = np.zeros((h, w), dtype=bool)
+        g_black[356:384, 100:130] = True
+
+        # 3) Negative control: white-outlined SFX on solid black hair (top-right) -> NOT a white bubble
+        kl.cv2.rectangle(base, (320, 40), (500, 220), (12, 12, 12), -1)
+        kl.cv2.rectangle(top, (320, 40), (500, 220), (12, 12, 12), -1)
+        kl.cv2.rectangle(base, (380, 100), (440, 160), (252, 252, 252), -1)
+        kl.cv2.rectangle(base, (392, 112), (428, 148), (15, 15, 15), -1)
+        g_sfx = np.zeros((h, w), dtype=bool)
+        g_sfx[112:148, 392:428] = True
+
+        # 4) Negative control: giant enclosed white panel (bottom-right, >3% area) -> NOT a spiky bubble
+        for img in (base, top):
+            kl.cv2.rectangle(img, (300, 280), (530, 530), (255, 255, 255), -1)
+            kl.cv2.rectangle(img, (300, 280), (530, 530), (18, 18, 18), 4)
+        kl.cv2.rectangle(base, (400, 390), (424, 420), (15, 15, 15), -1)
+        g_panel = np.zeros((h, w), dtype=bool)
+        g_panel[390:420, 400:424] = True
+
+        mask, _ = kl.compose(
+            base, top, [[g_spiky, g_black, g_sfx, g_panel], [], [], []], [[], [], [], []],
+            np.zeros((h, w), dtype=np.uint8), valid_bounds=np.ones((h, w), dtype=bool),
+        )
+        self.assertEqual(kl._LAST_COMPOSE_STATS['spiky_rooms'], 1)
+        self.assertEqual(kl._LAST_COMPOSE_STATS['black_rooms'], 1)
+        # Spiky white bubble erased undetected JP tail & did NOT spill onto surrounding screentone
+        self.assertTrue((mask[130:146, 104:124] == 255).all())
+        self.assertEqual(int(np.count_nonzero(mask[20:45, 20:210] >= 128)), 0)
+        # Solid-black bubble covered both JP and CN white text with zero holes & zero spill onto screentone
+        self.assertTrue((mask[356:384, 100:130] == 255).all())
+        self.assertTrue((mask[388:412, 92:138] == 255).all())
+        self.assertEqual(int(np.count_nonzero(mask[300:320, 50:180] >= 128)), 0)
+        # Giant white panel did NOT get flood-filled as a bubble (far corner stays 0)
+        self.assertEqual(int(mask[310, 320]), 0)
+
+    def test_fix4b_protect_external_lineart_shields_active_glyph_interior(self):
+        h, w = 200, 200
+        base = np.full((h, w, 3), 245, dtype=np.uint8)
+        top = base.copy()
+        # Thick shared external black hair band at top connecting down into a changed glyph zone
+        kl.cv2.rectangle(base, (20, 20), (180, 52), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (20, 20), (180, 52), (15, 15, 15), -1)
+        # Connecting dark bridge from hair down into changed glyph area
+        kl.cv2.rectangle(base, (95, 50), (108, 125), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (95, 50), (108, 108), (15, 15, 15), -1)
+        # Distinct CN crossbar in top and JP lower tail in base inside the glyph
+        kl.cv2.rectangle(top, (76, 86), (126, 102), (15, 15, 15), -1)
+        kl.cv2.rectangle(base, (86, 110), (118, 126), (15, 15, 15), -1)
+
+        g = np.zeros((h, w), dtype=bool)
+        g[70:130, 74:128] = True
+        mask, _ = kl.compose(base, top, [[g], [], [], []], [[], [], [], []], np.zeros((h, w), np.uint8), valid_bounds=np.ones((h, w), dtype=bool))
+        # External hair outside glyph stays protected (0)
+        self.assertEqual(int(mask[30, 100]), 0)
+        # Shared black overlap deep inside active glyph interior (y=90..104, x=97..106) is shielded from hole carving
+        self.assertTrue((mask[90:104, 97:106] == 255).all())
+
+    def test_fix6_contrast_only_unchanged_blocks_darkened_logo_but_keeps_real_text(self):
+        h, w = 220, 220
+        base = np.full((h, w, 3), 250, dtype=np.uint8)
+        top = base.copy()
+        # Stylized unchanged logo on left: gray (165) in base, darkened to (35) in top with 1px shift
+        for idx, x0 in enumerate((26, 50, 74)):
+            kl.cv2.rectangle(base, (x0, 40), (x0 + 14, 95), (165, 165, 165), -1)
+            kl.cv2.rectangle(base, (x0, 62 + idx * 4), (x0 + 18, 72 + idx * 4), (165, 165, 165), -1)
+            kl.cv2.rectangle(top, (x0 + 1, 41), (x0 + 15, 96), (35, 35, 35), -1)
+            kl.cv2.rectangle(top, (x0 + 1, 63 + idx * 4), (x0 + 19, 73 + idx * 4), (35, 35, 35), -1)
+        # Real translated text on right (vertical bar -> horizontal bar)
+        kl.cv2.rectangle(base, (152, 120), (164, 175), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (132, 142), (186, 154), (15, 15, 15), -1)
+
+        bg_g = kl.cv2.cvtColor(base, kl.cv2.COLOR_RGB2GRAY)
+        tg_g = kl.cv2.cvtColor(top, kl.cv2.COLOR_RGB2GRAY)
+        self.assertTrue(kl._is_contrast_only_unchanged((36, 102, 22, 98), bg_g, tg_g))
+        self.assertFalse(kl._is_contrast_only_unchanged((116, 180, 128, 190), bg_g, tg_g))
+
+        g_logo = np.zeros((h, w), dtype=bool)
+        g_logo[36:102, 22:98] = True
+        g_real = np.zeros((h, w), dtype=bool)
+        g_real[116:180, 128:190] = True
+        prior = np.zeros((h, w), dtype=np.uint8)
+        prior[36:102, 22:98] = 255
+        prior[116:180, 128:190] = 255
+
+        mask, _ = kl.compose(base, top, [[g_logo, g_real], [], [], []], [[], [], [], []], prior, valid_bounds=np.ones((h, w), dtype=bool))
+        # Darkened unchanged logo skipped completely (both RF-DETR glyph and CTD prior)
+        self.assertEqual(int(np.count_nonzero(mask[36:102, 22:98] >= 128)), 0)
+        # Real translated text preserved
+        self.assertTrue((mask[122:172, 154:162] == 255).all())
+
+    def test_fix7_oob_plain_bubble_cleanup_and_serve_white_paper_fill(self):
+        h, w = 260, 220
+        base = np.full((h, w, 3), 235, dtype=np.uint8)
+        top = base.copy()
+        # Bubble 1 (top-left): crosses left OOB cut (x < 40), has stray JP ink inside OOB + CN text in-bounds
+        b1_u8 = np.zeros((h, w), dtype=np.uint8)
+        kl.cv2.ellipse(b1_u8, (54, 72), (42, 46), 0, 0, 360, 1, -1)
+        b1 = b1_u8 > 0
+        # Bubble 2 (bottom-left): crosses left OOB cut (x < 40), OOB half is clean ink-free white paper
+        b2_u8 = np.zeros((h, w), dtype=np.uint8)
+        kl.cv2.ellipse(b2_u8, (54, 190), (42, 46), 0, 0, 360, 1, -1)
+        b2 = b2_u8 > 0
+        for img in (base, top):
+            for cy in (72, 190):
+                kl.cv2.ellipse(img, (54, cy), (42, 46), 0, 0, 360, (248, 246, 242), -1)
+                kl.cv2.ellipse(img, (54, cy), (42, 46), 0, 0, 360, (18, 18, 18), 4)
+        # Bubble 1 stray JP stroke in OOB (x=24..34) + changed text in-bounds (x=54..76)
+        kl.cv2.rectangle(base, (24, 60), (34, 86), (15, 15, 15), -1)
+        kl.cv2.rectangle(base, (56, 54), (66, 90), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (50, 68), (80, 78), (15, 15, 15), -1)
+        # Bubble 2 changed text ONLY in-bounds (x=54..76), OOB half clean paper
+        kl.cv2.rectangle(base, (56, 172), (66, 208), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (50, 186), (80, 196), (15, 15, 15), -1)
+
+        in_bounds = np.ones((h, w), dtype=bool)
+        in_bounds[:, :40] = False
+        g1 = np.zeros((h, w), dtype=bool)
+        g1[54:90, 56:66] = True
+        g2 = np.zeros((h, w), dtype=bool)
+        g2[172:208, 56:66] = True
+        raw = [[g1, g2], [], [b1, b2], []]
+        translated = [[], [], [b1, b2], []]
+        prior = np.zeros((h, w), dtype=np.uint8)
+
+        mask, _ = kl.compose(base, top, raw, translated, prior, valid_bounds=in_bounds)
+        self.assertGreater(kl._LAST_COMPOSE_STATS['oob_plain_px'], 0)
+        # Bubble 1 OOB stray JP ink must be covered (255), while its HD dark left outline (x=12) stays 0
+        self.assertTrue((mask[60:86, 24:34] == 255).all())
+        self.assertEqual(int(mask[72, 12]), 0)
+        # Bubble 2 clean ink-free OOB half stays completely untouched (0)
+        self.assertEqual(int(np.count_nonzero(mask[145:235, :40] >= 128)), 0)
+
+        # End-to-end serve() fills Bubble 1 OOB masked pixels with base white paper, preserving outline & logs
+        class _Det:
+            device = 'cpu'
+            def __init__(self):
+                self._n = 0
+            def move_to(self, _t):
+                pass
+            def detect(self, _rgb):
+                self._n += 1
+                return raw if self._n == 1 else translated
+
+        metrics = {'mode': 'homography', 'p90_res': 0.0, 'grad_before': 0.8, 'grad_after': 0.95, 'panel_hits': 0, 'in_bounds_pct': 81.82}
+        payload = struct.pack('<III', w, h, kl.FLAG_ROMA) + base.tobytes() + top.tobytes() + prior.tobytes()
+        writer, err_buf = io.BytesIO(), io.StringIO()
+        with mock.patch.object(kl, 'Detector', return_value=_Det()), \
+             mock.patch.object(kl, 'refine', return_value=(top.copy(), in_bounds.copy(), dict(metrics))), \
+             contextlib.redirect_stderr(err_buf):
+            kl.serve(Path('.'), io.BytesIO(payload), writer)
+        _hdr, out_top, out_mask, _out_text = self._unpack_response(writer.getvalue(), w, h)
+        # Stray JP ink in Bubble 1 OOB is overwritten with sampled warm-white paper (~248, 246, 242)
+        self.assertTrue((out_mask[60:86, 24:34] == 255).all())
+        self.assertTrue((out_top[60:86, 24:34, 0] >= 240).all())
+        # HD dark bubble outline on left (x=12) stays crisp dark (18) from base
+        self.assertLess(int(out_top[72, 12, 0]), 30)
+        logs = self._parse_logs(err_buf.getvalue())
+        self.assertEqual(logs[-1]['event'], 'page_done')
+        for key in ('rim_trim_px', 'spiky_rooms', 'black_rooms', 'oob_plain_px'):
+            self.assertIsInstance(logs[-1][key], int)
+        self.assertGreater(logs[-1]['oob_plain_px'], 0)
+
+
+class LayoutBoundaryFixTests(unittest.TestCase):
+    def test_trim_white_scan_side_updates_moderate_ratio_and_clears_residual_slit(self):
+        h, w = 100, 60
+        ib = np.ones((h, w), dtype=bool)
+        bg = np.full((h, w), 80, dtype=np.uint8)
+        tg = np.full((h, w), 80, dtype=np.uint8)
+        # First 2 cols are solid white scan border (>= 0.65)
+        tg[:, :2] = 245
+        # Cols 2..4 have ~45% white rows (0.38 <= r < 0.58) so trim_d must advance to 5
+        tg[:45, 2:5] = 245
+        # On rows 10..29, a 3px connected residual white seam extends past eff_d=7 (cols 7..9)
+        tg[10:30, 7:10] = 235
+        # On rows 40..50, an interior white blob NOT connected to the trimmed edge stays intact
+        tg[40:50, 12:15] = 245
+        removed = kl._trim_white_scan_side(ib, bg, tg, 20)
+        self.assertGreater(removed, h * 7)
+        self.assertFalse(ib[:, :7].any())
+        self.assertFalse(ib[10:30, 7:10].any())
+        self.assertTrue(ib[10:30, 10].all())
+        self.assertTrue(ib[40:50, 12:15].all())
+
+    def test_collect_changed_prior_rescues_small_changed_cluster_attached_to_large_title(self):
+        h, w = 220, 260
+        base = np.full((h, w), 245, dtype=np.uint8)
+        top = np.full((h, w), 245, dtype=np.uint8)
+        # Large unchanged title area (prior covers 180x80 = 14400 px)
+        prior = np.zeros((h, w), dtype=np.uint8)
+        prior[20:140, 20:200] = 255
+        # Small genuinely changed cluster (14x14=196 < 21600*0.012=259.2, >= 48) triggers rescue path
+        strong = np.zeros((h, w), dtype=bool)
+        strong[120:134, 176:190] = True
+        base[120:134, 176:190] = 245
+        top[120:134, 176:190] = 20
+        # Unchanged dark title strokes in the upper part (no strong diff)
+        base[30:60, 40:160] = 40
+        top[30:60, 40:160] = 40
+        active_bubble = np.zeros((h, w), dtype=bool)
+        active_rooms = set()
+        _pad, rec = kl._collect_changed_prior(prior, [], active_bubble, strong, base, top, active_rooms, 2)
+        # Rescued changed cluster is kept
+        self.assertTrue(rec[120:134, 176:190].all())
+        # Upper unchanged title stays excluded
+        self.assertFalse(rec[30:60, 40:160].any())
+
+    def test_absorb_white_halo_rim_absorbs_connected_dark_outline_only(self):
+        h, w = 80, 120
+        base = np.full((h, w), 240, dtype=np.uint8)
+        top = np.full((h, w), 240, dtype=np.uint8)
+        cover = np.zeros((h, w), dtype=bool)
+        cover[30:44, 30:50] = True
+        plain = np.zeros((h, w), dtype=bool)
+        valid = np.ones((h, w), dtype=bool)
+        # Connected new dark outline right below cover (t3 < 105, b3 - t3 > 45, diff > 35)
+        top[44:48, 32:48] = 20
+        # Disconnected dark mark nearby -> must NOT be absorbed
+        top[46:50, 70:85] = 20
+        # Unchanged dark line touching cover -> diff == 0, must NOT be absorbed
+        base[26:30, 32:48] = 20
+        top[26:30, 32:48] = 20
+        diff = np.abs(base.astype(np.int16) - top.astype(np.int16)).astype(np.uint8)
+        out = kl._absorb_white_halo_rim(cover, plain, base, top, valid, diff, halo_r=6, box_r=12)
+        self.assertTrue(out[44:47, 34:46].all())
+        self.assertFalse(out[46:50, 70:85].any())
+        self.assertFalse(out[26:30, 32:48].any())
+
+    def test_discover_black_room_ignores_dark_halftone_and_thin_tail_to_hair(self):
+        h, w = 480, 480
+        # Dark halftone screentone background (every 3x3 has pixels > 45 while dark dots <= 45)
+        base = np.full((h, w), 24, dtype=np.uint8)
+        base[::2, ::2] = 115
+        top = np.full((h, w), 18, dtype=np.uint8)
+        top[1::2, 1::2] = 95
+        # Solid black hair block at the top reaching the local window boundary (y=144)
+        base[:160, :] = 10
+        top[:160, :] = 10
+        # Solid black oval bubble (pi*38*48 ~= 5730 <= 3% of 480x480 = 6912)
+        kl.cv2.ellipse(base, (240, 260), (38, 48), 0, 0, 360, 10, -1)
+        kl.cv2.ellipse(top, (240, 260), (38, 48), 0, 0, 360, 10, -1)
+        # 3px-wide thin black tail bridging the top of the bubble up to the black hair
+        base[158:218, 239:242] = 10
+        top[158:218, 239:242] = 10
+        # White JP text in base & white CN text in top inside the bubble
+        kl.cv2.rectangle(base, (220, 224), (260, 264), 250, -1)
+        kl.cv2.rectangle(top, (216, 268), (264, 294), 250, -1)
+        g_black = np.zeros((h, w), dtype=bool)
+        g_black[224:264, 220:260] = True
+        valid = np.ones((h, w), dtype=bool)
+        rooms, _parents = kl._discover_enclosed_black_rooms(
+            [[g_black], [], [], []], [[], [], [], []], [], base, top, valid,
+        )
+        self.assertEqual(len(rooms), 1)
+        reg_sub, (ry0, ry1, rx0, rx1) = rooms[0]
+        # Did not leak into the external black hair or dark halftone background
+        self.assertGreater(ry0, 195)
+        self.assertGreater(rx0, 190)
+        self.assertLess(rx1, 290)
+        self.assertTrue(reg_sub.any())
 
 
 if __name__ == '__main__':

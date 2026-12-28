@@ -27,6 +27,7 @@ const FLAG_ROMA: u32 = 1 << 0;
 const FLAG_ALIGN_ONLY: u32 = 1 << 1;
 const FLAG_NATIVE_TOP: u32 = 1 << 2;
 const FLAG_ALIGN_OPTIONS: u32 = 1 << 3;
+const FLAG_NATIVE_TOP_PRIOR: u32 = 1 << 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LayoutRunOptions {
@@ -793,11 +794,34 @@ fn validate_native_top_dimensions(
     validate_dims_tuple(base.dimensions(), top.dimensions(), prior.dimensions(), false)
 }
 
+fn validate_split_prior_dimensions(
+    base: &RgbImage,
+    top: &RgbImage,
+    base_prior: &GrayImage,
+    top_prior: Option<&GrayImage>,
+) -> io::Result<()> {
+    validate_native_top_dimensions(base, top, base_prior)?;
+    if let Some(tp) = top_prior {
+        if tp.dimensions() != top.dimensions() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "top_prior 尺寸 {:?} 与 top 尺寸 {:?} 不匹配",
+                    tp.dimensions(),
+                    top.dimensions()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn encode_request_header(
     base_dims: (u32, u32),
     top_dims: (u32, u32),
     opts: LayoutRunOptions,
     include_align_options: bool,
+    has_native_top_prior: bool,
 ) -> Vec<u8> {
     let (w, h) = base_dims;
     let (tw, th) = top_dims;
@@ -814,6 +838,9 @@ fn encode_request_header(
     }
     if include_align_options {
         flags |= FLAG_ALIGN_OPTIONS;
+    }
+    if has_native_top_prior {
+        flags |= FLAG_NATIVE_TOP_PRIOR;
     }
     let cap = 12 + usize::from(send_native_dims) * 8 + usize::from(include_align_options) * 8;
     let mut buf = Vec::with_capacity(cap);
@@ -839,6 +866,24 @@ fn encode_request_header(
     buf
 }
 
+fn write_khl_request<W: Write>(
+    writer: &mut W,
+    header: &[u8],
+    base_raw: &[u8],
+    top_raw: &[u8],
+    prior_raw: &[u8],
+    top_prior_raw: Option<&[u8]>,
+) -> io::Result<()> {
+    writer.write_all(header)?;
+    writer.write_all(base_raw)?;
+    writer.write_all(top_raw)?;
+    writer.write_all(prior_raw)?;
+    if let Some(tp_raw) = top_prior_raw {
+        writer.write_all(tp_raw)?;
+    }
+    writer.flush()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exchange_khl_frame(
     input: &mut ChildStdin,
@@ -849,12 +894,9 @@ fn exchange_khl_frame(
     base_raw: &[u8],
     top_raw: &[u8],
     prior_raw: &[u8],
+    top_prior_raw: Option<&[u8]>,
 ) -> io::Result<Detection> {
-    input.write_all(header)?;
-    input.write_all(base_raw)?;
-    input.write_all(top_raw)?;
-    input.write_all(prior_raw)?;
-    input.flush()?;
+    write_khl_request(input, header, base_raw, top_raw, prior_raw, top_prior_raw)?;
     let mut resp_header = [0u8; 16];
     output.read_exact(&mut resp_header)?;
     if &resp_header[..4] != b"KHL1" {
@@ -1005,8 +1047,7 @@ impl Worker {
             align_only,
             ..Default::default()
         };
-        let header = encode_request_header(base.dimensions(), top.dimensions(), opts, false);
-        self.run_encoded_frame(&header, base, top, prior, cancel)
+        self.run_with_native_top_options_and_split_prior(base, top, prior, None, opts, cancel)
     }
 
     pub fn run_with_native_top_and_options(
@@ -1017,9 +1058,27 @@ impl Worker {
         opts: LayoutRunOptions,
         cancel: Option<&AtomicBool>,
     ) -> io::Result<Detection> {
-        validate_native_top_dimensions(base, top, prior)?;
-        let header = encode_request_header(base.dimensions(), top.dimensions(), opts, true);
-        self.run_encoded_frame(&header, base, top, prior, cancel)
+        self.run_with_native_top_options_and_split_prior(base, top, prior, None, opts, cancel)
+    }
+
+    pub fn run_with_native_top_options_and_split_prior(
+        &mut self,
+        base: &RgbImage,
+        top: &RgbImage,
+        base_prior: &GrayImage,
+        top_prior: Option<&GrayImage>,
+        options: LayoutRunOptions,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<Detection> {
+        validate_split_prior_dimensions(base, top, base_prior, top_prior)?;
+        let header = encode_request_header(
+            base.dimensions(),
+            top.dimensions(),
+            options,
+            true,
+            top_prior.is_some(),
+        );
+        self.run_encoded_frame(&header, base, top, base_prior, top_prior, cancel)
     }
 
     fn run_encoded_frame(
@@ -1028,6 +1087,7 @@ impl Worker {
         base: &RgbImage,
         top: &RgbImage,
         prior: &GrayImage,
+        top_prior: Option<&GrayImage>,
         cancel: Option<&AtomicBool>,
     ) -> io::Result<Detection> {
         if self.stdin.is_none() || self.stdout.is_none() {
@@ -1066,12 +1126,21 @@ impl Worker {
             let base_raw = base.as_raw();
             let top_raw = top.as_raw();
             let prior_raw = prior.as_raw();
+            let top_prior_raw = top_prior.map(|tp| tp.as_raw().as_slice());
 
             thread::scope(|s| {
                 let (tx, rx) = mpsc::channel::<io::Result<Detection>>();
                 s.spawn(move || {
                     let res = exchange_khl_frame(
-                        input, output, header, w, h, base_raw, top_raw, prior_raw,
+                        input,
+                        output,
+                        header,
+                        w,
+                        h,
+                        base_raw,
+                        top_raw,
+                        prior_raw,
+                        top_prior_raw,
                     );
                     let _ = tx.send(res);
                 });
@@ -1316,20 +1385,20 @@ mod tests {
         };
 
         // Legacy frame (no align options, same dims): 12 bytes
-        let legacy = super::encode_request_header((800, 1200), (800, 1200), opts, false);
+        let legacy = super::encode_request_header((800, 1200), (800, 1200), opts, false, false);
         assert_eq!(legacy.len(), 12);
         assert_eq!(u32::from_le_bytes(legacy[0..4].try_into().unwrap()), 800);
         assert_eq!(u32::from_le_bytes(legacy[4..8].try_into().unwrap()), 1200);
         assert_eq!(u32::from_le_bytes(legacy[8..12].try_into().unwrap()), 0b0011);
 
         // Extended frame, same top dims: FLAG_ALIGN_OPTIONS (8) set, FLAG_NATIVE_TOP (4) clear -> 20 bytes
-        let same_ext = super::encode_request_header((800, 1200), (800, 1200), opts, true);
+        let same_ext = super::encode_request_header((800, 1200), (800, 1200), opts, true, false);
         assert_eq!(same_ext.len(), 20);
         assert_eq!(u32::from_le_bytes(same_ext[8..12].try_into().unwrap()), 0b1011);
         assert_eq!(&same_ext[12..20], &[3, 2, 1, 3, 2, 2, 0, 0]);
 
         // Extended frame, native top dims != base dims: both FLAG_NATIVE_TOP (4) and FLAG_ALIGN_OPTIONS (8) set -> 28 bytes
-        let native_ext = super::encode_request_header((1600, 2400), (640, 960), opts, true);
+        let native_ext = super::encode_request_header((1600, 2400), (640, 960), opts, true, false);
         assert_eq!(native_ext.len(), 28);
         assert_eq!(u32::from_le_bytes(native_ext[0..4].try_into().unwrap()), 1600);
         assert_eq!(u32::from_le_bytes(native_ext[4..8].try_into().unwrap()), 2400);
@@ -1337,6 +1406,140 @@ mod tests {
         assert_eq!(u32::from_le_bytes(native_ext[12..16].try_into().unwrap()), 640);
         assert_eq!(u32::from_le_bytes(native_ext[16..20].try_into().unwrap()), 960);
         assert_eq!(&native_ext[20..28], &[3, 2, 1, 3, 2, 2, 0, 0]);
+    }
+
+    #[test]
+    fn khl1_split_prior_serializes_exact_wire_layout_for_diff_and_same_top_dims() {
+        use crate::config::{
+            AlignResampleFilter, MaskExpandLevel, NonRigidStrength, RomaWarpMode, TopSharpenLevel,
+            TopToneMatchMode,
+        };
+        use image::{GrayImage, Luma, Rgb, RgbImage};
+
+        let opts = super::LayoutRunOptions {
+            roma: true,
+            align_only: false,
+            warp_mode: RomaWarpMode::PanelAffine,
+            nonrigid_strength: NonRigidStrength::Balanced,
+            resample_filter: AlignResampleFilter::Lanczos4,
+            tone_match: TopToneMatchMode::Auto,
+            sharpen_level: TopSharpenLevel::Light,
+            mask_expand: MaskExpandLevel::Standard,
+        };
+        let expected_opt_bytes = [2, 1, 0, 1, 1, 1, 0, 0];
+
+        // Case 1: top dims != base dims -> FLAG_NATIVE_TOP (4) | FLAG_ALIGN_OPTIONS (8) | FLAG_NATIVE_TOP_PRIOR (16)
+        let base = RgbImage::from_pixel(4, 3, Rgb([1, 2, 3]));
+        let top = RgbImage::from_pixel(2, 2, Rgb([4, 5, 6]));
+        let base_prior = GrayImage::from_pixel(4, 3, Luma([0xAA]));
+        let top_prior = GrayImage::from_pixel(2, 2, Luma([0x55]));
+        super::validate_split_prior_dimensions(&base, &top, &base_prior, Some(&top_prior))
+            .expect("matching native top_prior must validate");
+
+        let header = super::encode_request_header(base.dimensions(), top.dimensions(), opts, true, true);
+        assert_eq!(header.len(), 28);
+        assert_eq!(u32::from_le_bytes(header[0..4].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), 3);
+        let flags = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        assert_eq!(flags, 1 | 4 | 8 | 16);
+        assert_eq!(flags & 16, 16);
+        assert_eq!(u32::from_le_bytes(header[12..16].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(header[16..20].try_into().unwrap()), 2);
+        assert_eq!(&header[20..28], &expected_opt_bytes);
+
+        let mut wire = Vec::new();
+        super::write_khl_request(
+            &mut wire,
+            &header,
+            base.as_raw(),
+            top.as_raw(),
+            base_prior.as_raw(),
+            Some(top_prior.as_raw().as_slice()),
+        )
+        .unwrap();
+        assert_eq!(wire.len(), 28 + 36 + 12 + 12 + 4);
+        assert_eq!(&wire[0..28], header.as_slice());
+        assert_eq!(&wire[28..64], base.as_raw().as_slice());
+        assert_eq!(&wire[64..76], top.as_raw().as_slice());
+        assert_eq!(&wire[76..88], base_prior.as_raw().as_slice());
+        assert_eq!(&wire[88..92], top_prior.as_raw().as_slice());
+
+        // Case 2: top dims == base dims -> FLAG_NATIVE_TOP clear, FLAG_NATIVE_TOP_PRIOR (16) set
+        let same_top = RgbImage::from_pixel(4, 3, Rgb([7, 8, 9]));
+        let same_top_prior = GrayImage::from_pixel(4, 3, Luma([0xCC]));
+        super::validate_split_prior_dimensions(&base, &same_top, &base_prior, Some(&same_top_prior))
+            .expect("matching same-dim top_prior must validate");
+
+        let same_header =
+            super::encode_request_header(base.dimensions(), same_top.dimensions(), opts, true, true);
+        assert_eq!(same_header.len(), 20);
+        let same_flags = u32::from_le_bytes(same_header[8..12].try_into().unwrap());
+        assert_eq!(same_flags, 1 | 8 | 16);
+        assert_eq!(same_flags & 4, 0);
+        assert_eq!(same_flags & 16, 16);
+        assert_eq!(&same_header[12..20], &expected_opt_bytes);
+
+        let mut same_wire = Vec::new();
+        super::write_khl_request(
+            &mut same_wire,
+            &same_header,
+            base.as_raw(),
+            same_top.as_raw(),
+            base_prior.as_raw(),
+            Some(same_top_prior.as_raw().as_slice()),
+        )
+        .unwrap();
+        assert_eq!(same_wire.len(), 20 + 36 + 36 + 12 + 12);
+        assert_eq!(&same_wire[0..20], same_header.as_slice());
+        assert_eq!(&same_wire[20..56], base.as_raw().as_slice());
+        assert_eq!(&same_wire[56..92], same_top.as_raw().as_slice());
+        assert_eq!(&same_wire[92..104], base_prior.as_raw().as_slice());
+        assert_eq!(&same_wire[104..116], same_top_prior.as_raw().as_slice());
+    }
+
+    #[test]
+    fn split_prior_validation_rejects_mismatched_top_prior_with_invalid_input() {
+        use image::{GrayImage, RgbImage};
+
+        let base = RgbImage::new(16, 24);
+        let top = RgbImage::new(8, 12);
+        let base_prior = GrayImage::new(16, 24);
+
+        let err_base_sized = super::validate_split_prior_dimensions(
+            &base,
+            &top,
+            &base_prior,
+            Some(&GrayImage::new(16, 24)),
+        )
+        .unwrap_err();
+        assert_eq!(err_base_sized.kind(), io::ErrorKind::InvalidInput);
+
+        let err_other_sized = super::validate_split_prior_dimensions(
+            &base,
+            &top,
+            &base_prior,
+            Some(&GrayImage::new(8, 10)),
+        )
+        .unwrap_err();
+        assert_eq!(err_other_sized.kind(), io::ErrorKind::InvalidInput);
+
+        let err_same_top_mismatch = super::validate_split_prior_dimensions(
+            &base,
+            &RgbImage::new(16, 24),
+            &base_prior,
+            Some(&GrayImage::new(8, 12)),
+        )
+        .unwrap_err();
+        assert_eq!(err_same_top_mismatch.kind(), io::ErrorKind::InvalidInput);
+
+        assert!(super::validate_split_prior_dimensions(
+            &base,
+            &top,
+            &base_prior,
+            Some(&GrayImage::new(8, 12)),
+        )
+        .is_ok());
+        assert!(super::validate_split_prior_dimensions(&base, &top, &base_prior, None).is_ok());
     }
 
     #[test]

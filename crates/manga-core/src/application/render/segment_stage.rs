@@ -297,6 +297,7 @@ impl<'a> RenderEngine<'a> {
             &processed_top,
             native_top,
             &prior,
+            None,
             true,
             true,
             page_id,
@@ -350,6 +351,29 @@ impl<'a> RenderEngine<'a> {
         }
     }
 
+    fn should_use_split_top_prior(&self, config: &ConfigV2) -> bool {
+        config.mask.koharu_layout
+            && config.mask.roma_refine
+            && self.layout_fallback_reason.is_none()
+    }
+
+    fn build_fallback_ctd_prior(
+        &mut self,
+        base_prior: GrayImage,
+        processed_top: &RgbImage,
+        page_id: &PageId,
+        config: &ConfigV2,
+    ) -> Result<GrayImage, EngineError> {
+        let Some(ctd) = self.ctd_model.as_mut() else {
+            return Ok(base_prior);
+        };
+        let legacy_cfg = config.to_legacy();
+        let top_prior = ctd
+            .predict_prob_map(processed_top, &legacy_cfg)
+            .map_err(|e| EngineError::from(e).with_page_id(page_id.clone()))?;
+        Ok(crate::segment::union_gray_masks(&base_prior, &top_prior))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_hybrid_segment_stage(
         &mut self,
@@ -361,6 +385,7 @@ impl<'a> RenderEngine<'a> {
         ctx: &RunContext,
     ) -> Result<SegmentStageOutput, EngineError> {
         let seg_start = Instant::now();
+        let use_split_prior = self.should_use_split_top_prior(config);
 
         let Some(ctd) = self.ctd_model.as_mut() else {
             return Err(EngineError::new(
@@ -372,11 +397,30 @@ impl<'a> RenderEngine<'a> {
         };
 
         let legacy_cfg = config.to_legacy();
+        if use_split_prior {
+            let base_prior = ctd
+                .predict_prob_map(base, &legacy_cfg)
+                .map_err(|e| EngineError::from(e).with_page_id(page_id.clone()))?;
+            let native_top_prior = ctd
+                .predict_prob_map(native_top, &legacy_cfg)
+                .map_err(|e| EngineError::from(e).with_page_id(page_id.clone()))?;
+            return self.run_layout_with_priors(
+                base,
+                processed_top,
+                native_top,
+                base_prior,
+                Some(&native_top_prior),
+                page_id,
+                config,
+                ctx,
+                seg_start.elapsed().as_millis(),
+            );
+        }
+
         let dual = ctd
             .predict_dual(base, &processed_top, &legacy_cfg)
             .map_err(|e| EngineError::from(e).with_page_id(page_id.clone()))?;
         let ctd_prior = crate::segment::union_gray_masks(&dual.base_text, &dual.top_text);
-
         self.run_layout_with_prior(
             base,
             processed_top,
@@ -401,26 +445,45 @@ impl<'a> RenderEngine<'a> {
         ctx: &RunContext,
         ctd_elapsed_ms: u128,
     ) -> Result<SegmentStageOutput, EngineError> {
+        self.run_layout_with_priors(
+            base,
+            processed_top,
+            native_top,
+            ctd_prior,
+            None,
+            page_id,
+            config,
+            ctx,
+            ctd_elapsed_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_layout_with_priors(
+        &mut self,
+        base: &RgbImage,
+        processed_top: RgbImage,
+        native_top: &RgbImage,
+        ctd_prior: GrayImage,
+        top_prior: Option<&GrayImage>,
+        page_id: &PageId,
+        config: &ConfigV2,
+        ctx: &RunContext,
+        ctd_elapsed_ms: u128,
+    ) -> Result<SegmentStageOutput, EngineError> {
         let layout_start = Instant::now();
         if !config.mask.koharu_layout {
-            let koharu_ms = layout_start.elapsed().as_millis();
-            let total_segment_ms = ctd_elapsed_ms.saturating_add(koharu_ms);
-            return Ok(ctd_direct_output(
-                ctd_prior,
-                processed_top,
-                page_id,
-                total_segment_ms,
-            ));
+            let total_ms = ctd_elapsed_ms.saturating_add(layout_start.elapsed().as_millis());
+            return Ok(ctd_direct_output(ctd_prior, processed_top, page_id, total_ms));
         }
 
         if let Some(reason) = self.layout_fallback_reason.clone() {
-            let koharu_ms = layout_start.elapsed().as_millis();
-            let total_segment_ms = ctd_elapsed_ms.saturating_add(koharu_ms);
+            let total_ms = ctd_elapsed_ms.saturating_add(layout_start.elapsed().as_millis());
             return Ok(ctd_fallback_output(
                 ctd_prior,
                 processed_top,
                 page_id,
-                total_segment_ms,
+                total_ms,
                 reason,
             ));
         }
@@ -430,10 +493,17 @@ impl<'a> RenderEngine<'a> {
             &processed_top,
             native_top,
             &ctd_prior,
+            top_prior,
             page_id,
             config,
             ctx,
         );
+        let fallback_prior = match &sidecar_res {
+            Err(err) if err.code != ErrorCode::Cancelled && top_prior.is_some() => {
+                self.build_fallback_ctd_prior(ctd_prior, &processed_top, page_id, config)?
+            }
+            _ => ctd_prior,
+        };
         let koharu_ms = layout_start.elapsed().as_millis();
         let total_segment_ms = ctd_elapsed_ms.saturating_add(koharu_ms);
         if sidecar_res.is_ok() {
@@ -442,12 +512,13 @@ impl<'a> RenderEngine<'a> {
                 ctd_ms = ctd_elapsed_ms,
                 koharu_ms,
                 total_segment_ms,
+                split_top_prior = top_prior.is_some(),
                 "hybrid_segment_breakdown"
             );
         }
         self.finalize_koharu_result(
             sidecar_res,
-            ctd_prior,
+            fallback_prior,
             processed_top,
             page_id,
             config,
@@ -535,6 +606,7 @@ impl<'a> RenderEngine<'a> {
         processed_top: &RgbImage,
         native_top: &RgbImage,
         prior_for_layout: &GrayImage,
+        top_prior: Option<&GrayImage>,
         page_id: &PageId,
         config: &ConfigV2,
         ctx: &RunContext,
@@ -544,6 +616,7 @@ impl<'a> RenderEngine<'a> {
             processed_top,
             native_top,
             prior_for_layout,
+            top_prior,
             config.mask.roma_refine,
             false,
             page_id,
@@ -559,6 +632,7 @@ impl<'a> RenderEngine<'a> {
         processed_top: &RgbImage,
         native_top: &RgbImage,
         prior_for_layout: &GrayImage,
+        top_prior: Option<&GrayImage>,
         roma_refine: bool,
         align_only: bool,
         page_id: &PageId,
@@ -593,11 +667,13 @@ impl<'a> RenderEngine<'a> {
         }
         let opts = build_layout_options(config, roma_refine, align_only);
         let top_for_worker = if roma_refine { native_top } else { processed_top };
+        let top_prior_for_worker = if roma_refine { top_prior } else { None };
         tracing::debug!(
             page = %page_id.relative_path.display(),
             roma = opts.roma,
             align_only = opts.align_only,
             native_top = roma_refine && native_top.dimensions() != base.dimensions(),
+            split_top_prior = top_prior_for_worker.is_some(),
             warp_mode = ?opts.warp_mode,
             nonrigid_strength = ?opts.nonrigid_strength,
             resample_filter = ?opts.resample_filter,
@@ -610,10 +686,11 @@ impl<'a> RenderEngine<'a> {
             .layout
             .as_mut()
             .unwrap()
-            .run_with_native_top_and_options(
+            .run_with_native_top_options_and_split_prior(
                 base,
                 top_for_worker,
                 prior_for_layout,
+                top_prior_for_worker,
                 opts,
                 Some(ctx.cancel_flag()),
             );
@@ -703,5 +780,25 @@ mod tests {
         let res = engine.finalize_koharu_result(Err(err), prior, top, &page_id, &cfg, 1);
         assert!(matches!(res, Err(e) if e.code == ErrorCode::Cancelled));
         assert!(engine.layout_fallback_reason.is_none());
+    }
+
+    #[test]
+    fn split_top_prior_enabled_only_when_koharu_and_roma_active_without_fallback() {
+        let mut engine = RenderEngine::with_direct_resize();
+        let mut cfg = ConfigV2::default();
+        cfg.mask.koharu_layout = true;
+        cfg.mask.roma_refine = true;
+        assert!(engine.should_use_split_top_prior(&cfg));
+
+        cfg.mask.roma_refine = false;
+        assert!(!engine.should_use_split_top_prior(&cfg));
+
+        cfg.mask.roma_refine = true;
+        cfg.mask.koharu_layout = false;
+        assert!(!engine.should_use_split_top_prior(&cfg));
+
+        cfg.mask.koharu_layout = true;
+        engine.layout_fallback_reason = Some("missing koharu.safetensors".to_string());
+        assert!(!engine.should_use_split_top_prior(&cfg));
     }
 }

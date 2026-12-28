@@ -96,6 +96,7 @@ FLAG_ROMA = 1
 FLAG_ALIGN_ONLY = 2
 FLAG_NATIVE_TOP = 4
 FLAG_ALIGN_OPTIONS = 8
+FLAG_NATIVE_TOP_PRIOR = 1 << 4
 
 WARP_AUTO, WARP_GLOBAL_H, WARP_PANEL_AFFINE, WARP_SMOOTH_NONRIGID = range(4)
 RESAMPLE_LANCZOS4, RESAMPLE_CUBIC = 0, 1
@@ -794,12 +795,73 @@ def _is_shifted_unchanged_art(mask_sub, bbox, base_gray, top_gray, strong_zero, 
     return _context_agrees_with_shift(bbox, dx, dy, base_gray, top_gray)
 
 
+def _is_contrast_only_unchanged(bbox, base_gray, top_gray, pad=3):
+    y0, y1, x0, x1 = bbox
+    bh, bw = y1 - y0, x1 - x0
+    h, w = base_gray.shape[:2]
+    if bh < 8 or bw < 8 or bh * bw > int(h * w * 0.25):
+        return False
+    sy0, sy1 = max(0, y0 - pad), min(h, y1 + pad)
+    sx0, sx1 = max(0, x0 - pad), min(w, x1 + pad)
+    bp = base_gray[y0:y1, x0:x1]
+    tw = top_gray[sy0:sy1, sx0:sx1]
+    if tw.shape[0] < bh or tw.shape[1] < bw or float(bp.std()) < 12.0 or float(tw.std()) < 12.0:
+        return False
+    _, ncc, _, loc = cv2.minMaxLoc(cv2.matchTemplate(tw, bp, cv2.TM_CCOEFF_NORMED))
+    if ncc < 0.78:
+        return False
+    tp = tw[loc[1]:loc[1] + bh, loc[0]:loc[0] + bw]
+    bs = cv2.GaussianBlur(bp, (3, 3), 0.9)
+    ts = cv2.GaussianBlur(tp, (3, 3), 0.9)
+    ax, ay = cv2.Sobel(bs, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(bs, cv2.CV_32F, 0, 1, ksize=3)
+    bx, by = cv2.Sobel(ts, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(ts, cv2.CV_32F, 0, 1, ksize=3)
+    dot = float(np.sum(ax * bx + ay * by, dtype=np.float64))
+    na = float(np.sum(ax * ax + ay * ay, dtype=np.float64))
+    nb = float(np.sum(bx * bx + by * by, dtype=np.float64))
+    return (dot / (float(np.sqrt(na * nb)) + 1e-6)) >= 0.72
+
+
+def _rescue_changed_prior_subclusters(sub_comp, comp_bbox, strong, base_gray, top_gray, r):
+    y0, y1, x0, x1 = comp_bbox
+    strong_sub = strong[y0:y1, x0:x1]
+    cand = sub_comp & grow(strong_sub, r + 2)
+    rescued = np.zeros_like(sub_comp)
+    if not cand.any():
+        return rescued
+    h, w = strong.shape[:2]
+    n_lbl, lbl, stats, _ = cv2.connectedComponentsWithStats(cand.astype(np.uint8), connectivity=8)
+    for j in range(1, n_lbl):
+        sub_area = int(stats[j, cv2.CC_STAT_AREA])
+        if sub_area < 48:
+            continue
+        sx, sy, sw, sh = (
+            int(stats[j, cv2.CC_STAT_LEFT]),
+            int(stats[j, cv2.CC_STAT_TOP]),
+            int(stats[j, cv2.CC_STAT_WIDTH]),
+            int(stats[j, cv2.CC_STAT_HEIGHT]),
+        )
+        m = lbl[sy:sy + sh, sx:sx + sw] == j
+        s_cnt = int(np.count_nonzero(strong_sub[sy:sy + sh, sx:sx + sw] & m))
+        if s_cnt < max(16, sub_area * 0.08):
+            continue
+        gb = (y0 + sy, y0 + sy + sh, x0 + sx, x0 + sx + sw)
+        if _is_contrast_only_unchanged(gb, base_gray, top_gray):
+            continue
+        sl = _bbox_slices(gb, r, h, w)
+        sl_bbox = (sl[0].start, sl[0].stop, sl[1].start, sl[1].stop)
+        near_m = grow(_roi_to_window(m, gb, sl), r)
+        if _is_shifted_unchanged_art(near_m, sl_bbox, base_gray, top_gray, s_cnt):
+            continue
+        rescued[sy:sy + sh, sx:sx + sw] |= m
+    return rescued
+
+
 def _collect_changed_prior(prior, room_parents, active_bubble_union, strong, base_gray, top_gray, active_room_indices, r):
     h, w = strong.shape[:2]
     prior_bin = (prior >= 128) & (~active_bubble_union)
     recovered_out = np.zeros((h, w), dtype=bool)
     if not prior_bin.any():
-        return recovered_out
+        return np.zeros((h, w), dtype=bool), recovered_out
     n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(prior_bin.astype(np.uint8), connectivity=8)
     for i in range(1, n_lbl):
         area = int(stats[i, cv2.CC_STAT_AREA])
@@ -812,26 +874,33 @@ def _collect_changed_prior(prior, room_parents, active_bubble_union, strong, bas
             int(stats[i, cv2.CC_STAT_HEIGHT]),
         )
         sub_comp = labels[y:y + rh, x:x + rw] == i
-        strong_cnt = int(np.count_nonzero(strong[y:y + rh, x:x + rw] & sub_comp))
-        if strong_cnt < max(3, area * 0.012):
-            continue
         comp_bbox = (y, y + rh, x, x + rw)
-        best_idx, best_ov = None, 0
-        for idx, (parent, p_bbox) in enumerate(room_parents):
-            if p_bbox is None:
-                continue
-            p_sub = parent if parent.shape == (p_bbox[1] - p_bbox[0], p_bbox[3] - p_bbox[2]) else parent[p_bbox[0]:p_bbox[1], p_bbox[2]:p_bbox[3]]
-            ov = _roi_overlap_count(sub_comp, comp_bbox, p_sub, p_bbox)
-            if ov > best_ov:
-                best_idx, best_ov = idx, ov
+        sl = _bbox_slices(comp_bbox, r, h, w)
+        near_s = grow(_roi_to_window(sub_comp, comp_bbox, sl), r)
+        strong_cnt = int(np.count_nonzero(strong[sl] & near_s))
+        if strong_cnt < max(3, area * 0.012):
+            if area >= 2000 and strong_cnt >= 48:
+                rescued = _rescue_changed_prior_subclusters(sub_comp, comp_bbox, strong, base_gray, top_gray, r)
+                recovered_out[y:y + rh, x:x + rw] |= rescued
+            continue
+        best_idx, best_ov = _find_owner_room(sub_comp, comp_bbox, room_parents)
         if best_idx is not None and best_ov >= 0.35 * area:
             active_room_indices.add(best_idx)
-        elif not _is_shifted_unchanged_art(sub_comp, comp_bbox, base_gray, top_gray, strong_cnt):
-            recovered_out[y:y + rh, x:x + rw] |= sub_comp
+            continue
+        sl_bbox = (sl[0].start, sl[0].stop, sl[1].start, sl[1].stop)
+        if _is_shifted_unchanged_art(near_s, sl_bbox, base_gray, top_gray, strong_cnt):
+            continue
+        if _is_contrast_only_unchanged(comp_bbox, base_gray, top_gray):
+            if area >= 2000 and strong_cnt >= 48:
+                rescued = _rescue_changed_prior_subclusters(sub_comp, comp_bbox, strong, base_gray, top_gray, r)
+                recovered_out[y:y + rh, x:x + rw] |= rescued
+            continue
+        recovered_out[y:y + rh, x:x + rw] |= sub_comp
     if not recovered_out.any():
-        return recovered_out
+        return np.zeros((h, w), dtype=bool), recovered_out
     grown = grow(recovered_out, r + 1)
-    return (grown & (~active_bubble_union)) | (grown & active_bubble_union & grow(strong, 2))
+    prior_pad = (grown & (~active_bubble_union)) | (grown & active_bubble_union & grow(strong, 2))
+    return prior_pad, recovered_out
 
 
 def _scan_oob_side(tw, ba, pad):
@@ -915,101 +984,267 @@ def _prune_zero_strong_fragments(active_mask, plain_cover, strong):
     return pruned
 
 
-def _absorb_white_halo_rim(non_plain_cover, plain_cover, base_gray, top_gray, valid_top, diff):
-    if not non_plain_cover.any():
+def _absorb_white_box_on_black(non_plain_cover, plain_cover, b3, t3, valid_top, box_r):
+    h, w = b3.shape[:2]
+    box_ring = grow(non_plain_cover, box_r) & (~plain_cover) & valid_top
+    if not box_ring.any():
         return non_plain_cover
-    ring = grow(non_plain_cover, 3) & (~non_plain_cover) & (~plain_cover) & valid_top
-    if not ring.any():
+    box_cand = box_ring & (t3 > 215) & (b3 < 55)
+    if not box_cand.any():
+        return non_plain_cover
+    seed = box_cand & grow(non_plain_cover, 2)
+    if not seed.any():
+        return non_plain_cover
+    n_lbl, lbl, stats, _ = cv2.connectedComponentsWithStats(box_cand.astype(np.uint8), connectivity=8)
+    max_area = int(h * w * 0.025)
+    hit = np.zeros(n_lbl, dtype=bool)
+    for cid in np.unique(lbl[seed]):
+        if cid > 0 and int(stats[cid, cv2.CC_STAT_AREA]) <= max_area:
+            hit[cid] = True
+    if not hit.any():
+        return non_plain_cover
+    return non_plain_cover | (grow(hit[lbl], 2) & box_ring)
+
+
+def _absorb_ring_cc(cover, ring, cand, diff, min_diff):
+    if not cand.any():
+        return cover
+    n_lbl, lbl = cv2.connectedComponents(cand.astype(np.uint8), connectivity=8)
+    hit = np.zeros(n_lbl, dtype=bool)
+    hit[np.unique(lbl[cand & grow(cover, 1)])] = True
+    hit[0] = False
+    return cover | (grow(hit[lbl], 1) & ring & (diff > min_diff))
+
+
+def _absorb_white_halo_rim(non_plain_cover, plain_cover, base_gray, top_gray, valid_top, diff, halo_r=3, box_r=24):
+    if not non_plain_cover.any():
         return non_plain_cover
     b3 = cv2.blur(base_gray, (3, 3)).astype(np.int16)
     t3 = cv2.blur(top_gray, (3, 3)).astype(np.int16)
-    cand = ring & (((b3 > 185) & ((b3 - t3) > 40)) | ((t3 > 185) & ((t3 - b3) > 40)))
-    if not cand.any():
-        return non_plain_cover
-    n_lbl, lbl = cv2.connectedComponents(cand.astype(np.uint8), connectivity=8)
-    hit = np.zeros(n_lbl, dtype=bool)
-    hit[np.unique(lbl[cand & grow(non_plain_cover, 1)])] = True
-    hit[0] = False
-    added = grow(hit[lbl], 1) & ring & (diff > 25)
-    return non_plain_cover | added
+    ring = grow(non_plain_cover, halo_r) & (~non_plain_cover) & (~plain_cover) & valid_top
+    if ring.any():
+        white_cand = ring & (((b3 > 185) & ((b3 - t3) > 40)) | ((t3 > 185) & ((t3 - b3) > 40)))
+        dark_cand = ring & (((t3 < 105) & ((b3 - t3) > 45)) | ((b3 < 105) & ((t3 - b3) > 45)))
+        non_plain_cover = _absorb_ring_cc(non_plain_cover, ring, white_cand, diff, 25)
+        non_plain_cover = _absorb_ring_cc(non_plain_cover, ring, dark_cand, diff, 35)
+    return _absorb_white_box_on_black(non_plain_cover, plain_cover, b3, t3, valid_top, box_r)
 
 
-def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top):
+def _is_dual_white_interior(reg, bg_w, tg_w):
+    inner_rim = reg & grow(~reg, 2)
+    if inner_rim.any() and float(((bg_w >= 180) & (tg_w >= 180))[inner_rim].mean()) < 0.65:
+        return False
+    ink_halo = grow((tg_w < 150) | (bg_w < 150), 2)
+    clean = reg & (~ink_halo)
+    for arr in (tg_w, bg_w):
+        vals = arr[reg]
+        if vals.size < 20 or float(np.mean(vals >= 200)) < 0.42:
+            return False
+        paper = arr[clean]
+        if paper.size < 20:
+            paper = vals[vals >= 180]
+        if paper.size < 20:
+            return False
+        med = float(np.median(paper))
+        if med < 224.0 or float(np.mean(np.abs(paper.astype(np.float32) - med) <= 16.0)) < 0.85:
+            return False
+    return True
+
+
+def _is_dual_black_interior(reg, bg_w, tg_w):
+    inner_rim = reg & grow(~reg, 2)
+    if inner_rim.any() and float(((bg_w <= 65) & (tg_w <= 65))[inner_rim].mean()) < 0.70:
+        return False
+    ink_halo = grow((tg_w > 150) | (bg_w > 150), 2)
+    clean = reg & (~ink_halo)
+    for arr in (bg_w, tg_w):
+        vals = arr[reg]
+        if vals.size < 20 or float(np.mean(vals <= 70)) < 0.40:
+            return False
+        bg_px = arr[clean]
+        if bg_px.size < 20:
+            bg_px = vals[vals <= 75]
+        if bg_px.size < 20:
+            return False
+        med = float(np.median(bg_px))
+        if med > 35.0 or float(np.mean(np.abs(bg_px.astype(np.float32) - med) <= 25.0)) < 0.85:
+            return False
+    return True
+
+
+def _unowned_glyphs(raw, translated, room_parents):
+    glyphs = [g for grp in (raw, translated) for kind in (TEXT, EFFECT) for g in grp[kind]]
+    out = []
+    for glyph in glyphs:
+        g_roi = _as_roi(glyph)
+        if g_roi is None:
+            continue
+        g_sub, g_bbox = g_roi
+        g_area = int(np.count_nonzero(g_sub))
+        if g_area < 32:
+            continue
+        owner_idx, ov = _find_owner_room(g_sub, g_bbox, room_parents)
+        if owner_idx is None or ov < 0.40 * g_area:
+            out.append((g_sub, g_bbox, g_area))
+    return out
+
+
+def _find_enclosed_room_for_glyph(
+    g_sub, g_bbox, wall, passable, base_gray, top_gray, valid_top, min_fill, interior_fn, open_r=0,
+):
     h, w = base_gray.shape[:2]
-    diff, strong = _strong_ink_mask(base_gray, top_gray)
-    strong &= valid_top
-    edge = cv2.morphologyEx(base_gray, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
-    edge_hi = (edge > 55) & (diff > 35) & valid_top
-    text = np.zeros((h, w), bool)
-    non_plain_cover = np.zeros((h, w), bool)
-    active_plain_cores = np.zeros((h, w), bool)
-    active_room_indices = set()
-    for group in (raw, translated):
-        for kind in (TEXT, EFFECT):
-            for glyph in group[kind]:
-                g_roi = _as_roi(glyph)
-                if g_roi is None:
-                    continue
-                g_sub, g_bbox = g_roi
-                n = int(np.count_nonzero(g_sub))
-                owner_idx, ov = _find_owner_room(g_sub, g_bbox, room_parents)
-                inside = owner_idx is not None and ov >= 0.40 * n
-                sl = _bbox_slices(g_bbox, r + 2, h, w)
-                glyph_s = _roi_to_window(g_sub, g_bbox, sl)
-                nearby_s = grow(glyph_s, r)
-                strong_cnt = int(np.count_nonzero(strong[sl] & nearby_s))
-                if strong_cnt < max(3, n * (0.012 if inside or kind == TEXT else 0.06)):
-                    continue
-                if not inside:
-                    core_strong = int(np.count_nonzero(strong[sl] & grow(glyph_s, 1)))
-                    if core_strong < max(3, n * (0.008 if kind == TEXT else 0.03)):
-                        continue
-                    sl_bbox = (sl[0].start, sl[0].stop, sl[1].start, sl[1].stop)
-                    if _is_shifted_unchanged_art(nearby_s, sl_bbox, base_gray, top_gray, strong_cnt):
-                        continue
-                text[sl] |= nearby_s
-                outline_s = edge_hi[sl] & nearby_s
-                if inside:
-                    active_room_indices.add(owner_idx)
-                    parent_sub, parent_bbox = room_parents[owner_idx]
-                    core_item = rooms[owner_idx]
-                    # Clip glyph patch to safe interior core plus glyph itself so borders are not eaten before plain expansion.
-                    core_s = _roi_to_window(core_item[0], core_item[1], sl) if isinstance(core_item, tuple) else core_item[sl]
-                    non_plain_cover[sl] |= grow(glyph_s | outline_s, r + 1) & (core_s | glyph_s)
-                    parent_s = _roi_to_window(parent_sub, parent_bbox, sl) if parent_sub.shape == (parent_bbox[1] - parent_bbox[0], parent_bbox[3] - parent_bbox[2]) else parent_sub[sl]
-                    prot_s = glyph_s & (~parent_s)
-                    if prot_s.any():
-                        pb = _mask_bbox(prot_s)
-                        if pb is not None:
-                            py0, py1, px0, px1 = pb
-                            wy0, wx0 = sl[0].start, sl[1].start
-                            traced_roi = _trace_protruding_ink(
-                                (prot_s[py0:py1, px0:px1], (wy0 + py0, wy0 + py1, wx0 + px0, wx0 + px1)),
-                                base_gray,
-                                top_gray,
-                                r,
-                            )
-                            if traced_roi is not None:
-                                _write_roi_or(non_plain_cover, traced_roi[0], traced_roi[1])
-                else:
-                    non_plain_cover[sl] |= grow(glyph_s | outline_s, r + 1)
-    active_bubble_union = np.zeros((h, w), dtype=bool)
-    for idx in active_room_indices:
-        p_sub, p_bbox = room_parents[idx]
-        if p_bbox is not None and p_sub.shape == (p_bbox[1] - p_bbox[0], p_bbox[3] - p_bbox[2]):
-            _write_roi_or(active_bubble_union, p_sub, p_bbox)
-        else:
-            active_bubble_union |= p_sub
-    prior_pad = _collect_changed_prior(
-        prior, room_parents, active_bubble_union, strong, base_gray, top_gray, active_room_indices, r
+    g_area = int(np.count_nonzero(g_sub))
+    bh, bw = g_bbox[1] - g_bbox[0], g_bbox[3] - g_bbox[2]
+    pad = max(80, min(int(min(h, w) * 0.22), max(bh, bw) * 2))
+    sl = _bbox_slices(g_bbox, pad, h, w)
+    g_win = _roi_to_window(g_sub, g_bbox, sl)
+    pass_win = passable[sl]
+    flood_win = pass_win
+    if open_r > 0:
+        k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * open_r + 1, 2 * open_r + 1))
+        flood_win = cv2.morphologyEx(pass_win.astype(np.uint8), cv2.MORPH_OPEN, k_open) > 0
+    seed = grow(g_win, 3) & flood_win
+    if int(np.count_nonzero(seed)) < 24:
+        return None
+    n_lbl, lbl = cv2.connectedComponents(flood_win.astype(np.uint8), connectivity=4)
+    hit = np.zeros(n_lbl, dtype=bool)
+    hit[np.unique(lbl[seed])] = True
+    hit[0] = False
+    reg = hit[lbl]
+    if reg[0, :].any() or reg[-1, :].any() or reg[:, 0].any() or reg[:, -1].any():
+        return None
+    if open_r > 0:
+        reg = grow(reg, open_r) & pass_win
+        if reg[0, :].any() or reg[-1, :].any() or reg[:, 0].any() or reg[:, -1].any():
+            return None
+    reg = _fill_holes_sub(reg)
+    r_area = int(np.count_nonzero(reg))
+    max_area = min(int(h * w * 0.03), max(4000, g_area * 10))
+    if not (120 <= r_area <= max_area) or (g_area / float(r_area)) < min_fill:
+        return None
+    outer_rim = grow(reg, 2) & (~reg)
+    if not outer_rim.any() or float(wall[sl][outer_rim].mean()) < 0.78:
+        return None
+    bg_w, tg_w = base_gray[sl], top_gray[sl]
+    if not interior_fn(reg, bg_w, tg_w):
+        return None
+    _, strong_w = _strong_ink_mask(bg_w, tg_w)
+    if int(np.count_nonzero(strong_w & reg & valid_top[sl])) < 10:
+        return None
+    rb = _mask_bbox(reg)
+    wy0, wx0 = sl[0].start, sl[1].start
+    reg_sub = np.ascontiguousarray(reg[rb[0]:rb[1], rb[2]:rb[3]])
+    reg_bbox = (wy0 + rb[0], wy0 + rb[1], wx0 + rb[2], wx0 + rb[3])
+    p_sl = _bbox_slices(reg_bbox, 2, h, w)
+    p_win = grow(_roi_to_window(reg_sub, reg_bbox, p_sl), 2)
+    pb = _mask_bbox(p_win)
+    p_sub = np.ascontiguousarray(p_win[pb[0]:pb[1], pb[2]:pb[3]])
+    p_bbox = (p_sl[0].start + pb[0], p_sl[0].start + pb[1], p_sl[1].start + pb[2], p_sl[1].start + pb[3])
+    return (reg_sub, reg_bbox), (p_sub, p_bbox)
+
+
+def _scan_enclosed_rooms(
+    cands, room_parents, wall, passable, base_gray, top_gray, valid_top, min_fill, interior_fn, open_r=0,
+):
+    all_parents = list(room_parents)
+    found_rooms, found_parents = [], []
+    for g_sub, g_bbox, g_area in cands:
+        owner_idx, ov = _find_owner_room(g_sub, g_bbox, all_parents)
+        if owner_idx is not None and ov >= 0.40 * g_area:
+            continue
+        res = _find_enclosed_room_for_glyph(
+            g_sub, g_bbox, wall, passable, base_gray, top_gray, valid_top, min_fill, interior_fn, open_r=open_r,
+        )
+        if res is not None:
+            found_rooms.append(res[0])
+            found_parents.append(res[1])
+            all_parents.append(res[1])
+    return found_rooms, found_parents
+
+
+def _discover_enclosed_white_rooms(raw, translated, room_parents, base_gray, top_gray, valid_top):
+    cands = _unowned_glyphs(raw, translated, room_parents)
+    if not cands:
+        return [], []
+    k3 = np.ones((3, 3), np.uint8)
+    shared_wall = (cv2.erode(base_gray, k3) < 175) & (cv2.erode(top_gray, k3) < 175)
+    passable = (~shared_wall) & ((base_gray >= 215) | (top_gray >= 215)) & valid_top
+    return _scan_enclosed_rooms(
+        cands, room_parents, shared_wall, passable,
+        base_gray, top_gray, valid_top, 0.08, _is_dual_white_interior,
     )
-    if prior_pad.any():
-        non_plain_cover |= prior_pad
-        text |= prior_pad
-    plain_cover = np.zeros((h, w), dtype=bool)
+
+
+def _discover_enclosed_black_rooms(raw, translated, room_parents, base_gray, top_gray, valid_top):
+    cands = _unowned_glyphs(raw, translated, room_parents)
+    if not cands:
+        return [], []
+    k3 = np.ones((3, 3), np.uint8)
+    solid_black = (cv2.dilate(base_gray, k3) <= 45) | (cv2.dilate(top_gray, k3) <= 45)
+    non_black_wall = ~solid_black
+    passable = solid_black & valid_top
+    return _scan_enclosed_rooms(
+        cands, room_parents, non_black_wall, passable,
+        base_gray, top_gray, valid_top, 0.10, _is_dual_black_interior, open_r=3,
+    )
+
+
+def _extend_oob_plain_bubbles(plain_cover, rooms, room_parents, base_gray, valid_top, r, black_room_indices=None):
+    h, w = base_gray.shape[:2]
+    oob = ~valid_top
+    oob_ext = np.zeros((h, w), dtype=bool)
+    skip = black_room_indices or ()
+    for idx, (_core, (parent, p_bbox)) in enumerate(zip(rooms, room_parents)):
+        if idx in skip or p_bbox is None:
+            continue
+        y0, y1, x0, x1 = p_bbox
+        p_sub = parent if parent.shape == (y1 - y0, x1 - x0) else parent[y0:y1, x0:x1]
+        if not (np.any(plain_cover[y0:y1, x0:x1] & p_sub) and np.any(oob[y0:y1, x0:x1] & p_sub)):
+            continue
+        sl = _bbox_slices(p_bbox, r + 4, h, w)
+        p_s, pc_s, oob_s, bg_s = _roi_to_window(p_sub, p_bbox, sl), plain_cover[sl], oob[sl], base_gray[sl]
+        dark = bg_s < 185
+        wall_seed = dark & grow(~p_s, 2)
+        bubble_wall = np.zeros_like(dark)
+        if wall_seed.any():
+            n_w, w_lbl = cv2.connectedComponents(dark.astype(np.uint8), connectivity=8)
+            w_hit = np.zeros(n_w, dtype=bool)
+            w_hit[np.unique(w_lbl[wall_seed])] = True
+            w_hit[0] = False
+            bubble_wall = w_hit[w_lbl]
+        passable = p_s & (~bubble_wall) & (pc_s | oob_s)
+        seed = passable & pc_s
+        if not seed.any():
+            continue
+        n_f, f_lbl = cv2.connectedComponents(passable.astype(np.uint8), connectivity=4)
+        f_hit = np.zeros(n_f, dtype=bool)
+        f_hit[np.unique(f_lbl[seed])] = True
+        f_hit[0] = False
+        added = f_hit[f_lbl] & oob_s & (~grow(bubble_wall, 1))
+        if int(np.count_nonzero(added & (bg_s < 165))) >= 8:
+            oob_ext[sl] |= added
+    return oob_ext
+
+
+def _apply_active_rooms(
+    active_room_indices, rooms, room_parents, black_room_indices,
+    base_gray, top_gray, diff, prior, strong, r,
+    plain_cover, non_plain_cover, text, active_plain_cores,
+):
+    h, w = base_gray.shape[:2]
     for idx in active_room_indices:
         core = rooms[idx]
         parent, p_bbox = room_parents[idx]
+        if idx in black_room_indices:
+            if isinstance(core, tuple):
+                _write_roi_or(plain_cover, core[0], core[1])
+                _write_roi_or(text, core[0], core[1])
+                _write_roi_or(active_plain_cores, core[0], core[1])
+            else:
+                plain_cover |= core
+                text |= core
+                active_plain_cores |= core
+            continue
         if _is_plain_paper_room(core, p_bbox, top_gray, base_gray):
             exp_roi = _expand_plain_room(core, parent, p_bbox, base_gray, top_gray, r)
             if exp_roi is not None:
@@ -1019,28 +1254,132 @@ def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_g
                 _write_roi_or(active_plain_cores, core[0], core[1])
             else:
                 active_plain_cores |= core
+            continue
+        sl = _bbox_slices(p_bbox, r, h, w)
+        core_s = _roi_to_window(core[0], core[1], sl) if isinstance(core, tuple) else core[sl]
+        parent_s = _roi_to_window(parent, p_bbox, sl) if parent.shape == (p_bbox[1] - p_bbox[0], p_bbox[3] - p_bbox[2]) else parent[sl]
+        rc_s = core_s & ((diff[sl] > 18) | ((base_gray[sl] < 225) & (top_gray[sl] > 200)) | ((top_gray[sl] < 225) & (base_gray[sl] > 200)))
+        rim_s = grow(parent_s, r) & (~core_s) & (prior[sl] >= 128) & ((diff[sl] > 35) | strong[sl])
+        rim_grow = grow(rim_s, r) if rim_s.any() else rim_s
+        non_plain_cover[sl] |= (grow(rc_s, max(2, r // 2 + 1)) & core_s) | rim_grow
+        text[sl] |= core_s | rim_grow
+
+
+def _add_inside_glyph_cover(
+    owner_idx, glyph_s, outline_s, sl, rooms, room_parents, base_gray, top_gray, r, non_plain_cover
+):
+    parent_sub, parent_bbox = room_parents[owner_idx]
+    core_item = rooms[owner_idx]
+    # Clip glyph patch to safe interior core plus glyph itself so borders are not eaten before plain expansion.
+    core_s = _roi_to_window(core_item[0], core_item[1], sl) if isinstance(core_item, tuple) else core_item[sl]
+    non_plain_cover[sl] |= grow(glyph_s | outline_s, r + 1) & (core_s | glyph_s)
+    parent_s = _roi_to_window(parent_sub, parent_bbox, sl) if parent_sub.shape == (parent_bbox[1] - parent_bbox[0], parent_bbox[3] - parent_bbox[2]) else parent_sub[sl]
+    prot_s = glyph_s & (~parent_s)
+    pb = _mask_bbox(prot_s) if prot_s.any() else None
+    if pb is None:
+        return
+    wy0, wx0 = sl[0].start, sl[1].start
+    traced_roi = _trace_protruding_ink(
+        (prot_s[pb[0]:pb[1], pb[2]:pb[3]], (wy0 + pb[0], wy0 + pb[1], wx0 + pb[2], wx0 + pb[3])),
+        base_gray, top_gray, r,
+    )
+    if traced_roi is not None:
+        _write_roi_or(non_plain_cover, traced_roi[0], traced_roi[1])
+
+
+def _collect_changed_glyph_cover(
+    raw, translated, rooms, room_parents, black_rooms,
+    base_gray, top_gray, strong, edge_hi, r,
+    text, non_plain_cover, active_glyphs, active_room_indices,
+):
+    h, w = base_gray.shape[:2]
+    glyph_items = [(kind, g) for grp in (raw, translated) for kind in (TEXT, EFFECT) for g in grp[kind]]
+    for kind, glyph in glyph_items:
+        g_roi = _as_roi(glyph)
+        if g_roi is None:
+            continue
+        g_sub, g_bbox = g_roi
+        n = int(np.count_nonzero(g_sub))
+        owner_idx, ov = _find_owner_room(g_sub, g_bbox, room_parents)
+        inside = owner_idx is not None and ov >= 0.40 * n
+        sl = _bbox_slices(g_bbox, r + 2, h, w)
+        glyph_s = _roi_to_window(g_sub, g_bbox, sl)
+        nearby_s = grow(glyph_s, r)
+        strong_cnt = int(np.count_nonzero(strong[sl] & nearby_s))
+        if strong_cnt < max(3, n * (0.012 if inside or kind == TEXT else 0.06)):
+            continue
+        if not inside:
+            core_strong = int(np.count_nonzero(strong[sl] & grow(glyph_s, 1)))
+            sl_bbox = (sl[0].start, sl[0].stop, sl[1].start, sl[1].stop)
+            if core_strong < max(3, n * (0.008 if kind == TEXT else 0.03)):
+                continue
+            if _is_shifted_unchanged_art(nearby_s, sl_bbox, base_gray, top_gray, strong_cnt):
+                continue
+            if _is_contrast_only_unchanged(g_bbox, base_gray, top_gray):
+                continue
+        _write_roi_or(active_glyphs, g_sub, g_bbox)
+        if inside and owner_idx in black_rooms:
+            active_room_indices.add(owner_idx)
+            continue
+        text[sl] |= nearby_s
+        outline_s = edge_hi[sl] & nearby_s
+        if not inside:
+            non_plain_cover[sl] |= grow(glyph_s | outline_s, r + 1)
+            continue
+        active_room_indices.add(owner_idx)
+        _add_inside_glyph_cover(owner_idx, glyph_s, outline_s, sl, rooms, room_parents, base_gray, top_gray, r, non_plain_cover)
+
+
+def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top, black_room_indices=None):
+    h, w = base_gray.shape[:2]
+    black_rooms = black_room_indices or ()
+    diff, strong = _strong_ink_mask(base_gray, top_gray)
+    strong &= valid_top
+    edge = cv2.morphologyEx(base_gray, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    edge_hi = (edge > 55) & (diff > 35) & valid_top
+    text, non_plain_cover = np.zeros((h, w), bool), np.zeros((h, w), bool)
+    active_plain_cores, active_glyphs = np.zeros((h, w), bool), np.zeros((h, w), bool)
+    active_room_indices = set()
+    _collect_changed_glyph_cover(
+        raw, translated, rooms, room_parents, black_rooms,
+        base_gray, top_gray, strong, edge_hi, r,
+        text, non_plain_cover, active_glyphs, active_room_indices,
+    )
+    active_bubble_union = np.zeros((h, w), dtype=bool)
+    for idx in active_room_indices:
+        p_sub, p_bbox = room_parents[idx]
+        if p_bbox is not None and p_sub.shape == (p_bbox[1] - p_bbox[0], p_bbox[3] - p_bbox[2]):
+            _write_roi_or(active_bubble_union, p_sub, p_bbox)
         else:
-            sl = _bbox_slices(p_bbox, r, h, w)
-            core_s = _roi_to_window(core[0], core[1], sl) if isinstance(core, tuple) else core[sl]
-            parent_s = _roi_to_window(parent, p_bbox, sl) if parent.shape == (p_bbox[1] - p_bbox[0], p_bbox[3] - p_bbox[2]) else parent[sl]
-            rc_s = core_s & ((diff[sl] > 18) | ((base_gray[sl] < 225) & (top_gray[sl] > 200)) | ((top_gray[sl] < 225) & (base_gray[sl] > 200)))
-            rim_s = grow(parent_s, r) & (~core_s) & (prior[sl] >= 128) & ((diff[sl] > 35) | strong[sl])
-            rim_grow = grow(rim_s, r) if rim_s.any() else rim_s
-            non_plain_cover[sl] |= (grow(rc_s, max(2, r // 2 + 1)) & core_s) | rim_grow
-            text[sl] |= core_s | rim_grow
-    # Close small gaps only on non-plain glyph patches so adjacent plain bubbles never bridge across borders.
+            active_bubble_union |= p_sub
+    prior_pad, recovered_out = _collect_changed_prior(
+        prior, room_parents, active_bubble_union, strong, base_gray, top_gray, active_room_indices, r
+    )
+    if recovered_out.any():
+        active_glyphs |= recovered_out
+    if prior_pad.any():
+        non_plain_cover |= prior_pad
+        text |= prior_pad
+    plain_cover = np.zeros((h, w), dtype=bool)
+    _apply_active_rooms(
+        active_room_indices, rooms, room_parents, black_rooms,
+        base_gray, top_gray, diff, prior, strong, r,
+        plain_cover, non_plain_cover, text, active_plain_cores,
+    )
     if non_plain_cover.any():
         close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
         non_plain_cover = cv2.morphologyEx(non_plain_cover.astype(np.uint8), cv2.MORPH_CLOSE, close_k) > 0
-        non_plain_cover = _absorb_white_halo_rim(non_plain_cover, plain_cover, base_gray, top_gray, valid_top, diff)
+        non_plain_cover = _absorb_white_halo_rim(
+            non_plain_cover, plain_cover, base_gray, top_gray, valid_top, diff, halo_r=max(5, r + 5), box_r=max(24, r * 7),
+        )
     plain_cover &= valid_top
     non_plain_cover &= valid_top
     text = (text | non_plain_cover) & valid_top
-    cover = plain_cover | non_plain_cover
-    return cover, plain_cover, text, active_plain_cores, strong
+    glyph_shield = cv2.erode(active_glyphs.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0 if active_glyphs.any() else np.zeros((h, w), dtype=bool)
+    return plain_cover | non_plain_cover, plain_cover, text, active_plain_cores, strong, glyph_shield
 
 
-def _protect_external_lineart(cover, active_plain_cores, base_gray, top_gray):
+def _protect_external_lineart(cover, active_plain_cores, base_gray, top_gray, glyph_shield=None):
     # Protect shared outlines. Do not make the actual changed strokes translucent.
     diff = cv2.absdiff(base_gray, top_gray)
     shared = (base_gray < 110) & (top_gray < 110) & (diff < 28)
@@ -1051,35 +1390,47 @@ def _protect_external_lineart(cover, active_plain_cores, base_gray, top_gray):
         keep_mask = np.zeros(n_lbl, bool)
         keep_mask[keep_lbl] = True
         keep_mask[0] = False
-        return keep_mask[s_labels] & ~active_plain_cores
+        unprotected = active_plain_cores if glyph_shield is None else (active_plain_cores | glyph_shield)
+        return keep_mask[s_labels] & ~unprotected
     return np.zeros_like(shared)
+
+
+_LAST_COMPOSE_STATS = {'spiky_rooms': 0, 'black_rooms': 0, 'oob_plain_px': 0}
 
 
 def compose(base, top, raw, translated, prior, valid_bounds=None, mask_expand=MASK_STANDARD):
     h, w = base.shape[:2]
     base_r = max(2, min(9, round(min(h, w) / 430)))
-    if mask_expand == MASK_COMPACT:
-        r = max(2, base_r - 2)
-    elif mask_expand == MASK_WIDE:
-        r = min(12, base_r + 2)
-    else:
-        r = base_r
+    r = max(2, base_r - 2) if mask_expand == MASK_COMPACT else (min(12, base_r + 2) if mask_expand == MASK_WIDE else base_r)
     base_gray = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY)
     top_gray = cv2.cvtColor(top, cv2.COLOR_RGB2GRAY)
-    valid_top = ~_detect_oob_border(base_gray, top_gray)
-    if valid_bounds is not None:
-        valid_top &= valid_bounds
+    valid_top = valid_bounds.copy() if valid_bounds is not None else ~_detect_oob_border(base_gray, top_gray)
     bubbles = _solidify_and_merge_bubbles_roi(raw[BUBBLE], translated[BUBBLE], h, w)
     rooms, room_parents = _extract_bubble_rooms(bubbles, r, h, w)
-    cover, plain_cover, text, active_plain_cores, strong = _collect_changed_regions(
-        raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top
+    spiky_rooms, spiky_parents = _discover_enclosed_white_rooms(raw, translated, room_parents, base_gray, top_gray, valid_top)
+    rooms.extend(spiky_rooms)
+    room_parents.extend(spiky_parents)
+    black_start = len(rooms)
+    black_rooms, black_parents = _discover_enclosed_black_rooms(raw, translated, room_parents, base_gray, top_gray, valid_top)
+    rooms.extend(black_rooms)
+    room_parents.extend(black_parents)
+    black_room_indices = set(range(black_start, len(rooms)))
+    cover, plain_cover, text, active_plain_cores, strong, glyph_shield = _collect_changed_regions(
+        raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top, black_room_indices
     )
-    protected_shared = _protect_external_lineart(
-        cover, active_plain_cores, base_gray, top_gray
-    )
+    oob_plain_px = 0
+    if valid_bounds is not None and (~valid_top).any() and plain_cover.any():
+        oob_ext = _extend_oob_plain_bubbles(plain_cover, rooms, room_parents, base_gray, valid_top, r, black_room_indices)
+        oob_plain_px = int(np.count_nonzero(oob_ext))
+        if oob_plain_px > 0:
+            plain_cover |= oob_ext
+            cover |= oob_ext
+            text |= oob_ext
+            active_plain_cores |= oob_ext
+    _LAST_COMPOSE_STATS.update(spiky_rooms=len(spiky_rooms), black_rooms=len(black_rooms), oob_plain_px=oob_plain_px)
+    protected_shared = _protect_external_lineart(cover, active_plain_cores, base_gray, top_gray, glyph_shield=glyph_shield)
     if cover.any():
-        final_cover = _prune_zero_strong_fragments(cover & ~protected_shared, plain_cover, strong)
-        result = final_cover.astype(np.uint8) * 255
+        result = _prune_zero_strong_fragments(cover & ~protected_shared, plain_cover, strong).astype(np.uint8) * 255
     else:
         result = np.where(valid_top, prior, 0).astype(np.uint8)
         result[protected_shared] = 0
@@ -1255,10 +1606,13 @@ def _resize_mask_to(mask, shape):
     return cv2.resize(mask.astype(np.uint8) * 255, (sw, sh), interpolation=cv2.INTER_NEAREST) > 0
 
 
-def _center_resize_with_bounds(top, w, h, interp):
+def _center_resize_with_bounds(top, w, h, interp, top_prior=None):
     th, tw = top.shape[:2]
     if (th, tw) == (h, w):
-        return top.copy(), np.ones((h, w), dtype=bool)
+        ib = np.ones((h, w), dtype=bool)
+        if top_prior is None:
+            return top.copy(), ib
+        return top.copy(), ib, top_prior.copy()
     scale = min(w / max(1, tw), h / max(1, th))
     nw = max(1, min(w, int(round(tw * scale))))
     nh = max(1, min(h, int(round(th * scale))))
@@ -1268,7 +1622,11 @@ def _center_resize_with_bounds(top, w, h, interp):
     x0, y0 = (w - nw) // 2, (h - nh) // 2
     canvas[y0:y0 + nh, x0:x0 + nw] = resized
     in_bounds[y0:y0 + nh, x0:x0 + nw] = True
-    return canvas, in_bounds
+    if top_prior is None:
+        return canvas, in_bounds
+    p_canvas = np.zeros((h, w), dtype=np.uint8)
+    p_canvas[y0:y0 + nh, x0:x0 + nw] = cv2.resize(top_prior, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    return canvas, in_bounds, p_canvas
 
 
 def _sample_roma_correspondences(sel, warp, h, w, max_pts, th=None, tw=None):
@@ -1374,16 +1732,19 @@ def _fit_global_homography(p_top, p_base, tw, th, w, h):
     return H.astype(np.float64) if _is_valid_homography_for_dims(H, tw, th, w, h) else None
 
 
-def _warp_perspective_with_bounds(top, H, w, h, interp):
+def _warp_perspective_with_bounds(top, H, w, h, interp, top_prior=None):
     th, tw = top.shape[:2]
-    warped = cv2.warpPerspective(
-        top, H, (w, h), flags=interp, borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255)
-    )
+    warped = cv2.warpPerspective(top, H, (w, h), flags=interp, borderMode=cv2.BORDER_REPLICATE)
     ones = np.full((th, tw), 255, dtype=np.uint8)
     in_bounds = cv2.warpPerspective(
         ones, H, (w, h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0
     ) > 0
-    return warped, in_bounds
+    if top_prior is None:
+        return warped, in_bounds
+    warped_p = cv2.warpPerspective(
+        top_prior, H, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+    )
+    return warped, in_bounds, warped_p
 
 
 def _norm_conv_2d(w_map, wx_map, wy_map, sigma):
@@ -1463,7 +1824,7 @@ def _fit_smooth_residual_field(rtx, rty, H_inv, valid, confidence, h, w, tw, th,
 
 
 def _try_smooth_residual_warp(
-    top, H, rtx, rty, valid, confidence, ax, ay, valid_half, w, h, warp_mode, nonrigid_strength, interp
+    top, H, rtx, rty, valid, confidence, ax, ay, valid_half, w, h, warp_mode, nonrigid_strength, interp, top_prior=None
 ):
     th, tw = top.shape[:2]
     H_inv = np.linalg.inv(H)
@@ -1471,15 +1832,18 @@ def _try_smooth_residual_warp(
         rtx, rty, H_inv, valid, confidence, h, w, tw, th, warp_mode, nonrigid_strength
     )
     if rx_s is None:
-        return None, None, p90_res, 0.0
+        return (None, None, p90_res, 0.0, None) if top_prior is not None else (None, None, p90_res, 0.0)
     map_x, map_y = _build_nonrigid_maps(H_inv, rx_s, ry_s, w, h)
-    cand_s = cv2.remap(
-        top, map_x, map_y, interpolation=interp, borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255)
-    )
+    cand_s = cv2.remap(top, map_x, map_y, interpolation=interp, borderMode=cv2.BORDER_REPLICATE)
     ib_s = (map_x >= 0.0) & (map_x <= tw - 1.0) & (map_y >= 0.0) & (map_y <= th - 1.0)
     mask_s = valid_half & _resize_mask_to(ib_s, ax.shape)
     score_s = _grad_cosine_score_half(ax, ay, cv2.cvtColor(cand_s, cv2.COLOR_RGB2GRAY), mask_s)
-    return cand_s, ib_s, p90_res, score_s
+    if top_prior is None:
+        return cand_s, ib_s, p90_res, score_s
+    cand_p = cv2.remap(
+        top_prior, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+    )
+    return cand_s, ib_s, p90_res, score_s, cand_p
 
 
 def _fit_panel_affine_native(sel, paste_mask, warp, h, w, th, tw, scale_tb):
@@ -1502,7 +1866,43 @@ def _fit_panel_affine_native(sel, paste_mask, warp, h, w, th, tw, scale_tb):
     return M.astype(np.float64)
 
 
-def _refine_panels_from_native(a_gray, top, result, in_bounds, raw, warp, valid, valid_full, interp):
+def _apply_panel_affine_roi(
+    a_gray, top, ones_top, M, p_bbox, paste_mask, valid_full, interp, result, in_bounds, cur_gray, top_prior, warped_prior
+):
+    py0, py1, px0, px1 = p_bbox
+    pm_roi = paste_mask[py0:py1, px0:px1]
+    M_roi = M.copy()
+    M_roi[0, 2] -= px0
+    M_roi[1, 2] -= py0
+    roi_sz = (px1 - px0, py1 - py0)
+    cand_roi = cv2.warpAffine(top, M_roi, roi_sz, flags=interp, borderMode=cv2.BORDER_REPLICATE)
+    ib_roi = cv2.warpAffine(
+        ones_top, M_roi, roi_sz, flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+    ) > 0
+    keep_roi = pm_roi & valid_full[py0:py1, px0:px1] & ib_roi
+    if int(np.count_nonzero(keep_roi)) < 32:
+        return False
+    ax_p, ay_p = _precompute_grad_half(a_gray[py0:py1, px0:px1])
+    keep_half = _resize_mask_to(keep_roi, ax_p.shape)
+    cand_gray_roi = cv2.cvtColor(cand_roi, cv2.COLOR_RGB2GRAY)
+    cur_s = _grad_cosine_score_half(ax_p, ay_p, cur_gray[py0:py1, px0:px1], keep_half)
+    cand_s = _grad_cosine_score_half(ax_p, ay_p, cand_gray_roi, keep_half)
+    if cand_s <= cur_s + 0.015:
+        return False
+    result[py0:py1, px0:px1][pm_roi] = cand_roi[pm_roi]
+    in_bounds[py0:py1, px0:px1][pm_roi] = ib_roi[pm_roi]
+    cur_gray[py0:py1, px0:px1][pm_roi] = cand_gray_roi[pm_roi]
+    if top_prior is not None and warped_prior is not None:
+        p_roi = cv2.warpAffine(
+            top_prior, M_roi, roi_sz, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+        )
+        warped_prior[py0:py1, px0:px1][pm_roi] = p_roi[pm_roi]
+    return True
+
+
+def _refine_panels_from_native(
+    a_gray, top, result, in_bounds, raw, warp, valid, valid_full, interp, top_prior=None, warped_prior=None
+):
     h, w = a_gray.shape[:2]
     th, tw = top.shape[:2]
     ph, pw = valid.shape[:2]
@@ -1522,41 +1922,27 @@ def _refine_panels_from_native(a_gray, top, result, in_bounds, raw, warp, valid,
         M = _fit_panel_affine_native(sel, paste_mask, warp, h, w, th, tw, scale_tb)
         if M is None:
             continue
-        py0, py1, px0, px1 = p_bbox
-        pm_roi = paste_mask[py0:py1, px0:px1]
-        M_roi = M.copy()
-        M_roi[0, 2] -= px0
-        M_roi[1, 2] -= py0
-        roi_sz = (px1 - px0, py1 - py0)
-        cand_roi = cv2.warpAffine(
-            top, M_roi, roi_sz, flags=interp, borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255)
-        )
-        ib_roi = cv2.warpAffine(
-            ones_top, M_roi, roi_sz, flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0
-        ) > 0
-        keep_roi = pm_roi & valid_full[py0:py1, px0:px1] & ib_roi
-        if int(np.count_nonzero(keep_roi)) < 32:
-            continue
-        ax_p, ay_p = _precompute_grad_half(a_gray[py0:py1, px0:px1])
-        keep_half = _resize_mask_to(keep_roi, ax_p.shape)
-        cand_gray_roi = cv2.cvtColor(cand_roi, cv2.COLOR_RGB2GRAY)
-        cur_s = _grad_cosine_score_half(ax_p, ay_p, cur_gray[py0:py1, px0:px1], keep_half)
-        cand_s = _grad_cosine_score_half(ax_p, ay_p, cand_gray_roi, keep_half)
-        if cand_s > cur_s + 0.015:
-            result[py0:py1, px0:px1][pm_roi] = cand_roi[pm_roi]
-            in_bounds[py0:py1, px0:px1][pm_roi] = ib_roi[pm_roi]
-            cur_gray[py0:py1, px0:px1][pm_roi] = cand_gray_roi[pm_roi]
+        if _apply_panel_affine_roi(
+            a_gray, top, ones_top, M, p_bbox, paste_mask, valid_full, interp,
+            result, in_bounds, cur_gray, top_prior, warped_prior,
+        ):
             hits += 1
     return hits
 
 
-def _try_global_homography_warp(top, valid, warp, ax, ay, valid_half, base_cand, grad_before, same_shape, w, h, interp):
+def _try_global_homography_warp(
+    top, valid, warp, ax, ay, valid_half, base_cand, grad_before, same_shape, w, h, interp, top_prior=None
+):
     th, tw = top.shape[:2]
     p_base, p_top = _sample_roma_correspondences(valid, warp, h, w, 8000, th=th, tw=tw)
     H = _fit_global_homography(p_top, p_base, tw, th, w, h)
     if H is None:
-        return None, None, None, grad_before
-    cand_H, ib_H = _warp_perspective_with_bounds(top, H, w, h, interp)
+        return (None, None, None, grad_before, None) if top_prior is not None else (None, None, None, grad_before)
+    if top_prior is None:
+        cand_H, ib_H = _warp_perspective_with_bounds(top, H, w, h, interp)
+        cand_p = None
+    else:
+        cand_H, ib_H, cand_p = _warp_perspective_with_bounds(top, H, w, h, interp, top_prior=top_prior)
     h_mask = valid_half & _resize_mask_to(ib_H, ax.shape)
     score_H = _grad_cosine_score_half(ax, ay, cv2.cvtColor(cand_H, cv2.COLOR_RGB2GRAY), h_mask)
     if same_shape:
@@ -1564,11 +1950,15 @@ def _try_global_homography_warp(top, valid, warp, ax, ay, valid_half, base_cand,
         accepted = score_H > ref_H + 0.002
     else:
         accepted = score_H >= grad_before - 0.005
-    return H, (cand_H if accepted else None), (ib_H if accepted else None), (score_H if accepted else grad_before)
+    out_c, out_ib, out_s = (cand_H if accepted else None), (ib_H if accepted else None), (score_H if accepted else grad_before)
+    if top_prior is None:
+        return H, out_c, out_ib, out_s
+    return H, out_c, out_ib, out_s, (cand_p if accepted else None)
 
 
 def _apply_roma_warp_with_bounds(
-    base, top, raw, warp, confidence, warp_mode=WARP_AUTO, nonrigid_strength=1, resample_filter=RESAMPLE_LANCZOS4
+    base, top, raw, warp, confidence,
+    warp_mode=WARP_AUTO, nonrigid_strength=1, resample_filter=RESAMPLE_LANCZOS4, top_prior=None,
 ):
     h, w = base.shape[:2]
     th, tw = top.shape[:2]
@@ -1576,37 +1966,41 @@ def _apply_roma_warp_with_bounds(
     valid, rtx, rty = _build_roma_valid_mask(raw, warp, confidence, h, w, th, tw)
     valid_full = cv2.resize(valid.astype(np.uint8) * 255, (w, h), interpolation=cv2.INTER_NEAREST) > 0 if int(valid.sum()) >= 128 else None
     if valid_full is None or not valid_full.any():
-        fb, ib = _center_resize_with_bounds(top, w, h, interp)
-        return fb, ib, {'mode': 'fallback_few_pts', 'p90_res': 0.0, 'grad_before': 0.0, 'grad_after': 0.0, 'panel_hits': 0}
+        fb_m = {'mode': 'fallback_few_pts', 'p90_res': 0.0, 'grad_before': 0.0, 'grad_after': 0.0, 'panel_hits': 0}
+        res = _center_resize_with_bounds(top, w, h, interp, top_prior=top_prior)
+        return (res[0], res[1], fb_m, res[2]) if top_prior is not None else (res[0], res[1], fb_m)
     a_gray = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY)
     ax, ay = _precompute_grad_half(a_gray)
     valid_half = _resize_mask_to(valid_full, ax.shape)
-    result, in_bounds = _center_resize_with_bounds(top, w, h, interp)
+    init = _center_resize_with_bounds(top, w, h, interp, top_prior=top_prior)
+    result, in_bounds, warped_prior = init[0], init[1], (init[2] if top_prior is not None else None)
     same_shape = (th, tw) == (h, w)
     mode = 'identity' if same_shape else 'center_resize'
     grad_before = _grad_cosine_score_half(ax, ay, cv2.cvtColor(result, cv2.COLOR_RGB2GRAY), valid_half & _resize_mask_to(in_bounds, ax.shape))
-    H, cand_H, ib_H, best_score = _try_global_homography_warp(
-        top, valid, warp, ax, ay, valid_half, result, grad_before, same_shape, w, h, interp
-    )
+    h_res = _try_global_homography_warp(top, valid, warp, ax, ay, valid_half, result, grad_before, same_shape, w, h, interp, top_prior=top_prior)
+    H, cand_H, ib_H, best_score = h_res[:4]
     if cand_H is not None:
         result, in_bounds, mode = cand_H, ib_H, 'homography'
+        warped_prior = h_res[4] if top_prior is not None else None
     p90_res = 0.0
     if H is not None and warp_mode not in (WARP_GLOBAL_H, WARP_PANEL_AFFINE):
-        cand_s, ib_s, p90_res, score_s = _try_smooth_residual_warp(
-            top, H, rtx, rty, valid, confidence, ax, ay, valid_half, w, h, warp_mode, nonrigid_strength, interp
+        s_res = _try_smooth_residual_warp(
+            top, H, rtx, rty, valid, confidence, ax, ay, valid_half, w, h, warp_mode, nonrigid_strength, interp, top_prior=top_prior
         )
+        cand_s, ib_s, p90_res, score_s = s_res[:4]
         if cand_s is not None and ((score_s > best_score + 0.005) if warp_mode == WARP_AUTO else (score_s >= best_score - 0.005)):
             result, in_bounds, best_score, mode = cand_s, ib_s, score_s, 'smooth_nonrigid'
+            warped_prior = s_res[4] if top_prior is not None else None
     panel_hits = 0
     if warp_mode != WARP_GLOBAL_H and raw[PANEL]:
-        panel_hits = _refine_panels_from_native(a_gray, top, result, in_bounds, raw, warp, valid, valid_full, interp)
+        panel_hits = _refine_panels_from_native(
+            a_gray, top, result, in_bounds, raw, warp, valid, valid_full, interp, top_prior=top_prior, warped_prior=warped_prior
+        )
         if panel_hits > 0:
             mode = f'{mode}+panel'
             best_score = _grad_cosine_score_half(ax, ay, cv2.cvtColor(result, cv2.COLOR_RGB2GRAY), valid_half & _resize_mask_to(in_bounds, ax.shape))
-    return result, in_bounds, {
-        'mode': mode, 'p90_res': round(p90_res, 3),
-        'grad_before': round(grad_before, 4), 'grad_after': round(best_score, 4), 'panel_hits': panel_hits,
-    }
+    metrics = {'mode': mode, 'p90_res': round(p90_res, 3), 'grad_before': round(grad_before, 4), 'grad_after': round(best_score, 4), 'panel_hits': panel_hits}
+    return (result, in_bounds, metrics, warped_prior) if top_prior is not None else (result, in_bounds, metrics)
 
 
 def _apply_roma_warp(base, top, raw, warp, confidence):
@@ -1751,8 +2145,95 @@ def _run_roma_match(base, top, root, detector, target_device, keep_both):
     return warp, confidence, keep_both
 
 
+def _trim_residual_white_slit(ib_m, bg_m, tg_m, rows, start_cols, max_extra=8):
+    axis = ib_m.shape[1]
+    slit = (tg_m >= 230) & (bg_m < 200)
+    active = rows.copy()
+    cols = start_cols.copy()
+    removed = 0
+    for _ in range(max_extra):
+        ok = cols < axis
+        if not ok.any():
+            break
+        r_ok, c_ok = active[ok], cols[ok]
+        hit = ib_m[r_ok, c_ok] & slit[r_ok, c_ok]
+        if not hit.any():
+            break
+        ib_m[r_ok[hit], c_ok[hit]] = False
+        removed += int(hit.sum())
+        active, cols = r_ok[hit], c_ok[hit] + 1
+    return removed
+
+
+def _trim_white_scan_side(ib_m, bg_m, tg_m, max_rim):
+    cross, axis = ib_m.shape
+    has_any = ib_m.any(axis=1)
+    if int(has_any.sum()) < max(16, int(cross * 0.20)):
+        return 0
+    first = np.argmax(ib_m, axis=1)
+    rows = np.where(has_any)[0]
+    first_r = first[rows]
+    min_dark = max(24, int(cross * 0.04))
+    scan_lim = min(max_rim, axis)
+    ratios = []
+    for d in range(scan_lim):
+        cols = first_r + d
+        ok = cols < axis
+        r_ok, c_ok = rows[ok], cols[ok]
+        in_b = ib_m[r_ok, c_ok]
+        r_ok, c_ok = r_ok[in_b], c_ok[in_b]
+        dark_b = bg_m[r_ok, c_ok] < 200
+        if int(dark_b.sum()) < min_dark:
+            ratios.append(0.0)
+        else:
+            ratios.append(float((tg_m[r_ok, c_ok][dark_b] >= 235).mean()))
+    if not ratios or max(ratios[:2]) < 0.65:
+        return 0
+    trim_d = 0
+    for d, r in enumerate(ratios):
+        if r >= 0.58:
+            trim_d = d + 1
+            continue
+        if r >= 0.38 and d <= trim_d + 1:
+            trim_d = d + 1
+            continue
+        if d >= 2:
+            break
+    eff_d = min(scan_lim, trim_d + 2)
+    xs = np.arange(axis)[None, :]
+    trim_mask = ib_m & (xs < first[:, None] + eff_d)
+    removed = int(np.count_nonzero(trim_mask))
+    ib_m[trim_mask] = False
+    if trim_d > 0:
+        removed += _trim_residual_white_slit(ib_m, bg_m, tg_m, rows, first_r + eff_d, 8)
+    return removed
+
+
+def _trim_white_scan_rim(base_gray, top_gray, in_bounds):
+    h, w = base_gray.shape[:2]
+    max_rim = max(28, min(48, int(round(min(h, w) * 0.025))))
+    ib = in_bounds.copy()
+    removed = 0
+    for ib_m, bg_m, tg_m in (
+        (ib, base_gray, top_gray),
+        (ib[:, ::-1], base_gray[:, ::-1], top_gray[:, ::-1]),
+        (ib.T, base_gray.T, top_gray.T),
+        (ib[::-1, :].T, base_gray[::-1, :].T, top_gray[::-1, :].T),
+    ):
+        removed += _trim_white_scan_side(ib_m, bg_m, tg_m, max_rim)
+    return ib, removed
+
+
+def _resize_prior_fallback(top_prior, w, h):
+    if top_prior is None:
+        return None
+    if top_prior.shape[:2] == (h, w):
+        return top_prior.copy()
+    return cv2.resize(top_prior, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
 @torch.inference_mode()
-def refine(base, top, raw, root, detector=None, options=None, return_bounds=False):
+def refine(base, top, raw, root, detector=None, options=None, return_bounds=False, top_prior=None):
     t_roma = time.perf_counter()
     opts = _DEFAULT_ALIGN_OPTS if options is None else options
     target_device = _resolve_device()
@@ -1764,44 +2245,38 @@ def refine(base, top, raw, root, detector=None, options=None, return_bounds=Fals
         raise ValueError('unexpected RoMa shape')
     roma_ms = round((time.perf_counter() - t_roma) * 1000)
     t_warp = time.perf_counter()
+    h, w = base.shape[:2]
+    warped_prior = None
     if _apply_roma_warp is not _ORIG_APPLY_ROMA_WARP:
         warped = _apply_roma_warp(base, top, raw, warp, confidence)
-        in_bounds = np.ones(base.shape[:2], dtype=bool)
+        in_bounds = np.ones((h, w), dtype=bool)
         metrics = {'mode': 'mock', 'p90_res': 0.0, 'grad_before': 0.0, 'grad_after': 0.0, 'panel_hits': 0}
-    else:
+        warped_prior = _resize_prior_fallback(top_prior, w, h)
+    elif top_prior is None:
         warped, in_bounds, metrics = _apply_roma_warp_with_bounds(
             base, top, raw, warp, confidence,
-            warp_mode=opts['warp_mode'],
-            nonrigid_strength=opts['nonrigid_strength'],
-            resample_filter=opts['resample_filter'],
+            warp_mode=opts['warp_mode'], nonrigid_strength=opts['nonrigid_strength'], resample_filter=opts['resample_filter'],
+        )
+    else:
+        warped, in_bounds, metrics, warped_prior = _apply_roma_warp_with_bounds(
+            base, top, raw, warp, confidence,
+            warp_mode=opts['warp_mode'], nonrigid_strength=opts['nonrigid_strength'],
+            resample_filter=opts['resample_filter'], top_prior=top_prior,
         )
     warp_ms = round((time.perf_counter() - t_warp) * 1000)
     in_bounds_pct = round(float(in_bounds.mean()) * 100.0, 2)
     metrics['in_bounds_pct'] = in_bounds_pct
     free_mb, _ = _cuda_vram_mb()
     _log(
-        'info',
-        'roma_refine',
-        roma_ms=roma_ms,
-        warp_ms=warp_ms,
-        keep_both=keep_both,
-        vram_free_mb=free_mb,
-        warp_mode=opts['warp_mode'],
-        strength=opts['nonrigid_strength'],
-        resample=opts['resample_filter'],
-        tone_match=opts['tone_match'],
-        sharpen=opts['sharpen_level'],
-        mask_expand=opts['mask_expand'],
-        mode=metrics['mode'],
-        p90_res=metrics['p90_res'],
-        grad_before=metrics['grad_before'],
-        grad_after=metrics['grad_after'],
-        in_bounds_pct=in_bounds_pct,
-        panel_hits=metrics['panel_hits'],
+        'info', 'roma_refine', roma_ms=roma_ms, warp_ms=warp_ms, keep_both=keep_both, vram_free_mb=free_mb,
+        warp_mode=opts['warp_mode'], strength=opts['nonrigid_strength'], resample=opts['resample_filter'],
+        tone_match=opts['tone_match'], sharpen=opts['sharpen_level'], mask_expand=opts['mask_expand'],
+        mode=metrics['mode'], p90_res=metrics['p90_res'], grad_before=metrics['grad_before'],
+        grad_after=metrics['grad_after'], in_bounds_pct=in_bounds_pct, panel_hits=metrics['panel_hits'],
     )
-    if return_bounds:
-        return warped, in_bounds, metrics
-    return warped
+    if not return_bounds:
+        return warped
+    return (warped, in_bounds, metrics, warped_prior) if top_prior is not None else (warped, in_bounds, metrics)
 
 
 def read_bytes(stream, n):
@@ -1831,7 +2306,10 @@ def _read_khl_request(reader):
     base = np.frombuffer(read_bytes(reader, w * h * 3), np.uint8).reshape(h, w, 3)
     top = np.frombuffer(read_bytes(reader, tw * th * 3), np.uint8).reshape(th, tw, 3)
     prior = np.frombuffer(read_bytes(reader, w * h), np.uint8).reshape(h, w)
-    return w, h, flags, opts, base, top, prior
+    top_prior = None
+    if flags & FLAG_NATIVE_TOP_PRIOR:
+        top_prior = np.frombuffer(read_bytes(reader, tw * th), np.uint8).reshape(th, tw)
+    return w, h, flags, opts, base, top, prior, top_prior
 
 
 def _emit_page_log(align_only, w, h, run_roma, opts, metrics, tone_status, timings, counts, device):
@@ -1849,6 +2327,7 @@ def _emit_page_log(align_only, w, h, run_roma, opts, metrics, tone_status, timin
         grad_after=metrics['grad_after'],
         in_bounds_pct=metrics['in_bounds_pct'],
         panel_hits=metrics['panel_hits'],
+        rim_trim_px=metrics.get('rim_trim_px', 0),
         tone_status=tone_status,
     )
     if align_only:
@@ -1867,6 +2346,9 @@ def _emit_page_log(align_only, w, h, run_roma, opts, metrics, tone_status, timin
         raw_objs=counts['raw_objs'],
         top_objs=counts['top_objs'],
         mask_px=counts['mask_px'],
+        spiky_rooms=counts.get('spiky_rooms', 0),
+        black_rooms=counts.get('black_rooms', 0),
+        oob_plain_px=counts.get('oob_plain_px', 0),
         device=device,
         **shared,
     )
@@ -1883,25 +2365,63 @@ def _trim_cuda_cache(detector):
         _release_cuda()
 
 
-def _align_page_top(base, top, raw, root, detector, opts, run_roma, w, h):
+def _align_page_top(base, top, raw, root, detector, opts, run_roma, w, h, top_prior=None):
     if not run_roma:
-        aligned, in_bounds = _center_resize_with_bounds(top, w, h, _interp_flag(opts['resample_filter']))
+        if top_prior is None:
+            aligned, in_bounds = _center_resize_with_bounds(top, w, h, _interp_flag(opts['resample_filter']))
+            warped_p = None
+        else:
+            aligned, in_bounds, warped_p = _center_resize_with_bounds(
+                top, w, h, _interp_flag(opts['resample_filter']), top_prior=top_prior
+            )
         metrics = {
             'mode': 'identity' if in_bounds.all() else 'center_resize',
             'p90_res': 0.0, 'grad_before': 0.0, 'grad_after': 0.0,
             'panel_hits': 0, 'in_bounds_pct': round(float(in_bounds.mean()) * 100.0, 2),
         }
-        return aligned, in_bounds, metrics, 0
+        return (aligned, in_bounds, metrics, 0, warped_p) if top_prior is not None else (aligned, in_bounds, metrics, 0)
     t1 = time.perf_counter()
-    ref_res = refine(base, top, raw, root, detector=detector, options=opts, return_bounds=True)
+    if top_prior is None:
+        ref_res = refine(base, top, raw, root, detector=detector, options=opts, return_bounds=True)
+    else:
+        ref_res = refine(base, top, raw, root, detector=detector, options=opts, return_bounds=True, top_prior=top_prior)
     roma_ms = round((time.perf_counter() - t1) * 1000)
     if isinstance(ref_res, tuple):
-        return ref_res[0], ref_res[1], ref_res[2], roma_ms
+        aligned, in_bounds, metrics = ref_res[0], ref_res[1], ref_res[2]
+        warped_p = ref_res[3] if len(ref_res) >= 4 else _resize_prior_fallback(top_prior, w, h)
+        return (aligned, in_bounds, metrics, roma_ms, warped_p) if top_prior is not None else (aligned, in_bounds, metrics, roma_ms)
     metrics = {
         'mode': 'mock', 'p90_res': 0.0, 'grad_before': 0.0, 'grad_after': 0.0,
         'panel_hits': 0, 'in_bounds_pct': 100.0,
     }
-    return ref_res, np.ones((h, w), dtype=bool), metrics, roma_ms
+    in_bounds = np.ones((h, w), dtype=bool)
+    warped_p = _resize_prior_fallback(top_prior, w, h)
+    return (ref_res, in_bounds, metrics, roma_ms, warped_p) if top_prior is not None else (ref_res, in_bounds, metrics, roma_ms)
+
+
+def _post_align_top(base, top, in_bounds, metrics, opts, prior, warped_top_prior):
+    top, tone_status = _apply_top_tone_match(base, top, in_bounds, opts['tone_match'])
+    in_bounds, rim_trim_px = _trim_white_scan_rim(
+        cv2.cvtColor(base, cv2.COLOR_RGB2GRAY), cv2.cvtColor(top, cv2.COLOR_RGB2GRAY), in_bounds
+    )
+    metrics['rim_trim_px'] = rim_trim_px
+    metrics['in_bounds_pct'] = round(float(in_bounds.mean()) * 100.0, 2)
+    if warped_top_prior is not None:
+        prior = np.maximum(prior, np.where(in_bounds, warped_top_prior, np.uint8(0)))
+    return top, in_bounds, tone_status, prior
+
+
+def _clean_oob_pixels(base, top, in_bounds, mask):
+    if in_bounds.all():
+        return top
+    top = top.copy()
+    top[~in_bounds] = base[~in_bounds]
+    oob_clean = (~in_bounds) & (mask >= 128)
+    if oob_clean.any():
+        paper_px = base[oob_clean & (base.min(axis=2) >= 200)]
+        fill = np.median(paper_px, axis=0).astype(np.uint8) if paper_px.size else np.uint8(255)
+        top[oob_clean] = fill
+    return top
 
 
 def serve(root, reader, writer):
@@ -1911,7 +2431,7 @@ def serve(root, reader, writer):
         if req is None:
             return
         t_page = time.perf_counter()
-        w, h, flags, opts, base, top, prior = req
+        w, h, flags, opts, base, top, prior, top_prior = req
         run_roma = bool(flags & FLAG_ROMA)
         align_only = bool(flags & FLAG_ALIGN_ONLY)
         raw, raw_ms, top_ms, compose_ms = [], 0, 0, 0
@@ -1919,34 +2439,38 @@ def serve(root, reader, writer):
             t0 = time.perf_counter()
             raw = detector.detect(base)
             raw_ms = round((time.perf_counter() - t0) * 1000)
-        top, in_bounds, metrics, roma_ms = _align_page_top(base, top, raw, root, detector, opts, run_roma, w, h)
-        top, tone_status = _apply_top_tone_match(base, top, in_bounds, opts['tone_match'])
+        if top_prior is None:
+            top, in_bounds, metrics, roma_ms = _align_page_top(base, top, raw, root, detector, opts, run_roma, w, h)
+            warped_top_prior = None
+        else:
+            top, in_bounds, metrics, roma_ms, warped_top_prior = _align_page_top(
+                base, top, raw, root, detector, opts, run_roma, w, h, top_prior=top_prior
+            )
+        top, in_bounds, tone_status, prior = _post_align_top(base, top, in_bounds, metrics, opts, prior, warped_top_prior)
         raw_objs = sum(map(len, raw))
         translated = None
         if align_only:
             mask = np.zeros((h, w), dtype=np.uint8)
             text = np.zeros((h, w), dtype=np.uint8)
-            top_objs = 0
+            top_objs, c_stats = 0, {'spiky_rooms': 0, 'black_rooms': 0, 'oob_plain_px': 0}
         else:
             t2 = time.perf_counter()
             translated = detector.detect(top)
             top_ms = round((time.perf_counter() - t2) * 1000)
             t3 = time.perf_counter()
+            _LAST_COMPOSE_STATS.update(spiky_rooms=0, black_rooms=0, oob_plain_px=0)
             mask, text = compose(base, top, raw, translated, prior, valid_bounds=in_bounds, mask_expand=opts['mask_expand'])
             compose_ms = round((time.perf_counter() - t3) * 1000)
-            top_objs = sum(map(len, translated))
-        top = _apply_top_sharpen(top, opts['sharpen_level'])
-        if not in_bounds.all():
-            top = top.copy()
-            top[~in_bounds] = base[~in_bounds]
+            top_objs, c_stats = sum(map(len, translated)), dict(_LAST_COMPOSE_STATS)
+        top = _clean_oob_pixels(base, _apply_top_sharpen(top, opts['sharpen_level']), in_bounds, mask)
         writer.write(struct.pack('<4sIII', b'KHL1', int(detector.device in ('cuda', 'mps')), raw_objs, top_objs))
         for a in (top, mask, text):
             writer.write(memoryview(np.ascontiguousarray(a)))
         writer.flush()
         timings = {'raw_ms': raw_ms, 'roma_ms': roma_ms, 'top_ms': top_ms, 'compose_ms': compose_ms, 'total_ms': round((time.perf_counter() - t_page) * 1000)}
-        counts = {'raw_objs': raw_objs, 'top_objs': top_objs, 'mask_px': int(np.count_nonzero(mask >= 128))}
+        counts = {'raw_objs': raw_objs, 'top_objs': top_objs, 'mask_px': int(np.count_nonzero(mask >= 128)), **c_stats}
         _emit_page_log(align_only, w, h, run_roma, opts, metrics, tone_status, timings, counts, detector.device)
-        del base, top, prior, raw, translated, mask, text, in_bounds
+        del base, top, prior, top_prior, warped_top_prior, raw, translated, mask, text, in_bounds
         _trim_cuda_cache(detector)
 
 if __name__=='__main__':
