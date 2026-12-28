@@ -1148,13 +1148,49 @@ def _find_enclosed_room_for_glyph(
     return _pack_room_with_parent(reg, sl, h, w)
 
 
+def _unowned_prior_glyphs(prior, room_parents):
+    if prior is None:
+        return []
+    pmask = (prior >= 128).astype(np.uint8)
+    n_lbl, lbl, stats, _ = cv2.connectedComponentsWithStats(pmask, connectivity=8)
+    out = []
+    for idx in range(1, n_lbl):
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        if area < 48:
+            continue
+        x, y = int(stats[idx, cv2.CC_STAT_LEFT]), int(stats[idx, cv2.CC_STAT_TOP])
+        bw, bh = int(stats[idx, cv2.CC_STAT_WIDTH]), int(stats[idx, cv2.CC_STAT_HEIGHT])
+        g_sub = np.ascontiguousarray(lbl[y:y + bh, x:x + bw] == idx)
+        g_bbox = (y, y + bh, x, x + bw)
+        owner_idx, ov = _find_owner_room(g_sub, g_bbox, room_parents)
+        if owner_idx is None or ov < 0.40 * area:
+            out.append((g_sub, g_bbox, area))
+    return out
+
+
+def _all_text_union(raw, translated, prior, h, w):
+    union = (prior >= 128).copy() if prior is not None else np.zeros((h, w), dtype=bool)
+    glyphs = [g for grp in (raw, translated) for kind in (TEXT, EFFECT) for g in grp[kind]]
+    for glyph in glyphs:
+        g_roi = _as_roi(glyph)
+        if g_roi is None:
+            continue
+        g_sub, (y0, y1, x0, x1) = g_roi
+        union[y0:y1, x0:x1] |= g_sub
+    return union
+
+
 def _scan_enclosed_rooms(
     cands, room_parents, wall, passable, base_gray, top_gray, valid_top, min_fill, interior_fn, open_r=0,
+    text_union=None,
 ):
     h, w = base_gray.shape[:2]
-    cand_union = np.zeros((h, w), dtype=bool)
-    for g_sub, (y0, y1, x0, x1), _ in cands:
-        cand_union[y0:y1, x0:x1] |= g_sub
+    if text_union is None:
+        cand_union = np.zeros((h, w), dtype=bool)
+        for g_sub, (y0, y1, x0, x1), _ in cands:
+            cand_union[y0:y1, x0:x1] |= g_sub
+    else:
+        cand_union = text_union
     all_parents = list(room_parents)
     found_rooms, found_parents = [], []
     for g_sub, g_bbox, g_area in cands:
@@ -1172,16 +1208,18 @@ def _scan_enclosed_rooms(
     return found_rooms, found_parents
 
 
-def _discover_enclosed_white_rooms(raw, translated, room_parents, base_gray, top_gray, valid_top):
-    cands = _unowned_glyphs(raw, translated, room_parents)
+def _discover_enclosed_white_rooms(raw, translated, room_parents, base_gray, top_gray, valid_top, prior=None):
+    cands = _unowned_glyphs(raw, translated, room_parents) + _unowned_prior_glyphs(prior, room_parents)
     if not cands:
         return [], []
+    h, w = base_gray.shape[:2]
+    text_union = _all_text_union(raw, translated, prior, h, w)
     k3 = np.ones((3, 3), np.uint8)
     shared_wall = (cv2.erode(base_gray, k3) < 175) & (cv2.erode(top_gray, k3) < 175)
     passable = (~shared_wall) & ((base_gray >= 215) | (top_gray >= 215)) & valid_top
     return _scan_enclosed_rooms(
         cands, room_parents, shared_wall, passable,
-        base_gray, top_gray, valid_top, 0.08, _is_dual_white_interior,
+        base_gray, top_gray, valid_top, 0.08, _is_dual_white_interior, text_union=text_union,
     )
 
 
@@ -1417,7 +1455,9 @@ def compose(base, top, raw, translated, prior, valid_bounds=None, mask_expand=MA
     valid_top = valid_bounds.copy() if valid_bounds is not None else ~_detect_oob_border(base_gray, top_gray)
     bubbles = _solidify_and_merge_bubbles_roi(raw[BUBBLE], translated[BUBBLE], h, w)
     rooms, room_parents = _extract_bubble_rooms(bubbles, r, h, w)
-    spiky_rooms, spiky_parents = _discover_enclosed_white_rooms(raw, translated, room_parents, base_gray, top_gray, valid_top)
+    spiky_rooms, spiky_parents = _discover_enclosed_white_rooms(
+        raw, translated, room_parents, base_gray, top_gray, valid_top, prior=prior,
+    )
     rooms.extend(spiky_rooms)
     room_parents.extend(spiky_parents)
     black_start = len(rooms)

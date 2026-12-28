@@ -2087,6 +2087,43 @@ class LayoutBoundaryFixTests(unittest.TestCase):
         self.assertEqual(int(np.count_nonzero(mask[500:620, 100:200] >= 128)), 0)
         self.assertEqual(int(np.count_nonzero(mask[585:615, 410:490] >= 128)), 0)
 
+    def test_compound_spiky_white_bubble_discovered_via_ctd_prior_and_full_text_union(self):
+        h, w = 800, 800
+        base = np.full((h, w, 3), 155, dtype=np.uint8)
+        base[::2, ::2] = 205
+        top = base.copy()
+        # Compound double white bubble: left spiky bubble + right bubble connected by a white bridge.
+        for img in (base, top):
+            kl.cv2.rectangle(img, (240, 290), (310, 370), (252, 252, 252), -1)
+            kl.cv2.rectangle(img, (240, 290), (310, 370), (15, 15, 15), 4)
+            kl.cv2.rectangle(img, (326, 280), (402, 380), (252, 252, 252), -1)
+            kl.cv2.rectangle(img, (326, 280), (402, 380), (15, 15, 15), 4)
+            # White bridge between left and right bubbles enclosed by dark top/bottom borders.
+            kl.cv2.rectangle(img, (306, 320), (330, 340), (252, 252, 252), -1)
+            kl.cv2.line(img, (308, 318), (328, 318), (15, 15, 15), 4)
+            kl.cv2.line(img, (308, 342), (328, 342), (15, 15, 15), 4)
+        # Right bubble: RF-DETR BUBBLE + large TEXT (2200 px) replaced by CN text.
+        b_right = np.zeros((h, w), dtype=bool)
+        b_right[280:380, 326:402] = True
+        kl.cv2.rectangle(base, (342, 300), (386, 350), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (338, 322), (390, 362), (15, 15, 15), -1)
+        g_right = np.zeros((h, w), dtype=bool)
+        g_right[300:350, 342:386] = True
+        # Left bubble: NO RF-DETR detection; small CTD prior (640 px < 1/10 compound area ~13600) + residual.
+        kl.cv2.rectangle(base, (255, 302), (271, 342), (15, 15, 15), -1)
+        kl.cv2.rectangle(base, (278, 344), (300, 360), (15, 15, 15), -1)  # undetected residual stroke!
+        prior = np.zeros((h, w), dtype=np.uint8)
+        prior[302:342, 255:271] = 255
+
+        raw = [[g_right], [], [b_right], []]
+        translated = [[], [], [b_right], []]
+        mask, _ = kl.compose(base, top, raw, translated, prior, valid_bounds=np.ones((h, w), dtype=bool))
+        self.assertEqual(kl._LAST_COMPOSE_STATS['spiky_rooms'], 1)
+        # Left bubble interior (including undetected residual stroke) is fully covered with no spill onto screentone.
+        self.assertTrue((mask[344:360, 278:300] == 255).all())
+        self.assertEqual(int(np.count_nonzero(mask[230:265, 220:420] >= 128)), 0)
+        self.assertEqual(int(np.count_nonzero(mask[400:435, 220:420] >= 128)), 0)
+
 
 if __name__ == '__main__':
     unittest.main()
