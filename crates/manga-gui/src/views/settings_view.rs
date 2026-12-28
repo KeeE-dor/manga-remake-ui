@@ -4,7 +4,10 @@ use crate::ui::anim::{ease_out_cubic, UiAnimations};
 use crate::ui::controls::stepper_control;
 use crate::views::sidebar::ThemePalette;
 use gpui::{div, prelude::*, px, rgb, AnyElement, Entity, FocusHandle, KeyDownEvent, MouseButton};
-use manga_core::config::{AlignMode, MatcherModel, OutputFormat, OutputMode};
+use manga_core::config::{
+    AlignMode, AlignResampleFilter, MaskExpandLevel, MatcherModel, NonRigidStrength, OutputFormat,
+    OutputMode, RemakeConfig, RomaWarpMode, TopSharpenLevel, TopToneMatchMode,
+};
 use manga_core::logging::LogLevel;
 
 const DROPDOWN_WIDTH: f32 = 168.0;
@@ -361,122 +364,405 @@ fn render_logging_group(
     )
 }
 
+#[derive(Clone, Copy)]
+struct AlignScenePreset {
+    id: &'static str,
+    label: &'static str,
+    subtitle: &'static str,
+    description: &'static str,
+    roma_refine: bool,
+    roma_warp_mode: RomaWarpMode,
+    roma_nonrigid_strength: NonRigidStrength,
+    align_resample_filter: AlignResampleFilter,
+    top_tone_match: TopToneMatchMode,
+    top_sharpen: TopSharpenLevel,
+    mask_expand: MaskExpandLevel,
+}
+
+impl AlignScenePreset {
+    fn matches(self, cfg: &RemakeConfig) -> bool {
+        cfg.roma_refine == self.roma_refine
+            && cfg.roma_warp_mode == self.roma_warp_mode
+            && cfg.roma_nonrigid_strength == self.roma_nonrigid_strength
+            && cfg.align_resample_filter == self.align_resample_filter
+            && cfg.top_tone_match == self.top_tone_match
+            && cfg.top_sharpen == self.top_sharpen
+            && cfg.mask_expand == self.mask_expand
+    }
+
+    fn apply(self, cfg: &mut RemakeConfig) {
+        cfg.roma_refine = self.roma_refine;
+        cfg.roma_warp_mode = self.roma_warp_mode;
+        cfg.roma_nonrigid_strength = self.roma_nonrigid_strength;
+        cfg.align_resample_filter = self.align_resample_filter;
+        cfg.top_tone_match = self.top_tone_match;
+        cfg.top_sharpen = self.top_sharpen;
+        cfg.mask_expand = self.mask_expand;
+    }
+}
+
+const ALIGN_SCENE_PRESETS: [AlignScenePreset; 3] = [
+    AlignScenePreset {
+        id: "preset_auto_default",
+        label: "通用自动（默认）",
+        subtitle: "自动形变 · 原色直出",
+        description: "RoMa 自动判定形变，Lanczos4 重采样，关闭色阶对齐与锐化，适合清晰规范的图源",
+        roma_refine: true,
+        roma_warp_mode: RomaWarpMode::Auto,
+        roma_nonrigid_strength: NonRigidStrength::Balanced,
+        align_resample_filter: AlignResampleFilter::Lanczos4,
+        top_tone_match: TopToneMatchMode::Off,
+        top_sharpen: TopSharpenLevel::Off,
+        mask_expand: MaskExpandLevel::Standard,
+    },
+    AlignScenePreset {
+        id: "preset_curved_scan",
+        label: "实体弯曲扫图",
+        subtitle: "平滑非刚性 · 自动色阶",
+        description: "针对实体书脊弯曲与纸张起伏启用平滑非刚性对齐，并自动对齐黑白页色阶",
+        roma_refine: true,
+        roma_warp_mode: RomaWarpMode::SmoothNonRigid,
+        roma_nonrigid_strength: NonRigidStrength::Balanced,
+        align_resample_filter: AlignResampleFilter::Lanczos4,
+        top_tone_match: TopToneMatchMode::Auto,
+        top_sharpen: TopSharpenLevel::Off,
+        mask_expand: MaskExpandLevel::Standard,
+    },
+    AlignScenePreset {
+        id: "preset_lowres_faded",
+        label: "低清褪色重压",
+        subtitle: "强力还原 · 锐化 · 宽松蒙版",
+        description: "针对低清重压、发灰褪色图源：平滑非刚性 + Cubic 插值 + 强力色阶 + 中度锐化 + 宽松蒙版",
+        roma_refine: true,
+        roma_warp_mode: RomaWarpMode::SmoothNonRigid,
+        roma_nonrigid_strength: NonRigidStrength::Balanced,
+        align_resample_filter: AlignResampleFilter::Cubic,
+        top_tone_match: TopToneMatchMode::Strong,
+        top_sharpen: TopSharpenLevel::Medium,
+        mask_expand: MaskExpandLevel::Wide,
+    },
+];
+
+const ALIGN_MODE_OPTIONS: [(AlignMode, &str); 3] = [
+    (AlignMode::Homography, "XFeat 透视"),
+    (AlignMode::Tps, "XFeat TPS"),
+    (AlignMode::DirectResize, "Resize"),
+];
+
+const MASK_EXPAND_OPTIONS: [(MaskExpandLevel, &str); 3] = [
+    (MaskExpandLevel::Compact, "紧凑"),
+    (MaskExpandLevel::Standard, "标准"),
+    (MaskExpandLevel::Wide, "宽松"),
+];
+
+const ROMA_WARP_OPTIONS: [(RomaWarpMode, &str); 4] = [
+    (RomaWarpMode::Auto, "自动"),
+    (RomaWarpMode::GlobalHomography, "仅全局透视"),
+    (RomaWarpMode::PanelAffine, "分镜局部对齐"),
+    (RomaWarpMode::SmoothNonRigid, "平滑非刚性"),
+];
+
+const NONRIGID_STRENGTH_OPTIONS: [(NonRigidStrength, &str); 3] = [
+    (NonRigidStrength::Gentle, "柔和"),
+    (NonRigidStrength::Balanced, "均衡"),
+    (NonRigidStrength::Tight, "强贴合"),
+];
+
+const RESAMPLE_FILTER_OPTIONS: [(AlignResampleFilter, &str); 2] = [
+    (AlignResampleFilter::Lanczos4, "Lanczos4"),
+    (AlignResampleFilter::Cubic, "双三次 Cubic"),
+];
+
+const TONE_MATCH_OPTIONS: [(TopToneMatchMode, &str); 4] = [
+    (TopToneMatchMode::Off, "关闭"),
+    (TopToneMatchMode::Auto, "自动"),
+    (TopToneMatchMode::Gentle, "柔和还原"),
+    (TopToneMatchMode::Strong, "强力还原"),
+];
+
+const SHARPEN_LEVEL_OPTIONS: [(TopSharpenLevel, &str); 4] = [
+    (TopSharpenLevel::Off, "关闭"),
+    (TopSharpenLevel::Light, "轻度"),
+    (TopSharpenLevel::Medium, "中度"),
+    (TopSharpenLevel::Strong, "强力"),
+];
+
+fn enum_label<T: PartialEq>(current: T, options: &[(T, &'static str)]) -> &'static str {
+    options
+        .iter()
+        .find(|(v, _)| *v == current)
+        .map(|(_, label)| *label)
+        .unwrap_or("")
+}
+
+fn enum_select_options<T, F>(
+    option_name: &'static str,
+    current: T,
+    variants: &'static [(T, &'static str)],
+    setter: F,
+) -> Vec<SelectOption>
+where
+    T: Copy + PartialEq + std::fmt::Debug + 'static,
+    F: Fn(&mut MangaRemakeApp, T) + Copy + 'static,
+{
+    variants
+        .iter()
+        .map(|&(val, label)| {
+            (
+                label,
+                current == val,
+                Box::new(move |this: &mut MangaRemakeApp| {
+                    setter(this, val);
+                    tracing::info!(
+                        option = option_name,
+                        value = ?val,
+                        "setting_align_option_changed"
+                    );
+                }) as Box<dyn Fn(&mut MangaRemakeApp) + 'static>,
+            )
+        })
+        .collect()
+}
+
 fn render_koharu_align_section(
     state: &AppState,
     pal: &ThemePalette,
     anim: &UiAnimations,
     entity: Entity<MangaRemakeApp>,
 ) -> AnyElement {
-    let matcher_label = match state.config.matcher_model {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(20.0))
+        .child(render_align_preset_group(state, pal, anim, entity.clone()))
+        .child(render_match_coarse_align_group(
+            state,
+            pal,
+            anim,
+            entity.clone(),
+        ))
+        .child(render_roma_align_group(state, pal, anim, entity.clone()))
+        .child(render_top_enhance_group(state, pal, anim, entity))
+        .into_any_element()
+}
+
+fn render_preset_pill(
+    preset: AlignScenePreset,
+    state: &AppState,
+    pal: &ThemePalette,
+    anim: &UiAnimations,
+    entity: Entity<MangaRemakeApp>,
+) -> AnyElement {
+    let active = preset.matches(&state.config);
+    let tooltip_visual = if state.open_settings_dropdown.is_none() {
+        anim.tooltip_visual(preset.id)
+    } else {
+        None
+    };
+    let ent_hover = entity.clone();
+    let ent_click = entity;
+    let hover_bg = pal.bg_hover;
+
+    div()
+        .id(preset.id)
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(8.0))
+        .cursor_pointer()
+        .bg(rgb(if active { pal.bg_hover } else { pal.bg_panel }))
+        .border_1()
+        .border_color(rgb(if active { pal.accent } else { pal.border }))
+        .when(!active, |el| el.hover(move |s| s.bg(rgb(hover_bg))))
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .on_hover(move |hovered, _, cx| {
+            ent_hover.update(cx, |this, cx| {
+                if *hovered {
+                    if this.state.hovered_setting_id != Some(preset.id) {
+                        this.state.hovered_setting_id = Some(preset.id);
+                        this.anim.start_tooltip_hover(preset.id);
+                        this.kick_anim(cx);
+                    }
+                } else if this.state.hovered_setting_id == Some(preset.id) {
+                    this.state.hovered_setting_id = None;
+                    this.anim.stop_tooltip_hover(preset.id);
+                    cx.notify();
+                }
+            });
+        })
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            ent_click.update(cx, |this, cx| {
+                preset.apply(&mut this.state.config);
+                this.state.open_settings_dropdown = None;
+                this.anim.notify_dropdown_state(None);
+                tracing::info!(preset = preset.id, "setting_align_preset_applied");
+                this.save_config();
+                cx.notify();
+            });
+        })
+        .child(
+            div()
+                .text_xs()
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(rgb(if active {
+                    pal.accent_text_fg
+                } else {
+                    pal.text_main
+                }))
+                .child(preset.label),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(pal.text_muted))
+                .child(preset.subtitle),
+        )
+        .when_some(tooltip_visual, move |el, opacity| {
+            let tip = div()
+                .absolute()
+                .left_0()
+                .top(px(62.0))
+                .w(px(280.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(rgb(0x18181b))
+                .border_1()
+                .border_color(rgb(0x3f3f46))
+                .shadow_md()
+                .opacity(opacity)
+                .text_xs()
+                .text_color(rgb(0xf4f4f5))
+                .child(preset.description);
+            el.child(gpui::deferred(tip).with_priority(2))
+        })
+        .into_any_element()
+}
+
+fn render_align_preset_group(
+    state: &AppState,
+    pal: &ThemePalette,
+    anim: &UiAnimations,
+    entity: Entity<MangaRemakeApp>,
+) -> AnyElement {
+    let pills = ALIGN_SCENE_PRESETS
+        .into_iter()
+        .map(|preset| render_preset_pill(preset, state, pal, anim, entity.clone()));
+    setting_group(
+        pal,
+        "场景预设",
+        vec![div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(12.0))
+            .flex()
+            .flex_row()
+            .gap(px(10.0))
+            .children(pills)
+            .into_any_element()],
+    )
+}
+
+fn matcher_model_options(current: MatcherModel) -> Vec<SelectOption> {
+    vec![
+        (
+            "ResNet50",
+            current == MatcherModel::ResNet50,
+            Box::new(|this| {
+                this.state.config.matcher_model = MatcherModel::ResNet50;
+                tracing::info!(
+                    option = "matcher_model",
+                    value = ?MatcherModel::ResNet50,
+                    "setting_align_option_changed"
+                );
+            }),
+        ),
+        (
+            "DINOv2",
+            current == MatcherModel::Dinov2,
+            Box::new(|this| {
+                this.state.config.matcher_model = MatcherModel::Dinov2;
+                tracing::info!(
+                    option = "matcher_model",
+                    value = ?MatcherModel::Dinov2,
+                    "setting_align_option_changed"
+                );
+                if manga_core::adapters::resolve_model_path("dinov2_vits14.onnx", None).is_none() {
+                    this.state
+                        .start_missing_models_download(vec!["dinov2_vits14.onnx".into()]);
+                }
+            }),
+        ),
+    ]
+}
+
+fn render_match_coarse_align_group(
+    state: &AppState,
+    pal: &ThemePalette,
+    anim: &UiAnimations,
+    entity: Entity<MangaRemakeApp>,
+) -> AnyElement {
+    let cfg = &state.config;
+    let matcher_label = match cfg.matcher_model {
         MatcherModel::ResNet50 => "ResNet50",
         MatcherModel::Dinov2 => "DINOv2",
     };
-    let align_label = match state.config.align_mode {
-        AlignMode::Homography => "XFeat 透视",
-        AlignMode::Tps => "XFeat TPS",
-        AlignMode::DirectResize => "Resize",
-    };
-
-    let ent_mae_dec = entity.clone();
-    let ent_mae_inc = entity.clone();
+    let ent_dec = entity.clone();
+    let ent_inc = entity.clone();
 
     setting_group(
         pal,
-        "匹配与对齐",
+        "匹配与粗对齐",
         vec![
             setting_select_row(
-                state,
-                pal,
-                anim,
-                "matcher_model",
-                "匹配模型",
+                state, pal, anim, "matcher_model", "匹配模型",
                 "ResNet50 较快（默认）；DINOv2 更耐裁边、水印和画质差异",
-                matcher_label,
-                true,
-                entity.clone(),
-                vec![
-                    (
-                        "ResNet50",
-                        state.config.matcher_model == MatcherModel::ResNet50,
-                        Box::new(|this| {
-                            this.state.config.matcher_model = MatcherModel::ResNet50;
-                        }),
-                    ),
-                    (
-                        "DINOv2",
-                        state.config.matcher_model == MatcherModel::Dinov2,
-                        Box::new(|this| {
-                            this.state.config.matcher_model = MatcherModel::Dinov2;
-                            if manga_core::adapters::resolve_model_path("dinov2_vits14.onnx", None)
-                                .is_none()
-                            {
-                                this.state
-                                    .start_missing_models_download(vec!["dinov2_vits14.onnx".into()]);
-                            }
-                        }),
-                    ),
-                ],
+                matcher_label, true, entity.clone(), matcher_model_options(cfg.matcher_model),
             ),
             setting_select_row(
-                state,
-                pal,
-                anim,
-                "align_mode",
-                "对齐模式",
+                state, pal, anim, "align_mode", "预对齐模式",
                 "有白边差异或歪斜选 XFeat 透视；局部形变选 XFeat TPS；裁切一致选 Resize",
-                align_label,
-                true,
-                entity.clone(),
-                vec![
-                    (
-                        "XFeat 透视",
-                        state.config.align_mode == AlignMode::Homography,
-                        Box::new(|this| {
-                            this.state.config.align_mode = AlignMode::Homography;
-                        }),
-                    ),
-                    (
-                        "XFeat TPS",
-                        state.config.align_mode == AlignMode::Tps,
-                        Box::new(|this| {
-                            this.state.config.align_mode = AlignMode::Tps;
-                        }),
-                    ),
-                    (
-                        "Resize",
-                        state.config.align_mode == AlignMode::DirectResize,
-                        Box::new(|this| {
-                            this.state.config.align_mode = AlignMode::DirectResize;
-                        }),
-                    ),
-                ],
+                enum_label(cfg.align_mode, &ALIGN_MODE_OPTIONS), true, entity.clone(),
+                enum_select_options("align_mode", cfg.align_mode, &ALIGN_MODE_OPTIONS, |t, v| {
+                    t.state.config.align_mode = v;
+                }),
             ),
             setting_row(
-                state,
-                pal,
-                anim,
-                "align_review_mae",
-                "对齐复核 MAE 阈值",
-                "误差超过此值会标记复核，严重错位时保留底图",
-                true,
-                entity.clone(),
+                state, pal, anim, "align_review_mae", "对齐复核 MAE 阈值",
+                "误差超过此值会标记复核，严重错位时保留底图", true, entity.clone(),
                 stepper_control(
                     pal,
-                    format!("{:.1}", state.config.align_review_mae_threshold),
+                    format!("{:.1}", cfg.align_review_mae_threshold),
                     move |cx| {
-                        ent_mae_dec.update(cx, |this, cx| {
+                        ent_dec.update(cx, |this, cx| {
                             this.state.config.align_review_mae_threshold =
-                                (this.state.config.align_review_mae_threshold - 2.0)
-                                    .clamp(6.0, 60.0);
+                                (this.state.config.align_review_mae_threshold - 2.0).clamp(6.0, 60.0);
+                            tracing::info!(
+                                option = "align_review_mae_threshold",
+                                value = this.state.config.align_review_mae_threshold,
+                                "setting_align_option_changed"
+                            );
                             this.save_config();
                             cx.notify();
                         });
                     },
                     move |cx| {
-                        ent_mae_inc.update(cx, |this, cx| {
+                        ent_inc.update(cx, |this, cx| {
                             this.state.config.align_review_mae_threshold =
-                                (this.state.config.align_review_mae_threshold + 2.0)
-                                    .clamp(6.0, 60.0);
+                                (this.state.config.align_review_mae_threshold + 2.0).clamp(6.0, 60.0);
+                            tracing::info!(
+                                option = "align_review_mae_threshold",
+                                value = this.state.config.align_review_mae_threshold,
+                                "setting_align_option_changed"
+                            );
                             this.save_config();
                             cx.notify();
                         });
@@ -484,15 +770,9 @@ fn render_koharu_align_section(
                 ),
             ),
             setting_toggle_row(
-                state,
-                pal,
-                anim,
-                "manual_mode",
-                "手动模式",
+                state, pal, anim, "manual_mode", "手动模式",
                 "开启这个模式程序只做对齐不做自动蒙版",
-                state.config.manual_mode,
-                false,
-                entity,
+                cfg.manual_mode, true, entity.clone(),
                 |this| {
                     this.state.config.manual_mode = !this.state.config.manual_mode;
                     tracing::info!(
@@ -500,6 +780,103 @@ fn render_koharu_align_section(
                         "setting_manual_mode_changed"
                     );
                 },
+            ),
+            setting_select_row(
+                state, pal, anim, "mask_expand", "蒙版外扩范围",
+                "控制自动文本/气泡蒙版边缘外扩幅度；低清糊边建议选宽松",
+                enum_label(cfg.mask_expand, &MASK_EXPAND_OPTIONS), false, entity,
+                enum_select_options("mask_expand", cfg.mask_expand, &MASK_EXPAND_OPTIONS, |t, v| {
+                    t.state.config.mask_expand = v;
+                }),
+            ),
+        ],
+    )
+}
+
+fn render_roma_align_group(
+    state: &AppState,
+    pal: &ThemePalette,
+    anim: &UiAnimations,
+    entity: Entity<MangaRemakeApp>,
+) -> AnyElement {
+    let cfg = &state.config;
+    setting_group(
+        pal,
+        "RoMa 精细对齐",
+        vec![
+            setting_toggle_row(
+                state, pal, anim, "roma_refine", "RoMa 精细对齐",
+                "使用 RoMa 稠密特征对顶图做亚像素精对齐，显著改善分镜偏移与弯曲扫图",
+                cfg.roma_refine, true, entity.clone(),
+                |this| {
+                    this.state.config.roma_refine = !this.state.config.roma_refine;
+                    tracing::info!(
+                        option = "roma_refine",
+                        value = this.state.config.roma_refine,
+                        "setting_align_option_changed"
+                    );
+                },
+            ),
+            setting_select_row(
+                state, pal, anim, "roma_warp_mode", "形变策略",
+                "自动按页面几何自动选择；实体弯曲扫图可选平滑非刚性；严谨透视可选仅全局透视",
+                enum_label(cfg.roma_warp_mode, &ROMA_WARP_OPTIONS), true, entity.clone(),
+                enum_select_options("roma_warp_mode", cfg.roma_warp_mode, &ROMA_WARP_OPTIONS, |t, v| {
+                    t.state.config.roma_warp_mode = v;
+                }),
+            ),
+            setting_select_row(
+                state, pal, anim, "roma_nonrigid_strength", "非刚性贴合强度",
+                "控制非刚性形变网格的局部贴合力度，强贴合更能消除重度弯曲",
+                enum_label(cfg.roma_nonrigid_strength, &NONRIGID_STRENGTH_OPTIONS), true, entity.clone(),
+                enum_select_options(
+                    "roma_nonrigid_strength",
+                    cfg.roma_nonrigid_strength,
+                    &NONRIGID_STRENGTH_OPTIONS,
+                    |t, v| t.state.config.roma_nonrigid_strength = v,
+                ),
+            ),
+            setting_select_row(
+                state, pal, anim, "align_resample_filter", "重采样插值",
+                "Lanczos4 锐利度更高；双三次 Cubic 对低清重压图源可减少边缘振铃",
+                enum_label(cfg.align_resample_filter, &RESAMPLE_FILTER_OPTIONS), false, entity,
+                enum_select_options(
+                    "align_resample_filter",
+                    cfg.align_resample_filter,
+                    &RESAMPLE_FILTER_OPTIONS,
+                    |t, v| t.state.config.align_resample_filter = v,
+                ),
+            ),
+        ],
+    )
+}
+
+fn render_top_enhance_group(
+    state: &AppState,
+    pal: &ThemePalette,
+    anim: &UiAnimations,
+    entity: Entity<MangaRemakeApp>,
+) -> AnyElement {
+    let cfg = &state.config;
+    setting_group(
+        pal,
+        "低清 / 褪色顶图增强",
+        vec![
+            setting_select_row(
+                state, pal, anim, "top_tone_match", "黑白页色阶对齐",
+                "自动将发灰、褪色顶图的黑场与白场校准至底图黑白阶，彩色页自动跳过",
+                enum_label(cfg.top_tone_match, &TONE_MATCH_OPTIONS), true, entity.clone(),
+                enum_select_options("top_tone_match", cfg.top_tone_match, &TONE_MATCH_OPTIONS, |t, v| {
+                    t.state.config.top_tone_match = v;
+                }),
+            ),
+            setting_select_row(
+                state, pal, anim, "top_sharpen", "文字边缘锐化",
+                "对模糊或重压顶图的文字笔画做轻量锐化，关闭则保持原始像素",
+                enum_label(cfg.top_sharpen, &SHARPEN_LEVEL_OPTIONS), false, entity,
+                enum_select_options("top_sharpen", cfg.top_sharpen, &SHARPEN_LEVEL_OPTIONS, |t, v| {
+                    t.state.config.top_sharpen = v;
+                }),
             ),
         ],
     )
@@ -1265,4 +1642,33 @@ fn setting_select_row(
         entity,
         dropdown,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_scene_presets_apply_and_match_exclusively() {
+        let mut cfg = RemakeConfig::default();
+        assert!(ALIGN_SCENE_PRESETS[0].matches(&cfg));
+        assert!(!ALIGN_SCENE_PRESETS[1].matches(&cfg));
+        assert!(!ALIGN_SCENE_PRESETS[2].matches(&cfg));
+
+        for (i, preset) in ALIGN_SCENE_PRESETS.iter().enumerate() {
+            preset.apply(&mut cfg);
+            for (j, other) in ALIGN_SCENE_PRESETS.iter().enumerate() {
+                assert_eq!(other.matches(&cfg), i == j);
+            }
+        }
+
+        ALIGN_SCENE_PRESETS[2].apply(&mut cfg);
+        assert!(cfg.roma_refine);
+        assert_eq!(cfg.roma_warp_mode, RomaWarpMode::SmoothNonRigid);
+        assert_eq!(cfg.roma_nonrigid_strength, NonRigidStrength::Balanced);
+        assert_eq!(cfg.align_resample_filter, AlignResampleFilter::Cubic);
+        assert_eq!(cfg.top_tone_match, TopToneMatchMode::Strong);
+        assert_eq!(cfg.top_sharpen, TopSharpenLevel::Medium);
+        assert_eq!(cfg.mask_expand, MaskExpandLevel::Wide);
+    }
 }

@@ -75,7 +75,7 @@ impl TpsModel {
     }
 }
 
-/// Sparse-grid accelerated TPS inverse warp with parallel bilinear interpolation.
+/// Sparse-grid accelerated TPS inverse warp with parallel bicubic interpolation.
 pub fn warp_tps(src: &RgbImage, tps: &TpsModel, out_w: u32, out_h: u32, step: u32) -> RgbImage {
     if out_w == 0 || out_h == 0 {
         return RgbImage::new(out_w, out_h);
@@ -132,7 +132,7 @@ pub fn warp_tps(src: &RgbImage, tps: &TpsModel, out_w: u32, out_h: u32, step: u3
                 let sy = (p00[1] * (1.0 - fx) + p10[1] * fx) * (1.0 - fy)
                     + (p01[1] * (1.0 - fx) + p11[1] * fx) * fy;
 
-                let px = sample_bilinear_rgb(src, sx, sy).0;
+                let px = sample_bicubic_rgb(src, sx, sy).0;
                 let idx = (x * 3) as usize;
                 row[idx] = px[0];
                 row[idx + 1] = px[1];

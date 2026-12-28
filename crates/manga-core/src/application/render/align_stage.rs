@@ -12,6 +12,34 @@ pub(super) struct AlignStageOutput {
     pub report: StageReport,
 }
 
+fn downsampled_centered_mae(base: &RgbImage, candidate: &RgbImage) -> f64 {
+    let (w, h) = base.dimensions();
+    if w == 0 || h == 0 || candidate.dimensions() != (w, h) {
+        return 255.0;
+    }
+    let sw = (w / 4).max(1);
+    let sh = (h / 4).max(1);
+    let sa = image::imageops::thumbnail(&image::imageops::grayscale(base), sw, sh);
+    let sb = image::imageops::thumbnail(&image::imageops::grayscale(candidate), sw, sh);
+    let a_raw = sa.as_raw();
+    let b_raw = sb.as_raw();
+    let n = a_raw.len() as f64;
+    let mean_a = a_raw.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+    let mean_b = b_raw.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+    let (mut centered_sum, mut dev_a, mut dev_b) = (0.0, 0.0, 0.0);
+    for (&pa, &pb) in a_raw.iter().zip(b_raw.iter()) {
+        let ca = f64::from(pa) - mean_a;
+        let cb = f64::from(pb) - mean_b;
+        centered_sum += (ca - cb).abs();
+        dev_a += ca.abs();
+        dev_b += cb.abs();
+    }
+    if dev_a / n < 1.0 && dev_b / n < 1.0 {
+        return (mean_a - mean_b).abs();
+    }
+    centered_sum / n
+}
+
 fn classify_alignment_grade(
     mae_after: f32,
     review_threshold: f32,
@@ -115,32 +143,33 @@ pub(super) fn align_and_refine_stage(
 
         if config.align.algorithm_id != ids::ALIGN_DIRECT_RESIZE
             && aligned.report.fallback_reason.is_none()
-            && mae(&processed_top) > 20.
         {
-            let candidate = DirectResizeAligner.align(base, top, ctx)?.image;
-            let alt_res = crate::registration::register_with_metrics(base, &candidate);
-            let alternative = alt_res.as_ref().map(|r| r.image.clone()).unwrap_or(candidate);
-            if mae(&alternative) + 2. < mae(&processed_top) {
-                let mae_xfeat = mae(&processed_top);
-                let mae_alt = mae(&alternative);
-                processed_top = alternative;
-                aligned.report.actual_algorithm = if alt_res.is_some() {
-                    "resize+patch_check".into()
-                } else {
-                    "direct_resize".into()
-                };
-                aligned.report.fallback_reason =
-                    Some("XFeat 校正误差偏高，已改用局部配准".into());
-                tracing::warn!(
-                    page = %page_id.relative_path.display(),
-                    actual_algorithm = %aligned.report.actual_algorithm,
-                    mae_xfeat,
-                    mae_alt,
-                    "align_xfeat_fallback_to_local"
-                );
-                prev_metrics = None;
-                aligned.report.align_metrics = None;
-                patch_res = alt_res;
+            let err_xfeat = downsampled_centered_mae(base, &processed_top);
+            if err_xfeat > 20.0 {
+                let candidate = DirectResizeAligner.align(base, top, ctx)?.image;
+                let alt_res = crate::registration::register_with_metrics(base, &candidate);
+                let alternative = alt_res.as_ref().map(|r| r.image.clone()).unwrap_or(candidate);
+                let err_alt = downsampled_centered_mae(base, &alternative);
+                if err_alt + 2.0 < err_xfeat {
+                    processed_top = alternative;
+                    aligned.report.actual_algorithm = if alt_res.is_some() {
+                        "resize+patch_check".into()
+                    } else {
+                        "direct_resize".into()
+                    };
+                    aligned.report.fallback_reason =
+                        Some("XFeat 校正误差偏高，已改用局部配准".into());
+                    tracing::warn!(
+                        page = %page_id.relative_path.display(),
+                        actual_algorithm = %aligned.report.actual_algorithm,
+                        err_xfeat,
+                        err_alt,
+                        "align_xfeat_fallback_to_local"
+                    );
+                    prev_metrics = None;
+                    aligned.report.align_metrics = None;
+                    patch_res = alt_res;
+                }
             }
         }
 

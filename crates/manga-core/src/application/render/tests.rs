@@ -556,8 +556,18 @@
         let mut prior = GrayImage::new(16, 16);
         prior.put_pixel(8, 8, Luma([200]));
 
+        let native_top = top.clone();
         let out = engine
-            .run_layout_with_prior(&base, top, prior, &page_id, &cfg, &RunContext::new(), 5)
+            .run_layout_with_prior(
+                &base,
+                top,
+                &native_top,
+                prior,
+                &page_id,
+                &cfg,
+                &RunContext::new(),
+                5,
+            )
             .expect("koharu_layout=false must succeed with local CTD");
 
         assert_eq!(out.report.actual_algorithm, "ctd_dual");
@@ -892,4 +902,57 @@
         assert!(layers.mask.expect("mask").pixels().all(|p| p[0] == 0));
         assert_eq!(layers.flattened, base);
         assert!(engine.layout_fallback_reason.is_none());
+    }
+
+    #[test]
+    fn align_stage_does_not_falsely_fallback_xfeat_on_halftone_vs_compressed_top() {
+        // Halftone checkerboard base (0/255 alternating -> avg ~128) with a dark frame border.
+        let base = RgbImage::from_fn(128, 128, |x, y| {
+            let v = if !(16..112).contains(&x) || !(16..112).contains(&y) {
+                20
+            } else if (x + y) % 2 == 0 {
+                0
+            } else {
+                255
+            };
+            Rgb([v, v, v])
+        });
+        // Compressed/lifted top: halftone smoothed to gray 150, frame lifted to 50.
+        // Raw per-pixel MAE vs base is >90, while 4x downsampled mean-centered L1 is ~6!
+        let good_xfeat_warped = RgbImage::from_fn(128, 128, |x, y| {
+            let v = if !(16..112).contains(&x) || !(16..112).contains(&y) {
+                50
+            } else {
+                150
+            };
+            Rgb([v, v, v])
+        });
+        // Unaligned top is shifted so direct_resize would be worse than good_xfeat_warped.
+        let top = RgbImage::from_fn(128, 128, |x, y| {
+            *good_xfeat_warped.get_pixel((x + 12) % 128, (y + 12) % 128)
+        });
+
+        let page_id = make_record("raw", PathBuf::from("01.png")).page_id();
+        let mut cfg = make_base_config();
+        cfg.align.algorithm_id = ids::ALIGN_XFEAT_HOMOGRAPHY.to_string();
+        let mut mock = BadXFeatMockAligner {
+            warped: good_xfeat_warped,
+            mae_after: 90.0,
+        };
+        let out = align_stage::align_and_refine_stage(
+            &mut mock,
+            &base,
+            &top,
+            &page_id,
+            false,
+            &cfg,
+            &RunContext::new(),
+        )
+        .expect("align stage ok");
+
+        assert_eq!(out.report.actual_algorithm, ids::ALIGN_XFEAT_HOMOGRAPHY);
+        assert!(
+            out.report.fallback_reason.is_none(),
+            "halftone-vs-compressed top must not trigger false XFeat fallback"
+        );
     }

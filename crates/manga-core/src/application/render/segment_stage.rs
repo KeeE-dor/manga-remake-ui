@@ -1,5 +1,5 @@
 use crate::domain::{ids, ConfigV2, EngineError, ErrorCode, PageId, PipelineStage, StageReport};
-use crate::layout_worker::Detection;
+use crate::layout_worker::{Detection, LayoutRunOptions};
 use crate::ports::RunContext;
 use image::{GrayImage, Luma, RgbImage};
 use std::time::Instant;
@@ -157,6 +157,23 @@ fn koharu_device_label(cuda: bool) -> &'static str {
     }
 }
 
+fn build_layout_options(
+    config: &ConfigV2,
+    roma_refine: bool,
+    align_only: bool,
+) -> LayoutRunOptions {
+    LayoutRunOptions {
+        roma: roma_refine,
+        align_only,
+        warp_mode: config.align.roma_warp_mode,
+        nonrigid_strength: config.align.roma_nonrigid_strength,
+        resample_filter: config.align.align_resample_filter,
+        tone_match: config.align.top_tone_match,
+        sharpen_level: config.align.top_sharpen,
+        mask_expand: config.mask.mask_expand,
+    }
+}
+
 pub(super) struct SegmentStageOutput {
     pub raw_mask_opt: Option<GrayImage>,
     pub processed_top: RgbImage,
@@ -201,6 +218,7 @@ impl<'a> RenderEngine<'a> {
         &mut self,
         base: &RgbImage,
         processed_top: RgbImage,
+        native_top: &RgbImage,
         effective_mask_mode: &str,
         page_id: &PageId,
         config: &ConfigV2,
@@ -212,6 +230,7 @@ impl<'a> RenderEngine<'a> {
             ids::MASK_BLANK_PROJECT => self.run_blank_project_stage(
                 base,
                 processed_top,
+                native_top,
                 page_id,
                 config,
                 ctx,
@@ -237,6 +256,7 @@ impl<'a> RenderEngine<'a> {
             _ => self.run_hybrid_segment_stage(
                 base,
                 processed_top,
+                native_top,
                 page_id,
                 config,
                 ctx,
@@ -249,6 +269,7 @@ impl<'a> RenderEngine<'a> {
         &mut self,
         base: &RgbImage,
         processed_top: RgbImage,
+        native_top: &RgbImage,
         page_id: &PageId,
         config: &ConfigV2,
         ctx: &RunContext,
@@ -274,6 +295,7 @@ impl<'a> RenderEngine<'a> {
         let res = self.run_koharu_sidecar_with_mode(
             base,
             &processed_top,
+            native_top,
             &prior,
             true,
             true,
@@ -333,6 +355,7 @@ impl<'a> RenderEngine<'a> {
         &mut self,
         base: &RgbImage,
         processed_top: RgbImage,
+        native_top: &RgbImage,
         page_id: &PageId,
         config: &ConfigV2,
         ctx: &RunContext,
@@ -357,6 +380,7 @@ impl<'a> RenderEngine<'a> {
         self.run_layout_with_prior(
             base,
             processed_top,
+            native_top,
             ctd_prior,
             page_id,
             config,
@@ -370,6 +394,7 @@ impl<'a> RenderEngine<'a> {
         &mut self,
         base: &RgbImage,
         processed_top: RgbImage,
+        native_top: &RgbImage,
         ctd_prior: GrayImage,
         page_id: &PageId,
         config: &ConfigV2,
@@ -403,6 +428,7 @@ impl<'a> RenderEngine<'a> {
         let sidecar_res = self.run_koharu_sidecar(
             base,
             &processed_top,
+            native_top,
             &ctd_prior,
             page_id,
             config,
@@ -507,6 +533,7 @@ impl<'a> RenderEngine<'a> {
         &mut self,
         base: &RgbImage,
         processed_top: &RgbImage,
+        native_top: &RgbImage,
         prior_for_layout: &GrayImage,
         page_id: &PageId,
         config: &ConfigV2,
@@ -515,6 +542,7 @@ impl<'a> RenderEngine<'a> {
         self.run_koharu_sidecar_with_mode(
             base,
             processed_top,
+            native_top,
             prior_for_layout,
             config.mask.roma_refine,
             false,
@@ -529,6 +557,7 @@ impl<'a> RenderEngine<'a> {
         &mut self,
         base: &RgbImage,
         processed_top: &RgbImage,
+        native_top: &RgbImage,
         prior_for_layout: &GrayImage,
         roma_refine: bool,
         align_only: bool,
@@ -562,14 +591,32 @@ impl<'a> RenderEngine<'a> {
             })?;
             self.layout = Some(worker);
         }
-        let result = self.layout.as_mut().unwrap().run_with_options(
-            base,
-            processed_top,
-            prior_for_layout,
-            roma_refine,
-            align_only,
-            Some(ctx.cancel_flag()),
+        let opts = build_layout_options(config, roma_refine, align_only);
+        let top_for_worker = if roma_refine { native_top } else { processed_top };
+        tracing::debug!(
+            page = %page_id.relative_path.display(),
+            roma = opts.roma,
+            align_only = opts.align_only,
+            native_top = roma_refine && native_top.dimensions() != base.dimensions(),
+            warp_mode = ?opts.warp_mode,
+            nonrigid_strength = ?opts.nonrigid_strength,
+            resample_filter = ?opts.resample_filter,
+            tone_match = ?opts.tone_match,
+            sharpen_level = ?opts.sharpen_level,
+            mask_expand = ?opts.mask_expand,
+            "koharu_sidecar_dispatch"
         );
+        let result = self
+            .layout
+            .as_mut()
+            .unwrap()
+            .run_with_native_top_and_options(
+                base,
+                top_for_worker,
+                prior_for_layout,
+                opts,
+                Some(ctx.cancel_flag()),
+            );
         if result.is_err() {
             self.layout = None;
         }

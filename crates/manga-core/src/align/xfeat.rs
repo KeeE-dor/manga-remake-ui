@@ -327,6 +327,7 @@ pub fn ransac_homography(
     }
 }
 
+#[cfg(test)]
 pub(super) fn sample_bilinear_rgb(img: &RgbImage, x: f64, y: f64) -> Rgb<u8> {
     let (w, h) = img.dimensions();
     if w == 0
@@ -365,7 +366,75 @@ pub(super) fn sample_bilinear_rgb(img: &RgbImage, x: f64, y: f64) -> Rgb<u8> {
     Rgb(out)
 }
 
-/// Parallel inverse bilinear warp using homography H (mapping src -> dst).
+fn catmull_rom_weights(t: f64) -> [f64; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t3 + t2 - 0.5 * t,
+        1.5 * t3 - 2.5 * t2 + 1.0,
+        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+        0.5 * t3 - 0.5 * t2,
+    ]
+}
+
+/// Catmull-Rom 4x4 bicubic RGB sampler (white fallback for OOB/NaN/empty).
+pub(super) fn sample_bicubic_rgb(img: &RgbImage, x: f64, y: f64) -> Rgb<u8> {
+    let (w, h) = img.dimensions();
+    if w == 0
+        || h == 0
+        || !x.is_finite()
+        || !y.is_finite()
+        || x < 0.0
+        || y < 0.0
+        || x > (w - 1) as f64
+        || y > (h - 1) as f64
+    {
+        return Rgb([255, 255, 255]);
+    }
+    let ix = x.floor() as i64;
+    let iy = y.floor() as i64;
+    let wx = catmull_rom_weights(x - ix as f64);
+    let wy = catmull_rom_weights(y - iy as f64);
+    let max_x = (w - 1) as i64;
+    let max_y = (h - 1) as i64;
+    let xs = [
+        (ix - 1).clamp(0, max_x) as usize,
+        ix.clamp(0, max_x) as usize,
+        (ix + 1).clamp(0, max_x) as usize,
+        (ix + 2).clamp(0, max_x) as usize,
+    ];
+    let ys = [
+        (iy - 1).clamp(0, max_y) as usize,
+        iy.clamp(0, max_y) as usize,
+        (iy + 1).clamp(0, max_y) as usize,
+        (iy + 2).clamp(0, max_y) as usize,
+    ];
+    let raw = img.as_raw();
+    let stride = (w as usize) * 3;
+    let mut acc = [0.0f64; 3];
+    for (ky, &py) in ys.iter().enumerate() {
+        let row = py * stride;
+        let wy_k = wy[ky];
+        let mut row_acc = [0.0f64; 3];
+        for (kx, &px) in xs.iter().enumerate() {
+            let idx = row + px * 3;
+            let wx_k = wx[kx];
+            row_acc[0] += raw[idx] as f64 * wx_k;
+            row_acc[1] += raw[idx + 1] as f64 * wx_k;
+            row_acc[2] += raw[idx + 2] as f64 * wx_k;
+        }
+        acc[0] += row_acc[0] * wy_k;
+        acc[1] += row_acc[1] * wy_k;
+        acc[2] += row_acc[2] * wy_k;
+    }
+    Rgb([
+        acc[0].round().clamp(0.0, 255.0) as u8,
+        acc[1].round().clamp(0.0, 255.0) as u8,
+        acc[2].round().clamp(0.0, 255.0) as u8,
+    ])
+}
+
+/// Parallel inverse bicubic warp using homography H (mapping src -> dst).
 pub fn warp_perspective(src: &RgbImage, h: &Matrix3<f64>, out_w: u32, out_h: u32) -> Option<RgbImage> {
     if out_w == 0 || out_h == 0 {
         return Some(RgbImage::new(out_w, out_h));
@@ -382,7 +451,7 @@ pub fn warp_perspective(src: &RgbImage, h: &Matrix3<f64>, out_w: u32, out_h: u32
             for x in 0..out_w {
                 let xf = x as f64;
                 if let Some([sx, sy]) = apply_homography(&h_inv, [xf, yf]) {
-                    let px = sample_bilinear_rgb(src, sx, sy).0;
+                    let px = sample_bicubic_rgb(src, sx, sy).0;
                     let idx = (x * 3) as usize;
                     row[idx] = px[0];
                     row[idx + 1] = px[1];
@@ -399,27 +468,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sample_bilinear_and_warp_perspective_handle_zero_dims_and_nan() {
+    fn sample_bicubic_and_warp_perspective_handle_oob_exact_and_linear_ramp() {
         let empty = RgbImage::new(0, 0);
         assert_eq!(sample_bilinear_rgb(&empty, 0.0, 0.0), Rgb([255, 255, 255]));
+        assert_eq!(sample_bicubic_rgb(&empty, 0.0, 0.0), Rgb([255, 255, 255]));
 
-        let img = RgbImage::from_pixel(4, 4, Rgb([10, 20, 30]));
-        assert_eq!(
-            sample_bilinear_rgb(&img, f64::NAN, 1.0),
-            Rgb([255, 255, 255])
-        );
-        assert_eq!(
-            sample_bilinear_rgb(&img, 1.0, f64::INFINITY),
-            Rgb([255, 255, 255])
-        );
+        let solid = RgbImage::from_pixel(4, 4, Rgb([10, 20, 30]));
+        for &(x, y) in &[
+            (f64::NAN, 1.0),
+            (1.0, f64::INFINITY),
+            (-0.01, 1.0),
+            (3.01, 1.0),
+            (1.0, -0.5),
+            (1.0, 3.5),
+        ] {
+            assert_eq!(sample_bicubic_rgb(&solid, x, y), Rgb([255, 255, 255]));
+        }
+        assert_eq!(sample_bicubic_rgb(&solid, 1.5, 2.25), Rgb([10, 20, 30]));
+
+        // Linear ramp reproduction + exact integer sampling + clamping on sharp step.
+        let ramp = RgbImage::from_fn(12, 12, |x, y| {
+            Rgb([(x * 20) as u8, (y * 20) as u8, ((x + y) * 10) as u8])
+        });
+        assert_eq!(sample_bicubic_rgb(&ramp, 3.0, 4.0), *ramp.get_pixel(3, 4));
+        assert_eq!(sample_bicubic_rgb(&ramp, 4.5, 5.25), Rgb([90, 105, 98]));
+
+        let step = RgbImage::from_fn(8, 8, |x, _| {
+            if x < 4 { Rgb([0, 0, 0]) } else { Rgb([255, 255, 255]) }
+        });
+        // Negative Catmull-Rom lobes near 0/255 must clamp cleanly without overflow.
+        let near_edge = sample_bicubic_rgb(&step, 2.5, 3.5);
+        assert_eq!(near_edge, Rgb([0, 0, 0]));
+        let far_edge = sample_bicubic_rgb(&step, 4.5, 3.5);
+        assert_eq!(far_edge, Rgb([255, 255, 255]));
 
         let eye = Matrix3::identity();
         assert_eq!(
-            warp_perspective(&img, &eye, 0, 4).expect("zero w").dimensions(),
+            warp_perspective(&solid, &eye, 0, 4).expect("zero w").dimensions(),
             (0, 4)
         );
         assert_eq!(
-            warp_perspective(&img, &eye, 4, 0).expect("zero h").dimensions(),
+            warp_perspective(&solid, &eye, 4, 0).expect("zero h").dimensions(),
             (4, 0)
         );
     }

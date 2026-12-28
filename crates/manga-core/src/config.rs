@@ -41,6 +41,98 @@ pub enum OutputFormat {
     Webp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum RomaWarpMode {
+    #[default]
+    Auto = 0,
+    GlobalHomography = 1,
+    PanelAffine = 2,
+    SmoothNonRigid = 3,
+}
+
+impl RomaWarpMode {
+    pub fn to_wire_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum NonRigidStrength {
+    Gentle = 0,
+    #[default]
+    Balanced = 1,
+    Tight = 2,
+}
+
+impl NonRigidStrength {
+    pub fn to_wire_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum AlignResampleFilter {
+    #[default]
+    Lanczos4 = 0,
+    Cubic = 1,
+}
+
+impl AlignResampleFilter {
+    pub fn to_wire_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum TopToneMatchMode {
+    #[default]
+    Off = 0,
+    Auto = 1,
+    Gentle = 2,
+    Strong = 3,
+}
+
+impl TopToneMatchMode {
+    pub fn to_wire_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum TopSharpenLevel {
+    #[default]
+    Off = 0,
+    Light = 1,
+    Medium = 2,
+    Strong = 3,
+}
+
+impl TopSharpenLevel {
+    pub fn to_wire_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum MaskExpandLevel {
+    Compact = 0,
+    #[default]
+    Standard = 1,
+    Wide = 2,
+}
+
+impl MaskExpandLevel {
+    pub fn to_wire_u8(self) -> u8 {
+        self as u8
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemakeConfig {
@@ -74,6 +166,18 @@ pub struct RemakeConfig {
     /// Manual mode: batch jobs only align and leave the mask blank for hand painting.
     #[serde(default)]
     pub manual_mode: bool,
+    #[serde(default)]
+    pub roma_warp_mode: RomaWarpMode,
+    #[serde(default)]
+    pub roma_nonrigid_strength: NonRigidStrength,
+    #[serde(default)]
+    pub align_resample_filter: AlignResampleFilter,
+    #[serde(default)]
+    pub top_tone_match: TopToneMatchMode,
+    #[serde(default)]
+    pub top_sharpen: TopSharpenLevel,
+    #[serde(default)]
+    pub mask_expand: MaskExpandLevel,
 }
 
 fn default_match_to_son() -> bool {
@@ -107,6 +211,12 @@ impl Default for RemakeConfig {
             rename_copy: false,
             overwrite_existing_remake: false,
             manual_mode: false,
+            roma_warp_mode: RomaWarpMode::default(),
+            roma_nonrigid_strength: NonRigidStrength::default(),
+            align_resample_filter: AlignResampleFilter::default(),
+            top_tone_match: TopToneMatchMode::default(),
+            top_sharpen: TopSharpenLevel::default(),
+            mask_expand: MaskExpandLevel::default(),
         }
     }
 }

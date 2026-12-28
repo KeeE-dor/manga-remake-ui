@@ -432,6 +432,8 @@
         };
         let mut cfg = ConfigV2::default();
         cfg.mask.model_id = ids::MASK_BLANK_PROJECT.to_string();
+        cfg.mask.koharu_layout = false;
+        cfg.mask.roma_refine = false;
 
         let layers = engine
             .render_page(&base, &top, &plan, &cfg, &RunContext::new())

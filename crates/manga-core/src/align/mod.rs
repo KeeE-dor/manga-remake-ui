@@ -600,5 +600,7 @@ pub use aligners::{HomographyAligner, TpsAligner};
 pub use quality::{evaluate_homography_quality, evaluate_tps_quality};
  use tps::subsample_uniform;
 pub use tps::{warp_tps, TpsModel};
- use xfeat::{extract_xfeat, sample_bilinear_rgb};
+ use xfeat::{extract_xfeat, sample_bicubic_rgb};
+#[cfg(test)]
+ use xfeat::sample_bilinear_rgb;
 pub use xfeat::{apply_homography, compute_homography_dlt, match_descriptors_mnn, mutual_nearest_neighbor, ransac_homography, warp_perspective};

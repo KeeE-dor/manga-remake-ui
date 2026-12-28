@@ -1144,5 +1144,377 @@ class MpsFallbackAndRoMaDtypeTests(unittest.TestCase):
             self.assertEqual(wrapped.weight.dtype, kl.torch.float32)
 
 
+class Khl1ProtocolOptionsTests(unittest.TestCase):
+    def _parse_logs(self, stderr_text):
+        records = []
+        for line in stderr_text.splitlines():
+            if line.startswith('@KHL_LOG '):
+                records.append(kl.json.loads(line[len('@KHL_LOG '):]))
+        return records
+
+    def _unpack_response(self, data, w, h):
+        magic, gpu_flag, raw_objs, top_objs = struct.unpack('<4sIII', data[:16])
+        body = data[16:]
+        stride = w * h
+        out_top = np.frombuffer(body[:stride * 3], dtype=np.uint8).reshape(h, w, 3)
+        mask = np.frombuffer(body[stride * 3:stride * 4], dtype=np.uint8).reshape(h, w)
+        text = np.frombuffer(body[stride * 4:stride * 5], dtype=np.uint8).reshape(h, w)
+        return (magic, gpu_flag, raw_objs, top_objs), out_top, mask, text
+
+    def test_flag_constants_and_parse_align_options_clamps_unknown(self):
+        self.assertEqual(kl.FLAG_ROMA, 1)
+        self.assertEqual(kl.FLAG_ALIGN_ONLY, 2)
+        self.assertEqual(kl.FLAG_NATIVE_TOP, 4)
+        self.assertEqual(kl.FLAG_ALIGN_OPTIONS, 8)
+        parsed = kl._parse_align_options(struct.pack('<BBBBBBBB', 3, 2, 1, 3, 2, 0, 7, 9))
+        self.assertEqual(parsed, {
+            'warp_mode': 3, 'nonrigid_strength': 2, 'resample_filter': 1,
+            'tone_match': 3, 'sharpen_level': 2, 'mask_expand': 0,
+        })
+        clamped = kl._parse_align_options(struct.pack('<BBBBBBBB', 99, 99, 99, 99, 99, 99, 255, 255))
+        self.assertEqual(clamped, {
+            'warp_mode': 0, 'nonrigid_strength': 1, 'resample_filter': 0,
+            'tone_match': 0, 'sharpen_level': 0, 'mask_expand': 1,
+        })
+
+    def test_serve_legacy_flags_0_to_3_and_invalid_top_geometry(self):
+        w, h = 4, 4
+        zero_mask = np.zeros((h, w), dtype=np.uint8)
+        for flags in (0, 1, 2, 3):
+            payload = struct.pack('<III', w, h, flags) + bytes(w * h * 7)
+            writer = io.BytesIO()
+            err_buf = io.StringIO()
+            out_buf = io.StringIO()
+            det = _FakeDetector(device='cpu')
+            refined = np.full((h, w, 3), 33, dtype=np.uint8)
+            with mock.patch.object(kl, 'Detector', return_value=det), \
+                 mock.patch.object(kl, 'refine', return_value=refined), \
+                 mock.patch.object(kl, 'compose', return_value=(zero_mask, zero_mask)), \
+                 contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                kl.serve(Path('.'), io.BytesIO(payload), writer)
+            self.assertEqual(out_buf.getvalue(), '')
+            hdr, out_top, _m, _t = self._unpack_response(writer.getvalue(), w, h)
+            self.assertEqual(hdr[0], b'KHL1')
+            self.assertEqual(out_top.shape, (h, w, 3))
+            logs = self._parse_logs(err_buf.getvalue())
+            self.assertEqual(len(logs), 1)
+            self.assertEqual(logs[0]['warp_mode'], 0)
+            self.assertEqual(logs[0]['mask_expand'], 1)
+
+        bad_payload = struct.pack('<IIIII', 4, 4, kl.FLAG_NATIVE_TOP, 0, 4)
+        with mock.patch.object(kl, 'Detector', return_value=_FakeDetector(device='cpu')):
+            with self.assertRaises(ValueError):
+                kl.serve(Path('.'), io.BytesIO(bad_payload), io.BytesIO())
+
+    def test_serve_native_top_options_oob_base_fill_and_structured_logs(self):
+        w, h, tw, th = 8, 6, 4, 6
+        base = np.full((h, w, 3), 40, dtype=np.uint8)
+        top_native = np.full((th, tw, 3), 200, dtype=np.uint8)
+        prior = np.zeros((h, w), dtype=np.uint8)
+        opts_bytes = struct.pack('<BBBBBBBB', 2, 0, 1, 0, 0, 2, 0, 0)
+        flags = kl.FLAG_ROMA | kl.FLAG_NATIVE_TOP | kl.FLAG_ALIGN_OPTIONS
+        payload = (
+            struct.pack('<III', w, h, flags)
+            + struct.pack('<II', tw, th)
+            + opts_bytes
+            + base.tobytes() + top_native.tobytes() + prior.tobytes()
+        )
+        in_bounds = np.ones((h, w), dtype=bool)
+        in_bounds[:, -2:] = False
+        aligned_top = np.full((h, w, 3), 180, dtype=np.uint8)
+        aligned_top[:, -2:] = 255
+        metrics = {'mode': 'homography', 'p90_res': 1.2, 'grad_before': 0.5, 'grad_after': 0.91, 'panel_hits': 1, 'in_bounds_pct': 75.0}
+        seen_refine = {}
+        seen_compose = {}
+
+        def _fake_refine(b, t, _raw, _root, detector=None, options=None, return_bounds=False):
+            seen_refine['top_shape'] = t.shape
+            seen_refine['options'] = dict(options)
+            return (aligned_top.copy(), in_bounds.copy(), dict(metrics)) if return_bounds else aligned_top.copy()
+
+        def _fake_compose(_b, _t, _r, _tr, _p, valid_bounds=None, mask_expand=1):
+            seen_compose['valid_bounds'] = valid_bounds
+            seen_compose['mask_expand'] = mask_expand
+            return np.zeros((h, w), dtype=np.uint8), np.zeros((h, w), dtype=np.uint8)
+
+        writer = io.BytesIO()
+        err_buf = io.StringIO()
+        with mock.patch.object(kl, 'Detector', return_value=_FakeDetector(device='cpu')), \
+             mock.patch.object(kl, 'refine', side_effect=_fake_refine), \
+             mock.patch.object(kl, 'compose', side_effect=_fake_compose), \
+             contextlib.redirect_stderr(err_buf):
+            kl.serve(Path('.'), io.BytesIO(payload), writer)
+
+        self.assertEqual(seen_refine['top_shape'], (th, tw, 3))
+        self.assertEqual(seen_refine['options']['warp_mode'], 2)
+        self.assertEqual(seen_refine['options']['mask_expand'], 2)
+        self.assertTrue(np.array_equal(seen_compose['valid_bounds'], in_bounds))
+        self.assertEqual(seen_compose['mask_expand'], 2)
+        _hdr, out_top, _m, _t = self._unpack_response(writer.getvalue(), w, h)
+        # OOB right 2 columns filled with base (40), in-bounds preserved (180)
+        self.assertTrue((out_top[:, -2:] == 40).all())
+        self.assertTrue((out_top[:, :-2] == 180).all())
+        logs = self._parse_logs(err_buf.getvalue())
+        self.assertEqual(logs[-1]['event'], 'page_done')
+        for key in ('warp_mode', 'strength', 'resample', 'tone_match', 'sharpen', 'mask_expand',
+                    'mode', 'p90_res', 'grad_before', 'grad_after', 'in_bounds_pct', 'panel_hits', 'tone_status'):
+            self.assertIn(key, logs[-1])
+
+    def test_serve_native_top_without_roma_center_resizes_and_fills_oob(self):
+        w, h, tw, th = 10, 6, 4, 6
+        base = np.full((h, w, 3), 55, dtype=np.uint8)
+        top_native = np.full((th, tw, 3), 210, dtype=np.uint8)
+        prior = np.zeros((h, w), dtype=np.uint8)
+        flags = kl.FLAG_ALIGN_ONLY | kl.FLAG_NATIVE_TOP
+        payload = struct.pack('<III', w, h, flags) + struct.pack('<II', tw, th) + base.tobytes() + top_native.tobytes() + prior.tobytes()
+        writer = io.BytesIO()
+        err_buf = io.StringIO()
+        with mock.patch.object(kl, 'Detector', return_value=_FakeDetector(device='cpu')), \
+             contextlib.redirect_stderr(err_buf):
+            kl.serve(Path('.'), io.BytesIO(payload), writer)
+        _hdr, out_top, _m, _t = self._unpack_response(writer.getvalue(), w, h)
+        self.assertTrue((out_top[:, :3] == 55).all())
+        self.assertTrue((out_top[:, 7:] == 55).all())
+        self.assertTrue((out_top[:, 3:7] == 210).all())
+        logs = self._parse_logs(err_buf.getvalue())
+        self.assertEqual(logs[-1]['event'], 'koharu_align_only_done')
+        self.assertEqual(logs[-1]['mode'], 'center_resize')
+        self.assertAlmostEqual(logs[-1]['in_bounds_pct'], 40.0, places=1)
+
+
+@unittest.skipUnless(hasattr(kl.cv2, 'findContours'), 'requires real OpenCV')
+class AlignmentAndEnhancementTests(unittest.TestCase):
+    def _make_grid_page(self, h=280, w=220):
+        img = np.full((h, w, 3), 246, dtype=np.uint8)
+        for y in range(20, h - 20, 26):
+            kl.cv2.line(img, (14, y), (w - 14, y), (22, 22, 22), 3)
+        for x in range(20, w - 20, 26):
+            kl.cv2.line(img, (x, 14), (x, h - 14), (22, 22, 22), 3)
+        kl.cv2.circle(img, (w // 2, h // 2), 36, (25, 25, 25), 3)
+        return img
+
+    def test_grad_cosine_score_is_illumination_invariant_and_rejects_shifted(self):
+        base = self._make_grid_page(240, 200)
+        washed = np.clip(base.astype(np.float32) * 0.65 + 62.0, 0, 255).astype(np.uint8)
+        shifted = np.roll(base, 6, axis=1)
+        ax, ay = kl._precompute_grad_half(kl.cv2.cvtColor(base, kl.cv2.COLOR_RGB2GRAY))
+        full_mask = np.ones(ax.shape, dtype=bool)
+        self.assertGreater(kl._grad_cosine_score_half(ax, ay, kl.cv2.cvtColor(washed, kl.cv2.COLOR_RGB2GRAY), full_mask), 0.98)
+        self.assertLess(kl._grad_cosine_score_half(ax, ay, kl.cv2.cvtColor(shifted, kl.cv2.COLOR_RGB2GRAY), full_mask), 0.35)
+        tiny_mask = np.zeros(ax.shape, dtype=bool)
+        tiny_mask[:3, :3] = True
+        self.assertEqual(kl._grad_cosine_score_half(ax, ay, kl.cv2.cvtColor(washed, kl.cv2.COLOR_RGB2GRAY), tiny_mask), 0.0)
+
+    def test_homography_dims_validator_and_native_top_large_displacement(self):
+        h, w = 320, 240
+        th, tw = 220, 180
+        base = self._make_grid_page(h, w)
+        # Native top is scaled (0.72x, 0.70x) and shifted by (+24, -18) base pixels (>10% displacement!)
+        M_b2t = np.float64([[0.72, 0.0, -18.0], [0.0, 0.70, 12.0], [0.0, 0.0, 1.0]])
+        top_native = kl.cv2.warpPerspective(
+            base, M_b2t, (tw, th), flags=kl.cv2.INTER_CUBIC, borderMode=kl.cv2.BORDER_CONSTANT, borderValue=(255, 255, 255)
+        )
+        ph, pw = 64, 48
+        yy, xx = np.mgrid[:ph, :pw]
+        bx = (xx + 0.5) / pw * w - 0.5
+        by = (yy + 0.5) / ph * h - 0.5
+        tx = M_b2t[0, 0] * bx + M_b2t[0, 2]
+        ty = M_b2t[1, 1] * by + M_b2t[1, 2]
+        warp = np.stack([(tx + 0.5) / tw * 2.0 - 1.0, (ty + 0.5) / th * 2.0 - 1.0], axis=-1).astype(np.float32)
+        conf = np.full((ph, pw), 0.95, dtype=np.float32)
+
+        aligned, ib, metrics = kl._apply_roma_warp_with_bounds(
+            base, top_native, [[], [], [], []], warp, conf, warp_mode=kl.WARP_AUTO, resample_filter=kl.RESAMPLE_LANCZOS4
+        )
+        self.assertEqual(aligned.shape, (h, w, 3))
+        self.assertEqual(metrics['mode'], 'homography')
+        self.assertGreater(metrics['grad_after'], 0.90)
+        # Left ~25px of base map to tx < 0 -> exact OOB must be False there, True in interior
+        self.assertFalse(ib[h // 2, 5])
+        self.assertTrue(ib[h // 2, w // 2])
+        self.assertLess(float(np.mean(np.abs(base[ib].astype(np.int16) - aligned[ib].astype(np.int16)))), 12.0)
+
+        # Validator rejects flipped orientation, extreme area, and off-canvas shift
+        flip_H = np.float64([[-1.0, 0.0, w], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        huge_H = np.float64([[2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 1.0]])
+        away_H = np.float64([[1.0, 0.0, w * 0.8], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        self.assertFalse(kl._is_valid_homography_for_dims(flip_H, tw, th, w, h))
+        self.assertFalse(kl._is_valid_homography_for_dims(huge_H, tw, th, w, h))
+        self.assertFalse(kl._is_valid_homography_for_dims(away_H, tw, th, w, h))
+
+    def test_smooth_nonrigid_fixes_curved_distortion_across_modes_and_strengths(self):
+        h, w = 280, 220
+        base = self._make_grid_page(h, w)
+        yy_f, xx_f = np.mgrid[:h, :w].astype(np.float32)
+        bend = 8.0 * np.sin(np.pi * yy_f / h)
+        # Forward-deformed top: pixel (x, y) in top samples base at (x - bend, y), so base (x, y) maps to top (x + bend, y)
+        top_bent = kl.cv2.remap(
+            base, xx_f - bend, yy_f, interpolation=kl.cv2.INTER_CUBIC, borderMode=kl.cv2.BORDER_REPLICATE
+        )
+        ph, pw = 70, 55
+        yy, xx = np.mgrid[:ph, :pw]
+        bx = (xx + 0.5) / pw * w - 0.5
+        by = (yy + 0.5) / ph * h - 0.5
+        tx = bx + 8.0 * np.sin(np.pi * by / h)
+        warp = np.stack([(tx + 0.5) / w * 2.0 - 1.0, (by + 0.5) / h * 2.0 - 1.0], axis=-1).astype(np.float32)
+        conf = np.full((ph, pw), 0.95, dtype=np.float32)
+
+        out_h, _ib_h, m_h = kl._apply_roma_warp_with_bounds(
+            base, top_bent, [[], [], [], []], warp, conf, warp_mode=kl.WARP_GLOBAL_H
+        )
+        out_auto, ib_a, m_auto = kl._apply_roma_warp_with_bounds(
+            base, top_bent, [[], [], [], []], warp, conf, warp_mode=kl.WARP_AUTO, nonrigid_strength=1
+        )
+        self.assertNotEqual(m_h['mode'], 'smooth_nonrigid')
+        self.assertEqual(m_auto['mode'], 'smooth_nonrigid')
+        self.assertGreater(m_auto['p90_res'], 2.0)
+        self.assertGreater(m_auto['grad_after'], m_h['grad_after'] + 0.08)
+        mae_h = float(np.mean(np.abs(base[ib_a].astype(np.int16) - out_h[ib_a].astype(np.int16))))
+        mae_a = float(np.mean(np.abs(base[ib_a].astype(np.int16) - out_auto[ib_a].astype(np.int16))))
+        self.assertLess(mae_a, mae_h * 0.45)
+
+        for strength in (0, 1, 2):
+            for filt in (kl.RESAMPLE_LANCZOS4, kl.RESAMPLE_CUBIC):
+                _o, _ib, m_nr = kl._apply_roma_warp_with_bounds(
+                    base, top_bent, [[], [], [], []], warp, conf,
+                    warp_mode=kl.WARP_SMOOTH_NONRIGID, nonrigid_strength=strength, resample_filter=filt,
+                )
+                self.assertEqual(m_nr['mode'], 'smooth_nonrigid')
+                self.assertGreater(m_nr['grad_after'], 0.85)
+
+    def test_per_panel_affine_refinement_from_native_top_respects_warp_mode(self):
+        h, w = 300, 240
+        th, tw = 240, 192
+        base = self._make_grid_page(h, w)
+        p1 = np.zeros((h, w), dtype=bool)
+        p1[10:142, 10:230] = True
+        p2 = np.zeros((h, w), dtype=bool)
+        p2[158:290, 10:230] = True
+        sx, sy = tw / float(w), th / float(h)
+        # Top half matches pure scale; bottom panel is shifted by (+9, -5) in base coords
+        base_split = base.copy()
+        M_shift = np.float32([[1.0, 0.0, 9.0], [0.0, 1.0, -5.0]])
+        shifted_bot = kl.cv2.warpAffine(base, M_shift, (w, h), borderMode=kl.cv2.BORDER_REPLICATE)
+        base_split[150:, :] = shifted_bot[150:, :]
+        top_native = kl.cv2.resize(base_split, (tw, th), interpolation=kl.cv2.INTER_AREA)
+
+        ph, pw = 75, 60
+        yy, xx = np.mgrid[:ph, :pw]
+        bx = (xx + 0.5) / pw * w - 0.5
+        by = (yy + 0.5) / ph * h - 0.5
+        tx = np.where(by >= 150.0, (bx + 9.0) * sx, bx * sx)
+        ty = np.where(by >= 150.0, (by - 5.0) * sy, by * sy)
+        warp = np.stack([(tx + 0.5) / tw * 2.0 - 1.0, (ty + 0.5) / th * 2.0 - 1.0], axis=-1).astype(np.float32)
+        conf = np.full((ph, pw), 0.95, dtype=np.float32)
+        raw = [[], [], [], [p1, p2]]
+
+        out_g, _ib_g, m_g = kl._apply_roma_warp_with_bounds(
+            base, top_native, raw, warp, conf, warp_mode=kl.WARP_GLOBAL_H
+        )
+        out_p, ib_p, m_p = kl._apply_roma_warp_with_bounds(
+            base, top_native, raw, warp, conf, warp_mode=kl.WARP_PANEL_AFFINE
+        )
+        self.assertEqual(m_g['panel_hits'], 0)
+        self.assertGreaterEqual(m_p['panel_hits'], 1)
+        self.assertIn('+panel', m_p['mode'])
+        roi_ok = p2 & ib_p
+        mae_g = float(np.mean(np.abs(base[roi_ok].astype(np.int16) - out_g[roi_ok].astype(np.int16))))
+        mae_p = float(np.mean(np.abs(base[roi_ok].astype(np.int16) - out_p[roi_ok].astype(np.int16))))
+        self.assertLess(mae_p, mae_g * 0.45)
+
+    def test_tone_match_modes_color_skip_and_sfx_preservation(self):
+        h, w = 220, 220
+        base = np.full((h, w, 3), 250, dtype=np.uint8)
+        for y in range(16, h - 16, 18):
+            kl.cv2.line(base, (12, y), (w - 12, y), (18, 18, 18), 4)
+        top_washed = np.clip(base.astype(np.float32) * 0.68 + 56.0, 0, 255).astype(np.uint8)
+        top_washed[90:106, 90:106] = (220, 30, 30)  # colored SFX on B&W page
+        ib = np.ones((h, w), dtype=bool)
+
+        out_off, st_off = kl._apply_top_tone_match(base, top_washed, ib, kl.TONE_OFF)
+        self.assertEqual(st_off, 'off')
+        self.assertTrue(np.array_equal(out_off, top_washed))
+
+        _, st_noop = kl._apply_top_tone_match(base, base.copy(), ib, kl.TONE_AUTO)
+        self.assertEqual(st_noop, 'auto_noop')
+
+        out_auto, st_auto = kl._apply_top_tone_match(base, top_washed, ib, kl.TONE_AUTO)
+        self.assertEqual(st_auto, 'auto_applied')
+        self.assertLess(float(out_auto[16, 40, 0]), 35.0)
+        self.assertGreater(float(out_auto[5, 5, 0]), 242.0)
+        self.assertTrue((out_auto[90:106, 90:106] == np.array([220, 30, 30], dtype=np.uint8)).all())
+
+        out_gentle, st_gentle = kl._apply_top_tone_match(base, top_washed, ib, kl.TONE_GENTLE)
+        out_strong, st_strong = kl._apply_top_tone_match(base, top_washed, ib, kl.TONE_STRONG)
+        self.assertEqual(st_gentle, 'gentle_applied')
+        self.assertEqual(st_strong, 'strong_applied')
+        self.assertLessEqual(float(out_strong[16, 40, 0]), float(out_auto[16, 40, 0]))
+        self.assertGreater(float(out_gentle[16, 40, 0]), float(out_strong[16, 40, 0]))
+
+        # Full-color page must skip tone matching
+        color_page = base.copy()
+        color_page[:, :, 0] = np.clip(color_page[:, :, 0].astype(np.int16) - 60, 0, 255).astype(np.uint8)
+        out_col, st_col = kl._apply_top_tone_match(color_page, top_washed, ib, kl.TONE_STRONG)
+        self.assertEqual(st_col, 'skip_color')
+        self.assertTrue(np.array_equal(out_col, top_washed))
+
+    def test_sharpen_enhances_text_edges_without_amplifying_flat_paper_noise(self):
+        rng = np.random.default_rng(7)
+        img = np.full((160, 160, 3), 245, dtype=np.uint8)
+        noise = rng.integers(-3, 4, size=(60, 160, 1))
+        img[:60] = np.clip(img[:60].astype(np.int16) + noise, 0, 255).astype(np.uint8)
+        kl.cv2.rectangle(img, (50, 95), (110, 125), (30, 30, 30), -1)
+        img[75:] = kl.cv2.GaussianBlur(img[75:], (5, 5), 1.2)
+
+        out0 = kl._apply_top_sharpen(img, kl.SHARPEN_OFF)
+        out1 = kl._apply_top_sharpen(img, kl.SHARPEN_LIGHT)
+        out2 = kl._apply_top_sharpen(img, kl.SHARPEN_MEDIUM)
+        out3 = kl._apply_top_sharpen(img, kl.SHARPEN_STRONG)
+        self.assertIs(out0, img)
+        # Flat paper with mild +/-3 noise stays completely untouched in Light & Medium
+        self.assertTrue(np.array_equal(out1[:55], img[:55]))
+        self.assertTrue(np.array_equal(out2[:55], img[:55]))
+        # Edge contrast around blurred text bar increases monotonically
+        def _edge_grad(arr):
+            g = kl.cv2.cvtColor(arr[85:135, 40:120], kl.cv2.COLOR_RGB2GRAY)
+            return float(np.mean(np.abs(kl.cv2.Sobel(g, kl.cv2.CV_32F, 1, 0, ksize=3))))
+        self.assertLess(_edge_grad(out0), _edge_grad(out1))
+        self.assertLess(_edge_grad(out1), _edge_grad(out2))
+        self.assertLess(_edge_grad(out2), _edge_grad(out3))
+
+    def test_compose_mask_expand_levels_and_valid_bounds_oob_exclusion(self):
+        h, w = 1600, 1600  # base_r = round(1600/430) = 4 -> Compact=2, Standard=4, Wide=6
+        base = np.full((h, w, 3), 245, dtype=np.uint8)
+        top = base.copy()
+        kl.cv2.rectangle(base, (400, 400), (440, 480), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (396, 420), (448, 460), (15, 15, 15), -1)
+        # Second text change inside an arbitrary OOB zone where heuristic border scan won't trigger
+        kl.cv2.rectangle(base, (900, 900), (940, 960), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (900, 900), (940, 960), (180, 180, 180), -1)
+
+        g1 = (np.ones((80, 40), dtype=bool), (400, 480, 400, 440))
+        g2 = (np.ones((60, 40), dtype=bool), (900, 960, 900, 940))
+        raw = [[g1, g2], [], [], []]
+        translated = [[], [], [], []]
+        prior = np.zeros((h, w), dtype=np.uint8)
+        prior[900:960, 900:940] = 255
+        valid_bounds = np.ones((h, w), dtype=bool)
+        valid_bounds[880:980, 880:980] = False
+
+        m_compact, t_compact = kl.compose(base, top, raw, translated, prior, valid_bounds=valid_bounds, mask_expand=kl.MASK_COMPACT)
+        m_std, _ = kl.compose(base, top, raw, translated, prior, valid_bounds=valid_bounds, mask_expand=kl.MASK_STANDARD)
+        m_wide, _ = kl.compose(base, top, raw, translated, prior, valid_bounds=valid_bounds, mask_expand=kl.MASK_WIDE)
+
+        c_area = int(np.count_nonzero(m_compact >= 128))
+        s_area = int(np.count_nonzero(m_std >= 128))
+        w_area = int(np.count_nonzero(m_wide >= 128))
+        self.assertGreater(c_area, 0)
+        self.assertLess(c_area, s_area)
+        self.assertLess(s_area, w_area)
+        # OOB zone must have strictly zero mask and zero review text
+        self.assertEqual(int(np.count_nonzero(m_compact[~valid_bounds])), 0)
+        self.assertEqual(int(np.count_nonzero(t_compact[~valid_bounds])), 0)
+
+
 if __name__ == '__main__':
     unittest.main()

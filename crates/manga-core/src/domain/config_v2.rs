@@ -1,5 +1,7 @@
 use crate::config::{
-    AlignMode, BlendMode, MatcherModel, OutputFormat, OutputMode, RemakeConfig, SegmentModel,
+    AlignMode, AlignResampleFilter, BlendMode, MaskExpandLevel, MatcherModel, NonRigidStrength,
+    OutputFormat, OutputMode, RemakeConfig, RomaWarpMode, SegmentModel, TopSharpenLevel,
+    TopToneMatchMode,
 };
 use crate::domain::types::ConflictPolicy;
 use serde::{Deserialize, Serialize};
@@ -63,6 +65,16 @@ pub struct MatchConfig {
 pub struct AlignConfig {
     pub algorithm_id: String,
     pub align_review_mae_threshold: f32,
+    #[serde(default)]
+    pub roma_warp_mode: RomaWarpMode,
+    #[serde(default)]
+    pub roma_nonrigid_strength: NonRigidStrength,
+    #[serde(default)]
+    pub align_resample_filter: AlignResampleFilter,
+    #[serde(default)]
+    pub top_tone_match: TopToneMatchMode,
+    #[serde(default)]
+    pub top_sharpen: TopSharpenLevel,
 }
 
 fn deserialize_mask_model_id<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -90,6 +102,8 @@ pub struct MaskConfig {
     pub koharu_layout: bool,
     #[serde(default)]
     pub manual_mode: bool,
+    #[serde(default)]
+    pub mask_expand: MaskExpandLevel,
 }
 
 fn deserialize_blend_id<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -199,6 +213,11 @@ impl Default for AlignConfig {
         Self {
             algorithm_id: ids::ALIGN_DIRECT_RESIZE.to_string(),
             align_review_mae_threshold: d.align_review_mae_threshold,
+            roma_warp_mode: d.roma_warp_mode,
+            roma_nonrigid_strength: d.roma_nonrigid_strength,
+            align_resample_filter: d.align_resample_filter,
+            top_tone_match: d.top_tone_match,
+            top_sharpen: d.top_sharpen,
         }
     }
 }
@@ -214,6 +233,7 @@ impl Default for MaskConfig {
             roma_refine: d.roma_refine,
             koharu_layout: d.koharu_layout,
             manual_mode: d.manual_mode,
+            mask_expand: d.mask_expand,
         }
     }
 }
@@ -301,6 +321,11 @@ impl ConfigV2 {
             align: AlignConfig {
                 algorithm_id: align_id,
                 align_review_mae_threshold: legacy.align_review_mae_threshold,
+                roma_warp_mode: legacy.roma_warp_mode,
+                roma_nonrigid_strength: legacy.roma_nonrigid_strength,
+                align_resample_filter: legacy.align_resample_filter,
+                top_tone_match: legacy.top_tone_match,
+                top_sharpen: legacy.top_sharpen,
             },
             mask: MaskConfig {
                 model_id: mask_id,
@@ -310,6 +335,7 @@ impl ConfigV2 {
                 roma_refine: legacy.roma_refine,
                 koharu_layout: legacy.koharu_layout,
                 manual_mode: legacy.manual_mode,
+                mask_expand: legacy.mask_expand,
             },
             output: OutputConfig {
                 output_root: None,
@@ -371,6 +397,12 @@ impl ConfigV2 {
             rename_copy: self.output.rename_copy,
             overwrite_existing_remake: self.output.overwrite_existing_remake,
             manual_mode: self.mask.manual_mode,
+            roma_warp_mode: self.align.roma_warp_mode,
+            roma_nonrigid_strength: self.align.roma_nonrigid_strength,
+            align_resample_filter: self.align.align_resample_filter,
+            top_tone_match: self.align.top_tone_match,
+            top_sharpen: self.align.top_sharpen,
+            mask_expand: self.mask.mask_expand,
         }
     }
 
@@ -470,5 +502,69 @@ pub fn migrate_legacy_config(
         migrated_from_version: 1,
         diagnostics,
         preserved_unknown_keys,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_and_mask_option_enums_roundtrip_and_match_wire_values() {
+        assert_eq!(RomaWarpMode::Auto.to_wire_u8(), 0);
+        assert_eq!(RomaWarpMode::GlobalHomography.to_wire_u8(), 1);
+        assert_eq!(RomaWarpMode::PanelAffine.to_wire_u8(), 2);
+        assert_eq!(RomaWarpMode::SmoothNonRigid.to_wire_u8(), 3);
+        assert_eq!(NonRigidStrength::Gentle.to_wire_u8(), 0);
+        assert_eq!(NonRigidStrength::Balanced.to_wire_u8(), 1);
+        assert_eq!(NonRigidStrength::Tight.to_wire_u8(), 2);
+        assert_eq!(AlignResampleFilter::Lanczos4.to_wire_u8(), 0);
+        assert_eq!(AlignResampleFilter::Cubic.to_wire_u8(), 1);
+        assert_eq!(TopToneMatchMode::Off.to_wire_u8(), 0);
+        assert_eq!(TopToneMatchMode::Auto.to_wire_u8(), 1);
+        assert_eq!(TopToneMatchMode::Gentle.to_wire_u8(), 2);
+        assert_eq!(TopToneMatchMode::Strong.to_wire_u8(), 3);
+        assert_eq!(TopSharpenLevel::Off.to_wire_u8(), 0);
+        assert_eq!(TopSharpenLevel::Light.to_wire_u8(), 1);
+        assert_eq!(TopSharpenLevel::Medium.to_wire_u8(), 2);
+        assert_eq!(TopSharpenLevel::Strong.to_wire_u8(), 3);
+        assert_eq!(MaskExpandLevel::Compact.to_wire_u8(), 0);
+        assert_eq!(MaskExpandLevel::Standard.to_wire_u8(), 1);
+        assert_eq!(MaskExpandLevel::Wide.to_wire_u8(), 2);
+
+        let legacy = RemakeConfig {
+            roma_warp_mode: RomaWarpMode::SmoothNonRigid,
+            roma_nonrigid_strength: NonRigidStrength::Tight,
+            align_resample_filter: AlignResampleFilter::Cubic,
+            top_tone_match: TopToneMatchMode::Strong,
+            top_sharpen: TopSharpenLevel::Medium,
+            mask_expand: MaskExpandLevel::Wide,
+            ..Default::default()
+        };
+        let v2 = ConfigV2::from_legacy(&legacy);
+        let roundtrip = v2.to_legacy();
+        assert_eq!(roundtrip.roma_warp_mode, RomaWarpMode::SmoothNonRigid);
+        assert_eq!(roundtrip.roma_nonrigid_strength, NonRigidStrength::Tight);
+        assert_eq!(roundtrip.align_resample_filter, AlignResampleFilter::Cubic);
+        assert_eq!(roundtrip.top_tone_match, TopToneMatchMode::Strong);
+        assert_eq!(roundtrip.top_sharpen, TopSharpenLevel::Medium);
+        assert_eq!(roundtrip.mask_expand, MaskExpandLevel::Wide);
+
+        // Old settings JSON missing new fields deserializes cleanly to defaults.
+        let old_legacy: RemakeConfig = serde_json::from_str("{}").expect("old legacy json");
+        assert_eq!(old_legacy.roma_warp_mode, RomaWarpMode::Auto);
+        assert_eq!(old_legacy.roma_nonrigid_strength, NonRigidStrength::Balanced);
+        assert_eq!(old_legacy.align_resample_filter, AlignResampleFilter::Lanczos4);
+        assert_eq!(old_legacy.top_tone_match, TopToneMatchMode::Off);
+        assert_eq!(old_legacy.top_sharpen, TopSharpenLevel::Off);
+        assert_eq!(old_legacy.mask_expand, MaskExpandLevel::Standard);
+
+        let old_v2: ConfigV2 = serde_json::from_str(r#"{"version":2}"#).expect("old v2 json");
+        assert_eq!(old_v2.align.roma_warp_mode, RomaWarpMode::Auto);
+        assert_eq!(old_v2.align.roma_nonrigid_strength, NonRigidStrength::Balanced);
+        assert_eq!(old_v2.align.align_resample_filter, AlignResampleFilter::Lanczos4);
+        assert_eq!(old_v2.align.top_tone_match, TopToneMatchMode::Off);
+        assert_eq!(old_v2.align.top_sharpen, TopSharpenLevel::Off);
+        assert_eq!(old_v2.mask.mask_expand, MaskExpandLevel::Standard);
     }
 }

@@ -234,6 +234,7 @@ impl<'a> RenderEngine<'a> {
         let segmented = self.run_segment_stage(
             base,
             aligned.processed_top,
+            top,
             effective_mask_mode,
             &page_id,
             config,

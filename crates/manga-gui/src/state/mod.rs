@@ -755,11 +755,10 @@ fn peek_prefer_gpu_from_settings_json(text: &str) -> Option<bool> {
         .map(|r| r.config.resource.use_gpu_directml)
 }
 
-/// Enforces the current product-default pipeline (Koharu HighRes + RoMa V2 + Hybrid mask)
-/// after loading persisted settings.
+/// Enforces the current product-default pipeline (Koharu HighRes + Hybrid mask)
+/// after loading persisted settings, while respecting user toggles such as `roma_refine`.
 fn apply_product_defaults(config: &mut RemakeConfig) {
     config.koharu_layout = true;
-    config.roma_refine = true;
     config.segment_model = SegmentModel::HybridTextBubble;
 }
 
@@ -811,6 +810,12 @@ const LEGACY_KNOWN_KEYS: &[&str] = &[
     "enable_nonrigid_refine",
     "align_review_mae_threshold",
     "manual_mode",
+    "roma_warp_mode",
+    "roma_nonrigid_strength",
+    "align_resample_filter",
+    "top_tone_match",
+    "top_sharpen",
+    "mask_expand",
 ];
 
 /// Loads either a v2 ConfigV2 JSON object or a legacy v1 RemakeConfig JSON object,

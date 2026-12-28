@@ -1,3 +1,7 @@
+use crate::config::{
+    AlignResampleFilter, MaskExpandLevel, NonRigidStrength, RomaWarpMode, TopSharpenLevel,
+    TopToneMatchMode,
+};
 use image::{GrayImage, RgbImage};
 use std::{
     collections::{HashMap, VecDeque},
@@ -18,6 +22,23 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(90);
 const INFERENCE_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_INPUT_PIXELS: u64 = 100_000_000;
+const FLAG_ROMA: u32 = 1 << 0;
+const FLAG_ALIGN_ONLY: u32 = 1 << 1;
+const FLAG_NATIVE_TOP: u32 = 1 << 2;
+const FLAG_ALIGN_OPTIONS: u32 = 1 << 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LayoutRunOptions {
+    pub roma: bool,
+    pub align_only: bool,
+    pub warp_mode: RomaWarpMode,
+    pub nonrigid_strength: NonRigidStrength,
+    pub resample_filter: AlignResampleFilter,
+    pub tone_match: TopToneMatchMode,
+    pub sharpen_level: TopSharpenLevel,
+    pub mask_expand: MaskExpandLevel,
+}
 
 type StderrTail = Arc<Mutex<VecDeque<String>>>;
 
@@ -740,17 +761,119 @@ fn spawn_worker_process(
         })
 }
 
-fn validate_input_dimensions(base: &RgbImage, top: &RgbImage, prior: &GrayImage) -> io::Result<()> {
-    let (w, h) = base.dimensions();
-    if w == 0
-        || h == 0
-        || (w, h) != top.dimensions()
-        || (w, h) != prior.dimensions()
-        || w as u64 * h as u64 > 100_000_000
-    {
+fn validate_dims_tuple(
+    base_dims: (u32, u32),
+    top_dims: (u32, u32),
+    prior_dims: (u32, u32),
+    require_same_top: bool,
+) -> io::Result<()> {
+    let (w, h) = base_dims;
+    let (tw, th) = top_dims;
+    let base_ok = w > 0 && h > 0 && (w as u64) * (h as u64) <= MAX_INPUT_PIXELS;
+    let prior_ok = prior_dims == (w, h);
+    let top_ok = tw > 0
+        && th > 0
+        && (tw as u64) * (th as u64) <= MAX_INPUT_PIXELS
+        && (!require_same_top || (tw, th) == (w, h));
+    if !base_ok || !prior_ok || !top_ok {
         return Err(io::Error::other("输入尺寸不兼容"));
     }
     Ok(())
+}
+
+fn validate_input_dimensions(base: &RgbImage, top: &RgbImage, prior: &GrayImage) -> io::Result<()> {
+    validate_dims_tuple(base.dimensions(), top.dimensions(), prior.dimensions(), true)
+}
+
+fn validate_native_top_dimensions(
+    base: &RgbImage,
+    top: &RgbImage,
+    prior: &GrayImage,
+) -> io::Result<()> {
+    validate_dims_tuple(base.dimensions(), top.dimensions(), prior.dimensions(), false)
+}
+
+fn encode_request_header(
+    base_dims: (u32, u32),
+    top_dims: (u32, u32),
+    opts: LayoutRunOptions,
+    include_align_options: bool,
+) -> Vec<u8> {
+    let (w, h) = base_dims;
+    let (tw, th) = top_dims;
+    let send_native_dims = (tw, th) != (w, h);
+    let mut flags = 0u32;
+    if opts.roma {
+        flags |= FLAG_ROMA;
+    }
+    if opts.align_only {
+        flags |= FLAG_ALIGN_ONLY;
+    }
+    if send_native_dims {
+        flags |= FLAG_NATIVE_TOP;
+    }
+    if include_align_options {
+        flags |= FLAG_ALIGN_OPTIONS;
+    }
+    let cap = 12 + usize::from(send_native_dims) * 8 + usize::from(include_align_options) * 8;
+    let mut buf = Vec::with_capacity(cap);
+    for n in [w, h, flags] {
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    if send_native_dims {
+        buf.extend_from_slice(&tw.to_le_bytes());
+        buf.extend_from_slice(&th.to_le_bytes());
+    }
+    if include_align_options {
+        buf.extend_from_slice(&[
+            opts.warp_mode.to_wire_u8(),
+            opts.nonrigid_strength.to_wire_u8(),
+            opts.resample_filter.to_wire_u8(),
+            opts.tone_match.to_wire_u8(),
+            opts.sharpen_level.to_wire_u8(),
+            opts.mask_expand.to_wire_u8(),
+            0,
+            0,
+        ]);
+    }
+    buf
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exchange_khl_frame(
+    input: &mut ChildStdin,
+    output: &mut ChildStdout,
+    header: &[u8],
+    w: u32,
+    h: u32,
+    base_raw: &[u8],
+    top_raw: &[u8],
+    prior_raw: &[u8],
+) -> io::Result<Detection> {
+    input.write_all(header)?;
+    input.write_all(base_raw)?;
+    input.write_all(top_raw)?;
+    input.write_all(prior_raw)?;
+    input.flush()?;
+    let mut resp_header = [0u8; 16];
+    output.read_exact(&mut resp_header)?;
+    if &resp_header[..4] != b"KHL1" {
+        return Err(io::Error::other("模型进程协议错误"));
+    }
+    let field = |i: usize| u32::from_le_bytes(resp_header[i..i + 4].try_into().unwrap());
+    let mut out_top = RgbImage::new(w, h);
+    let mut mask = GrayImage::new(w, h);
+    let mut text = GrayImage::new(w, h);
+    output.read_exact(out_top.as_mut())?;
+    output.read_exact(mask.as_mut())?;
+    output.read_exact(text.as_mut())?;
+    Ok(Detection {
+        top: out_top,
+        mask,
+        text,
+        cuda: field(4) > 0,
+        counts: [field(8), field(12)],
+    })
 }
 
 impl Worker {
@@ -877,6 +1000,36 @@ impl Worker {
         cancel: Option<&AtomicBool>,
     ) -> io::Result<Detection> {
         validate_input_dimensions(base, top, prior)?;
+        let opts = LayoutRunOptions {
+            roma,
+            align_only,
+            ..Default::default()
+        };
+        let header = encode_request_header(base.dimensions(), top.dimensions(), opts, false);
+        self.run_encoded_frame(&header, base, top, prior, cancel)
+    }
+
+    pub fn run_with_native_top_and_options(
+        &mut self,
+        base: &RgbImage,
+        top: &RgbImage,
+        prior: &GrayImage,
+        opts: LayoutRunOptions,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<Detection> {
+        validate_native_top_dimensions(base, top, prior)?;
+        let header = encode_request_header(base.dimensions(), top.dimensions(), opts, true);
+        self.run_encoded_frame(&header, base, top, prior, cancel)
+    }
+
+    fn run_encoded_frame(
+        &mut self,
+        header: &[u8],
+        base: &RgbImage,
+        top: &RgbImage,
+        prior: &GrayImage,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<Detection> {
         if self.stdin.is_none() || self.stdout.is_none() {
             return Err(with_stderr_context(
                 io::Error::other("模型进程已关闭"),
@@ -917,36 +1070,9 @@ impl Worker {
             thread::scope(|s| {
                 let (tx, rx) = mpsc::channel::<io::Result<Detection>>();
                 s.spawn(move || {
-                    let res = (|| -> io::Result<Detection> {
-                        let flags: u32 = (roma as u32) | ((align_only as u32) << 1);
-                        for n in [w, h, flags] {
-                            input.write_all(&n.to_le_bytes())?;
-                        }
-                        input.write_all(base_raw)?;
-                        input.write_all(top_raw)?;
-                        input.write_all(prior_raw)?;
-                        input.flush()?;
-                        let mut header = [0; 16];
-                        output.read_exact(&mut header)?;
-                        if &header[..4] != b"KHL1" {
-                            return Err(io::Error::other("模型进程协议错误"));
-                        }
-                        let field =
-                            |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
-                        let mut out_top = RgbImage::new(w, h);
-                        let mut mask = GrayImage::new(w, h);
-                        let mut text = GrayImage::new(w, h);
-                        output.read_exact(out_top.as_mut())?;
-                        output.read_exact(mask.as_mut())?;
-                        output.read_exact(text.as_mut())?;
-                        Ok(Detection {
-                            top: out_top,
-                            mask,
-                            text,
-                            cuda: field(4) > 0,
-                            counts: [field(8), field(12)],
-                        })
-                    })();
+                    let res = exchange_khl_frame(
+                        input, output, header, w, h, base_raw, top_raw, prior_raw,
+                    );
                     let _ = tx.send(res);
                 });
 
@@ -1143,6 +1269,74 @@ mod tests {
             &GrayImage::new(4, 4),
         )
         .is_ok());
+    }
+
+    #[test]
+    fn native_top_validation_allows_mismatched_top_and_checks_limits() {
+        use image::{GrayImage, RgbImage};
+        assert!(super::validate_native_top_dimensions(
+            &RgbImage::new(16, 24),
+            &RgbImage::new(8, 12),
+            &GrayImage::new(16, 24),
+        )
+        .is_ok());
+        assert!(super::validate_native_top_dimensions(
+            &RgbImage::new(16, 24),
+            &RgbImage::new(0, 12),
+            &GrayImage::new(16, 24),
+        )
+        .is_err());
+        assert!(super::validate_native_top_dimensions(
+            &RgbImage::new(16, 24),
+            &RgbImage::new(8, 12),
+            &GrayImage::new(16, 20),
+        )
+        .is_err());
+        assert!(super::validate_dims_tuple((10_001, 10_000), (8, 8), (10_001, 10_000), false).is_err());
+        assert!(super::validate_dims_tuple((8, 8), (10_001, 10_000), (8, 8), false).is_err());
+        assert!(super::validate_dims_tuple((10_000, 10_000), (5_000, 5_000), (10_000, 10_000), false).is_ok());
+    }
+
+    #[test]
+    fn khl1_request_header_encodes_legacy_same_dim_and_native_top_options() {
+        use crate::config::{
+            AlignResampleFilter, MaskExpandLevel, NonRigidStrength, RomaWarpMode, TopSharpenLevel,
+            TopToneMatchMode,
+        };
+
+        let opts = super::LayoutRunOptions {
+            roma: true,
+            align_only: true,
+            warp_mode: RomaWarpMode::SmoothNonRigid,
+            nonrigid_strength: NonRigidStrength::Tight,
+            resample_filter: AlignResampleFilter::Cubic,
+            tone_match: TopToneMatchMode::Strong,
+            sharpen_level: TopSharpenLevel::Medium,
+            mask_expand: MaskExpandLevel::Wide,
+        };
+
+        // Legacy frame (no align options, same dims): 12 bytes
+        let legacy = super::encode_request_header((800, 1200), (800, 1200), opts, false);
+        assert_eq!(legacy.len(), 12);
+        assert_eq!(u32::from_le_bytes(legacy[0..4].try_into().unwrap()), 800);
+        assert_eq!(u32::from_le_bytes(legacy[4..8].try_into().unwrap()), 1200);
+        assert_eq!(u32::from_le_bytes(legacy[8..12].try_into().unwrap()), 0b0011);
+
+        // Extended frame, same top dims: FLAG_ALIGN_OPTIONS (8) set, FLAG_NATIVE_TOP (4) clear -> 20 bytes
+        let same_ext = super::encode_request_header((800, 1200), (800, 1200), opts, true);
+        assert_eq!(same_ext.len(), 20);
+        assert_eq!(u32::from_le_bytes(same_ext[8..12].try_into().unwrap()), 0b1011);
+        assert_eq!(&same_ext[12..20], &[3, 2, 1, 3, 2, 2, 0, 0]);
+
+        // Extended frame, native top dims != base dims: both FLAG_NATIVE_TOP (4) and FLAG_ALIGN_OPTIONS (8) set -> 28 bytes
+        let native_ext = super::encode_request_header((1600, 2400), (640, 960), opts, true);
+        assert_eq!(native_ext.len(), 28);
+        assert_eq!(u32::from_le_bytes(native_ext[0..4].try_into().unwrap()), 1600);
+        assert_eq!(u32::from_le_bytes(native_ext[4..8].try_into().unwrap()), 2400);
+        assert_eq!(u32::from_le_bytes(native_ext[8..12].try_into().unwrap()), 0b1111);
+        assert_eq!(u32::from_le_bytes(native_ext[12..16].try_into().unwrap()), 640);
+        assert_eq!(u32::from_le_bytes(native_ext[16..20].try_into().unwrap()), 960);
+        assert_eq!(&native_ext[20..28], &[3, 2, 1, 3, 2, 2, 0, 0]);
     }
 
     #[test]

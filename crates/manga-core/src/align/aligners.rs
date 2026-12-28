@@ -3,6 +3,24 @@ use super::quality::*;
 use crate::ports::Aligner;
 use std::time::Instant;
 
+fn effective_thresholds(
+    thresholds: &AlignQualityThresholds,
+    base_dims: (u32, u32),
+) -> AlignQualityThresholds {
+    let mut eff = thresholds.clone();
+    let min_side = base_dims.0.min(base_dims.1);
+    if (eff.ransac_reproj_thresh_px - DEFAULT_REPROJ_THRESH).abs() < f64::EPSILON
+        && min_side > 1250
+    {
+        let scaled = (min_side as f64 * 0.004).clamp(5.0, 10.0);
+        eff.ransac_reproj_thresh_px = scaled;
+        if (eff.max_median_reproj_error_px - DEFAULT_REPROJ_THRESH).abs() < f64::EPSILON {
+            eff.max_median_reproj_error_px = scaled;
+        }
+    }
+    eff
+}
+
 pub struct HomographyAligner {
     provider: Box<dyn CorrespondenceProvider>,
     thresholds: AlignQualityThresholds,
@@ -64,11 +82,12 @@ impl Aligner for HomographyAligner {
             );
         }
 
+        let eff_thresholds = effective_thresholds(&self.thresholds, base.dimensions());
         let Some((h_top_to_base, inlier_idx)) = ransac_homography(
             &corr.pts_top,
             &corr.pts_base,
-            self.thresholds.ransac_iterations,
-            self.thresholds.ransac_reproj_thresh_px,
+            eff_thresholds.ransac_iterations,
+            eff_thresholds.ransac_reproj_thresh_px,
         ) else {
             return build_fallback_or_err(
                 self.id(),
@@ -94,7 +113,7 @@ impl Aligner for HomographyAligner {
             &inlier_idx,
             top.dimensions(),
             base.dimensions(),
-            &self.thresholds,
+            &eff_thresholds,
         );
         metrics.median_reproj_error_px = check.median_reproj_error_px.map(|v| v as f32);
         if let Some(p95) = check.p95_reproj_error_px {
@@ -230,11 +249,12 @@ impl Aligner for TpsAligner {
             );
         }
 
+        let eff_thresholds = effective_thresholds(&self.thresholds, base.dimensions());
         let Some((_h_init, inlier_idx)) = ransac_homography(
             &corr.pts_top,
             &corr.pts_base,
-            self.thresholds.ransac_iterations,
-            self.thresholds.ransac_reproj_thresh_px,
+            eff_thresholds.ransac_iterations,
+            eff_thresholds.ransac_reproj_thresh_px,
         ) else {
             return build_fallback_or_err(
                 self.id(),
@@ -253,12 +273,12 @@ impl Aligner for TpsAligner {
         metrics.inliers = inliers;
         metrics.inlier_ratio = inliers as f32 / total_matches as f32;
 
-        let sampled = subsample_uniform(&inlier_idx, self.thresholds.max_tps_control_points);
+        let sampled = subsample_uniform(&inlier_idx, eff_thresholds.max_tps_control_points);
         let ctrl_base: Vec<[f64; 2]> = sampled.iter().map(|&i| corr.pts_base[i]).collect();
         let ctrl_top: Vec<[f64; 2]> = sampled.iter().map(|&i| corr.pts_top[i]).collect();
 
         let Some(tps_base_to_top) =
-            TpsModel::fit(&ctrl_base, &ctrl_top, self.thresholds.tps_lambda)
+            TpsModel::fit(&ctrl_base, &ctrl_top, eff_thresholds.tps_lambda)
         else {
             return build_fallback_or_err(
                 self.id(),
@@ -280,7 +300,7 @@ impl Aligner for TpsAligner {
             &inlier_idx,
             top.dimensions(),
             base.dimensions(),
-            &self.thresholds,
+            &eff_thresholds,
         );
         metrics.median_reproj_error_px = check.median_reproj_error_px.map(|v| v as f32);
         if let Some(p95) = check.p95_reproj_error_px {
@@ -342,5 +362,36 @@ impl Aligner for TpsAligner {
             details: None,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_thresholds_scales_only_for_high_res_default_threshold() {
+        let def = AlignQualityThresholds::default();
+
+        let small = effective_thresholds(&def, (1250, 1800));
+        assert!((small.ransac_reproj_thresh_px - 5.0).abs() < 1e-9);
+        assert!((small.max_median_reproj_error_px - 5.0).abs() < 1e-9);
+
+        let mid = effective_thresholds(&def, (1800, 2600));
+        assert!((mid.ransac_reproj_thresh_px - 7.2).abs() < 1e-9);
+        assert!((mid.max_median_reproj_error_px - 7.2).abs() < 1e-9);
+
+        let huge = effective_thresholds(&def, (3000, 4200));
+        assert!((huge.ransac_reproj_thresh_px - 10.0).abs() < 1e-9);
+        assert!((huge.max_median_reproj_error_px - 10.0).abs() < 1e-9);
+
+        let custom = AlignQualityThresholds {
+            ransac_reproj_thresh_px: 3.0,
+            max_median_reproj_error_px: 3.0,
+            ..Default::default()
+        };
+        let kept = effective_thresholds(&custom, (2400, 3600));
+        assert!((kept.ransac_reproj_thresh_px - 3.0).abs() < 1e-9);
+        assert!((kept.max_median_reproj_error_px - 3.0).abs() < 1e-9);
     }
 }

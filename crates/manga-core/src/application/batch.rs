@@ -322,7 +322,7 @@ pub fn compute_algorithm_signature(
 
 pub fn compute_config_fingerprint(config: &ConfigV2) -> String {
     let raw = format!(
-        "v={}|align={}|mask={}|blend={}|out={}|fmt={:?}|q={}|koharu={}|roma={}",
+        "v={}|align={}|mask={}|blend={}|out={}|fmt={:?}|q={}|koharu={}|roma={}|warp={}|nr={}|resamp={}|tone={}|sharp={}|mexp={}",
         config.version,
         config.align.algorithm_id,
         config.mask.model_id,
@@ -332,6 +332,12 @@ pub fn compute_config_fingerprint(config: &ConfigV2) -> String {
         config.output.jpeg_quality,
         config.mask.koharu_layout,
         config.mask.roma_refine,
+        config.align.roma_warp_mode.to_wire_u8(),
+        config.align.roma_nonrigid_strength.to_wire_u8(),
+        config.align.align_resample_filter.to_wire_u8(),
+        config.align.top_tone_match.to_wire_u8(),
+        config.align.top_sharpen.to_wire_u8(),
+        config.mask.mask_expand.to_wire_u8(),
     );
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in raw.as_bytes() {
@@ -1245,5 +1251,40 @@ mod tests {
         assert_eq!(report.outcomes.len(), 2);
         assert_eq!(report.outcomes[0].status, PageOutcomeStatus::NeedsReview);
         assert_eq!(report.outcomes[1].status, PageOutcomeStatus::Succeeded);
+    }
+
+    #[test]
+    fn test_config_fingerprint_changes_on_new_align_and_mask_options() {
+        use crate::config::{
+            AlignResampleFilter, MaskExpandLevel, NonRigidStrength, RomaWarpMode, TopSharpenLevel,
+            TopToneMatchMode,
+        };
+
+        let base = ConfigV2::default();
+        let base_fp = compute_config_fingerprint(&base);
+
+        let mut c1 = base.clone();
+        c1.align.roma_warp_mode = RomaWarpMode::SmoothNonRigid;
+        assert_ne!(compute_config_fingerprint(&c1), base_fp);
+
+        let mut c2 = base.clone();
+        c2.align.roma_nonrigid_strength = NonRigidStrength::Tight;
+        assert_ne!(compute_config_fingerprint(&c2), base_fp);
+
+        let mut c3 = base.clone();
+        c3.align.align_resample_filter = AlignResampleFilter::Cubic;
+        assert_ne!(compute_config_fingerprint(&c3), base_fp);
+
+        let mut c4 = base.clone();
+        c4.align.top_tone_match = TopToneMatchMode::Strong;
+        assert_ne!(compute_config_fingerprint(&c4), base_fp);
+
+        let mut c5 = base.clone();
+        c5.align.top_sharpen = TopSharpenLevel::Medium;
+        assert_ne!(compute_config_fingerprint(&c5), base_fp);
+
+        let mut c6 = base.clone();
+        c6.mask.mask_expand = MaskExpandLevel::Wide;
+        assert_ne!(compute_config_fingerprint(&c6), base_fp);
     }
 }
