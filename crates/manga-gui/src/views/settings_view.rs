@@ -6,7 +6,7 @@ use crate::views::sidebar::ThemePalette;
 use gpui::{div, prelude::*, px, rgb, AnyElement, Entity, FocusHandle, KeyDownEvent, MouseButton};
 use manga_core::config::{
     AlignMode, AlignResampleFilter, MaskCoverageMode, MaskExpandLevel, MatcherModel,
-    NonRigidStrength, OutputFormat, OutputMode, RemakeConfig, RomaWarpMode, TopSharpenLevel,
+    NonRigidStrength, OutputFormat, OutputMode, RomaWarpMode, TopSharpenLevel,
     TopToneMatchMode,
 };
 use manga_core::logging::LogLevel;
@@ -365,85 +365,6 @@ fn render_logging_group(
     )
 }
 
-#[derive(Clone, Copy)]
-struct AlignScenePreset {
-    id: &'static str,
-    label: &'static str,
-    subtitle: &'static str,
-    description: &'static str,
-    roma_refine: bool,
-    roma_warp_mode: RomaWarpMode,
-    roma_nonrigid_strength: NonRigidStrength,
-    align_resample_filter: AlignResampleFilter,
-    top_tone_match: TopToneMatchMode,
-    top_sharpen: TopSharpenLevel,
-    mask_expand: MaskExpandLevel,
-}
-
-impl AlignScenePreset {
-    fn matches(self, cfg: &RemakeConfig) -> bool {
-        cfg.roma_refine == self.roma_refine
-            && cfg.roma_warp_mode == self.roma_warp_mode
-            && cfg.roma_nonrigid_strength == self.roma_nonrigid_strength
-            && cfg.align_resample_filter == self.align_resample_filter
-            && cfg.top_tone_match == self.top_tone_match
-            && cfg.top_sharpen == self.top_sharpen
-            && cfg.mask_expand == self.mask_expand
-    }
-
-    fn apply(self, cfg: &mut RemakeConfig) {
-        cfg.roma_refine = self.roma_refine;
-        cfg.roma_warp_mode = self.roma_warp_mode;
-        cfg.roma_nonrigid_strength = self.roma_nonrigid_strength;
-        cfg.align_resample_filter = self.align_resample_filter;
-        cfg.top_tone_match = self.top_tone_match;
-        cfg.top_sharpen = self.top_sharpen;
-        cfg.mask_expand = self.mask_expand;
-    }
-}
-
-const ALIGN_SCENE_PRESETS: [AlignScenePreset; 3] = [
-    AlignScenePreset {
-        id: "preset_auto_default",
-        label: "通用自动（默认）",
-        subtitle: "自动形变 · 原色直出",
-        description: "RoMa 自动判定形变，Lanczos4 重采样，关闭色阶对齐与锐化，适合清晰规范的图源",
-        roma_refine: true,
-        roma_warp_mode: RomaWarpMode::Auto,
-        roma_nonrigid_strength: NonRigidStrength::Balanced,
-        align_resample_filter: AlignResampleFilter::Lanczos4,
-        top_tone_match: TopToneMatchMode::Off,
-        top_sharpen: TopSharpenLevel::Off,
-        mask_expand: MaskExpandLevel::Standard,
-    },
-    AlignScenePreset {
-        id: "preset_curved_scan",
-        label: "实体弯曲扫图",
-        subtitle: "平滑非刚性 · 自动色阶",
-        description: "针对实体书脊弯曲与纸张起伏启用平滑非刚性对齐，并自动对齐黑白页色阶",
-        roma_refine: true,
-        roma_warp_mode: RomaWarpMode::SmoothNonRigid,
-        roma_nonrigid_strength: NonRigidStrength::Balanced,
-        align_resample_filter: AlignResampleFilter::Lanczos4,
-        top_tone_match: TopToneMatchMode::Auto,
-        top_sharpen: TopSharpenLevel::Off,
-        mask_expand: MaskExpandLevel::Standard,
-    },
-    AlignScenePreset {
-        id: "preset_lowres_faded",
-        label: "低清褪色重压",
-        subtitle: "强力还原 · 锐化 · 宽松蒙版",
-        description: "针对低清重压、发灰褪色图源：平滑非刚性 + Cubic 插值 + 强力色阶 + 中度锐化 + 宽松蒙版",
-        roma_refine: true,
-        roma_warp_mode: RomaWarpMode::SmoothNonRigid,
-        roma_nonrigid_strength: NonRigidStrength::Balanced,
-        align_resample_filter: AlignResampleFilter::Cubic,
-        top_tone_match: TopToneMatchMode::Strong,
-        top_sharpen: TopSharpenLevel::Medium,
-        mask_expand: MaskExpandLevel::Wide,
-    },
-];
-
 const ALIGN_MODE_OPTIONS: [(AlignMode, &str); 3] = [
     (AlignMode::Homography, "XFeat 透视"),
     (AlignMode::Tps, "XFeat TPS"),
@@ -540,7 +461,6 @@ fn render_koharu_align_section(
         .flex()
         .flex_col()
         .gap(px(20.0))
-        .child(render_align_preset_group(state, pal, anim, entity.clone()))
         .child(render_match_coarse_align_group(
             state,
             pal,
@@ -550,131 +470,6 @@ fn render_koharu_align_section(
         .child(render_roma_align_group(state, pal, anim, entity.clone()))
         .child(render_top_enhance_group(state, pal, anim, entity))
         .into_any_element()
-}
-
-fn render_preset_pill(
-    preset: AlignScenePreset,
-    state: &AppState,
-    pal: &ThemePalette,
-    anim: &UiAnimations,
-    entity: Entity<MangaRemakeApp>,
-) -> AnyElement {
-    let active = preset.matches(&state.config);
-    let tooltip_visual = if state.open_settings_dropdown.is_none() {
-        anim.tooltip_visual(preset.id)
-    } else {
-        None
-    };
-    let ent_hover = entity.clone();
-    let ent_click = entity;
-    let hover_bg = pal.bg_hover;
-
-    div()
-        .id(preset.id)
-        .relative()
-        .flex_1()
-        .min_w_0()
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(px(8.0))
-        .cursor_pointer()
-        .bg(rgb(if active { pal.bg_hover } else { pal.bg_panel }))
-        .border_1()
-        .border_color(rgb(if active { pal.accent } else { pal.border }))
-        .when(!active, |el| el.hover(move |s| s.bg(rgb(hover_bg))))
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .on_hover(move |hovered, _, cx| {
-            ent_hover.update(cx, |this, cx| {
-                if *hovered {
-                    if this.state.hovered_setting_id != Some(preset.id) {
-                        this.state.hovered_setting_id = Some(preset.id);
-                        this.anim.start_tooltip_hover(preset.id);
-                        this.kick_anim(cx);
-                    }
-                } else if this.state.hovered_setting_id == Some(preset.id) {
-                    this.state.hovered_setting_id = None;
-                    this.anim.stop_tooltip_hover(preset.id);
-                    cx.notify();
-                }
-            });
-        })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            ent_click.update(cx, |this, cx| {
-                preset.apply(&mut this.state.config);
-                this.state.open_settings_dropdown = None;
-                this.anim.notify_dropdown_state(None);
-                tracing::info!(preset = preset.id, "setting_align_preset_applied");
-                this.save_config();
-                cx.notify();
-            });
-        })
-        .child(
-            div()
-                .text_xs()
-                .font_weight(if active {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::MEDIUM
-                })
-                .text_color(rgb(if active {
-                    pal.accent_text_fg
-                } else {
-                    pal.text_main
-                }))
-                .child(preset.label),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(pal.text_muted))
-                .child(preset.subtitle),
-        )
-        .when_some(tooltip_visual, move |el, opacity| {
-            let tip = div()
-                .absolute()
-                .left_0()
-                .top(px(62.0))
-                .w(px(280.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(6.0))
-                .bg(rgb(0x18181b))
-                .border_1()
-                .border_color(rgb(0x3f3f46))
-                .shadow_md()
-                .opacity(opacity)
-                .text_xs()
-                .text_color(rgb(0xf4f4f5))
-                .child(preset.description);
-            el.child(gpui::deferred(tip).with_priority(2))
-        })
-        .into_any_element()
-}
-
-fn render_align_preset_group(
-    state: &AppState,
-    pal: &ThemePalette,
-    anim: &UiAnimations,
-    entity: Entity<MangaRemakeApp>,
-) -> AnyElement {
-    let pills = ALIGN_SCENE_PRESETS
-        .into_iter()
-        .map(|preset| render_preset_pill(preset, state, pal, anim, entity.clone()));
-    setting_group(
-        pal,
-        "场景预设",
-        vec![div()
-            .w_full()
-            .px(px(16.0))
-            .py(px(12.0))
-            .flex()
-            .flex_row()
-            .gap(px(10.0))
-            .children(pills)
-            .into_any_element()],
-    )
 }
 
 fn matcher_model_options(current: MatcherModel) -> Vec<SelectOption> {
@@ -1663,33 +1458,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn align_scene_presets_apply_and_match_exclusively() {
-        let mut cfg = RemakeConfig::default();
-        assert!(ALIGN_SCENE_PRESETS[0].matches(&cfg));
-        assert!(!ALIGN_SCENE_PRESETS[1].matches(&cfg));
-        assert!(!ALIGN_SCENE_PRESETS[2].matches(&cfg));
-
-        for (i, preset) in ALIGN_SCENE_PRESETS.iter().enumerate() {
-            preset.apply(&mut cfg);
-            for (j, other) in ALIGN_SCENE_PRESETS.iter().enumerate() {
-                assert_eq!(other.matches(&cfg), i == j);
-            }
-        }
-
-        ALIGN_SCENE_PRESETS[2].apply(&mut cfg);
-        assert!(cfg.roma_refine);
-        assert_eq!(cfg.roma_warp_mode, RomaWarpMode::SmoothNonRigid);
-        assert_eq!(cfg.roma_nonrigid_strength, NonRigidStrength::Balanced);
-        assert_eq!(cfg.align_resample_filter, AlignResampleFilter::Cubic);
-        assert_eq!(cfg.top_tone_match, TopToneMatchMode::Strong);
-        assert_eq!(cfg.top_sharpen, TopSharpenLevel::Medium);
-        assert_eq!(cfg.mask_expand, MaskExpandLevel::Wide);
-
-        let cfg = RemakeConfig {
-            mask_coverage: MaskCoverageMode::PlainBubble,
-            ..Default::default()
-        };
-        assert!(ALIGN_SCENE_PRESETS[0].matches(&cfg));
+    fn mask_coverage_enum_label() {
         assert_eq!(
             enum_label(MaskCoverageMode::TextOnly, &MASK_COVERAGE_OPTIONS),
             "仅覆盖文字"
