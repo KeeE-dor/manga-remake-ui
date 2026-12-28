@@ -322,7 +322,7 @@ pub fn compute_algorithm_signature(
 
 pub fn compute_config_fingerprint(config: &ConfigV2) -> String {
     let raw = format!(
-        "v={}|align={}|mask={}|blend={}|out={}|fmt={:?}|q={}|koharu={}|roma={}|warp={}|nr={}|resamp={}|tone={}|sharp={}|mexp={}",
+        "v={}|align={}|mask={}|blend={}|out={}|fmt={:?}|q={}|koharu={}|roma={}|warp={}|nr={}|resamp={}|tone={}|sharp={}|mexp={}|mcov={}",
         config.version,
         config.align.algorithm_id,
         config.mask.model_id,
@@ -338,6 +338,7 @@ pub fn compute_config_fingerprint(config: &ConfigV2) -> String {
         config.align.top_tone_match.to_wire_u8(),
         config.align.top_sharpen.to_wire_u8(),
         config.mask.mask_expand.to_wire_u8(),
+        config.mask.mask_coverage.to_wire_u8(),
     );
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in raw.as_bytes() {
@@ -1256,8 +1257,8 @@ mod tests {
     #[test]
     fn test_config_fingerprint_changes_on_new_align_and_mask_options() {
         use crate::config::{
-            AlignResampleFilter, MaskExpandLevel, NonRigidStrength, RomaWarpMode, TopSharpenLevel,
-            TopToneMatchMode,
+            AlignResampleFilter, MaskCoverageMode, MaskExpandLevel, NonRigidStrength,
+            RomaWarpMode, TopSharpenLevel, TopToneMatchMode,
         };
 
         let base = ConfigV2::default();
@@ -1286,5 +1287,9 @@ mod tests {
         let mut c6 = base.clone();
         c6.mask.mask_expand = MaskExpandLevel::Wide;
         assert_ne!(compute_config_fingerprint(&c6), base_fp);
+
+        let mut c7 = base.clone();
+        c7.mask.mask_coverage = MaskCoverageMode::PlainBubble;
+        assert_ne!(compute_config_fingerprint(&c7), base_fp);
     }
 }

@@ -1167,15 +1167,17 @@ class Khl1ProtocolOptionsTests(unittest.TestCase):
         self.assertEqual(kl.FLAG_ALIGN_ONLY, 2)
         self.assertEqual(kl.FLAG_NATIVE_TOP, 4)
         self.assertEqual(kl.FLAG_ALIGN_OPTIONS, 8)
-        parsed = kl._parse_align_options(struct.pack('<BBBBBBBB', 3, 2, 1, 3, 2, 0, 7, 9))
+        parsed = kl._parse_align_options(struct.pack('<BBBBBBBB', 3, 2, 1, 3, 2, 0, 1, 9))
         self.assertEqual(parsed, {
             'warp_mode': 3, 'nonrigid_strength': 2, 'resample_filter': 1,
             'tone_match': 3, 'sharpen_level': 2, 'mask_expand': 0,
+            'mask_coverage': 1,
         })
         clamped = kl._parse_align_options(struct.pack('<BBBBBBBB', 99, 99, 99, 99, 99, 99, 255, 255))
         self.assertEqual(clamped, {
             'warp_mode': 0, 'nonrigid_strength': 1, 'resample_filter': 0,
             'tone_match': 0, 'sharpen_level': 0, 'mask_expand': 1,
+            'mask_coverage': 0,
         })
 
     def test_serve_legacy_flags_0_to_3_and_invalid_top_geometry(self):
@@ -1212,7 +1214,7 @@ class Khl1ProtocolOptionsTests(unittest.TestCase):
         base = np.full((h, w, 3), 40, dtype=np.uint8)
         top_native = np.full((th, tw, 3), 200, dtype=np.uint8)
         prior = np.zeros((h, w), dtype=np.uint8)
-        opts_bytes = struct.pack('<BBBBBBBB', 2, 0, 1, 0, 0, 2, 0, 0)
+        opts_bytes = struct.pack('<BBBBBBBB', 2, 0, 1, 0, 0, 2, 1, 0)
         flags = kl.FLAG_ROMA | kl.FLAG_NATIVE_TOP | kl.FLAG_ALIGN_OPTIONS
         payload = (
             struct.pack('<III', w, h, flags)
@@ -1233,9 +1235,10 @@ class Khl1ProtocolOptionsTests(unittest.TestCase):
             seen_refine['options'] = dict(options)
             return (aligned_top.copy(), in_bounds.copy(), dict(metrics)) if return_bounds else aligned_top.copy()
 
-        def _fake_compose(_b, _t, _r, _tr, _p, valid_bounds=None, mask_expand=1):
+        def _fake_compose(_b, _t, _r, _tr, _p, valid_bounds=None, mask_expand=1, mask_coverage=0):
             seen_compose['valid_bounds'] = valid_bounds
             seen_compose['mask_expand'] = mask_expand
+            seen_compose['mask_coverage'] = mask_coverage
             return np.zeros((h, w), dtype=np.uint8), np.zeros((h, w), dtype=np.uint8)
 
         writer = io.BytesIO()
@@ -1249,15 +1252,17 @@ class Khl1ProtocolOptionsTests(unittest.TestCase):
         self.assertEqual(seen_refine['top_shape'], (th, tw, 3))
         self.assertEqual(seen_refine['options']['warp_mode'], 2)
         self.assertEqual(seen_refine['options']['mask_expand'], 2)
+        self.assertEqual(seen_refine['options']['mask_coverage'], 1)
         self.assertTrue(np.array_equal(seen_compose['valid_bounds'], in_bounds))
         self.assertEqual(seen_compose['mask_expand'], 2)
+        self.assertEqual(seen_compose['mask_coverage'], 1)
         _hdr, out_top, _m, _t = self._unpack_response(writer.getvalue(), w, h)
         # OOB right 2 columns filled with base (40), in-bounds preserved (180)
         self.assertTrue((out_top[:, -2:] == 40).all())
         self.assertTrue((out_top[:, :-2] == 180).all())
         logs = self._parse_logs(err_buf.getvalue())
         self.assertEqual(logs[-1]['event'], 'page_done')
-        for key in ('warp_mode', 'strength', 'resample', 'tone_match', 'sharpen', 'mask_expand',
+        for key in ('warp_mode', 'strength', 'resample', 'tone_match', 'sharpen', 'mask_expand', 'mask_coverage',
                     'mode', 'p90_res', 'grad_before', 'grad_after', 'in_bounds_pct', 'panel_hits', 'tone_status'):
             self.assertIn(key, logs[-1])
 
@@ -1677,7 +1682,7 @@ class AlignmentAndMaskingFixesTests(unittest.TestCase):
         )
         seen = {}
 
-        def _cap_compose(_b, _t, _r, _tr, p, valid_bounds=None, mask_expand=1):
+        def _cap_compose(_b, _t, _r, _tr, p, valid_bounds=None, mask_expand=1, mask_coverage=0):
             seen['prior'] = p.copy()
             seen['vb'] = valid_bounds.copy()
             return np.zeros((ph_s, pw_s), dtype=np.uint8), np.zeros((ph_s, pw_s), dtype=np.uint8)
@@ -1751,65 +1756,133 @@ class AlignmentAndMaskingFixesTests(unittest.TestCase):
         # Surrounding screentone untouched
         self.assertEqual(int(np.count_nonzero(mask[:, 310:] >= 128)), 0)
 
-    def test_fix4_and_fix5_enclosed_spiky_white_and_solid_black_rooms(self):
-        h, w = 560, 560
-        base = np.full((h, w, 3), 160, dtype=np.uint8)
-        base[::2, ::2] = 195  # gray screentone everywhere outside bubbles
+    def test_mask_coverage_text_only_vs_plain_bubble_and_faded_paper_drift(self):
+        h, w = 260, 260
+        base = np.full((h, w, 3), 165, dtype=np.uint8)
         top = base.copy()
+        b_u8 = np.zeros((h, w), dtype=np.uint8)
+        kl.cv2.ellipse(b_u8, (130, 130), (76, 86), 0, 0, 360, 1, -1)
+        b_mask = b_u8 > 0
+        # Faded paper drift: base=252 vs top=222 (30 levels apart)
+        kl.cv2.ellipse(base, (130, 130), (76, 86), 0, 0, 360, (252, 252, 252), -1)
+        kl.cv2.ellipse(top, (130, 130), (76, 86), 0, 0, 360, (222, 222, 222), -1)
+        kl.cv2.ellipse(base, (130, 130), (76, 86), 0, 0, 360, (18, 18, 18), 4)
+        kl.cv2.ellipse(top, (130, 130), (76, 86), 0, 0, 360, (18, 18, 18), 4)
+        # JP text + rim-adjacent JP punctuation in base; CN text in top
+        kl.cv2.rectangle(base, (108, 92), (124, 152), (15, 15, 15), -1)
+        kl.cv2.rectangle(base, (128, 192), (138, 206), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (102, 118), (158, 136), (15, 15, 15), -1)
+        g = np.zeros((h, w), dtype=bool)
+        g[92:152, 108:124] = True
+        raw = [[g], [], [b_mask], []]
+        translated = [[], [], [b_mask], []]
+        prior = np.zeros((h, w), dtype=np.uint8)
+        vb = np.ones((h, w), dtype=bool)
 
-        # 1) Enclosed spiky white star bubble on top-left (RF-DETR missed BUBBLE class!)
+        m_text, _ = kl.compose(base, top, raw, translated, prior, valid_bounds=vb, mask_coverage=kl.MASK_COVERAGE_TEXT_ONLY)
+        self.assertTrue((m_text[92:152, 108:124] == 255).all())
+        self.assertTrue((m_text[118:136, 102:158] == 255).all())
+        self.assertTrue((m_text[192:206, 128:138] == 255).all())
+        # Blank bubble paper far from text stays 0 in TextOnly mode
+        self.assertEqual(int(m_text[130, 74]), 0)
+        self.assertEqual(int(m_text[130, 186]), 0)
+
+        m_plain, _ = kl.compose(base, top, raw, translated, prior, valid_bounds=vb, mask_coverage=kl.MASK_COVERAGE_PLAIN_BUBBLE)
+        self.assertTrue((m_plain[92:152, 108:124] == 255).all())
+        self.assertEqual(int(m_plain[130, 74]), 255)
+        self.assertEqual(int(m_plain[130, 186]), 255)
+        # Outer dark border stays protected
+        self.assertEqual(int(m_plain[130, 54]), 0)
+        self.assertEqual(int(m_plain[130, 206]), 0)
+
+    def test_spiky_bubble_touching_open_white_hand_never_floods_hand(self):
+        h, w = 320, 320
+        base = np.full((h, w, 3), 150, dtype=np.uint8)
+        top = base.copy()
+        # Spiky white SFX bubble (top) with wide open gap on bottom touching enclosed white hand
+        for img in (base, top):
+            kl.cv2.rectangle(img, (80, 40), (220, 130), (252, 252, 252), -1)
+            kl.cv2.line(img, (80, 40), (220, 40), (15, 15, 15), 4)
+            kl.cv2.line(img, (80, 40), (80, 130), (15, 15, 15), 4)
+            kl.cv2.line(img, (220, 40), (220, 130), (15, 15, 15), 4)
+            # Enclosed white hand directly connected through open gap (y=130..250)
+            kl.cv2.rectangle(img, (90, 130), (210, 250), (252, 252, 252), -1)
+            kl.cv2.line(img, (90, 130), (90, 250), (15, 15, 15), 4)
+            kl.cv2.line(img, (210, 130), (210, 250), (15, 15, 15), 4)
+            kl.cv2.line(img, (90, 250), (210, 250), (15, 15, 15), 4)
+        # 2px shifted fingernail line inside hand
+        kl.cv2.line(base, (120, 210), (180, 210), (20, 20, 20), 2)
+        kl.cv2.line(top, (120, 212), (180, 212), (20, 20, 20), 2)
+        # JP/CN SFX text inside upper bubble
+        kl.cv2.rectangle(base, (125, 65), (175, 100), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (115, 78), (185, 96), (15, 15, 15), -1)
+        g = np.zeros((h, w), dtype=bool)
+        g[65:100, 125:175] = True
+        vb = np.ones((h, w), dtype=bool)
+        for mc in (kl.MASK_COVERAGE_TEXT_ONLY, kl.MASK_COVERAGE_PLAIN_BUBBLE):
+            mask, _ = kl.compose(
+                base, top, [[g], [], [], []], [[], [], [], []],
+                np.zeros((h, w), dtype=np.uint8), valid_bounds=vb, mask_coverage=mc,
+            )
+            self.assertTrue((mask[65:100, 125:175] == 255).all())
+            self.assertEqual(int(np.count_nonzero(mask[165:245, 95:205] >= 128)), 0)
+
+    def test_local_changed_ink_recovers_missed_strokes_and_jp_tail_without_screentone_spill(self):
+        h, w = 320, 320
+        base = np.full((h, w, 3), 160, dtype=np.uint8)
+        base[::2, ::2] = 195  # gray screentone outside bubble
+        top = base.copy()
         angles = np.linspace(0, 2 * np.pi, 24, endpoint=False)
-        radii = np.where(np.arange(24) % 2 == 0, 54.0, 38.0)
-        pts = np.stack([115 + radii * np.cos(angles), 115 + radii * np.sin(angles)], axis=1).astype(np.int32)
+        radii = np.where(np.arange(24) % 2 == 0, 74.0, 58.0)
+        pts = np.stack([160 + radii * np.cos(angles), 160 + radii * np.sin(angles)], axis=1).astype(np.int32)
         for img in (base, top):
-            kl.cv2.fillPoly(img, [pts], (255, 255, 255))
+            kl.cv2.fillPoly(img, [pts], (252, 252, 252))
             kl.cv2.polylines(img, [pts], True, (18, 18, 18), 4)
-        # Detected JP text in upper interior + undetected JP tail in lower interior; CN in center
-        kl.cv2.rectangle(base, (98, 82), (132, 110), (15, 15, 15), -1)
-        kl.cv2.rectangle(base, (104, 130), (124, 146), (15, 15, 15), -1)  # undetected tail!
-        kl.cv2.rectangle(top, (94, 108), (136, 124), (15, 15, 15), -1)
-        g_spiky = np.zeros((h, w), dtype=bool)
-        g_spiky[82:110, 98:132] = True
-
-        # 2) Enclosed solid-black oval bubble on bottom-left (RF-DETR missed BUBBLE class!)
-        for img in (base, top):
-            kl.cv2.ellipse(img, (115, 385), (44, 52), 0, 0, 360, (12, 12, 12), -1)
-        kl.cv2.rectangle(base, (100, 356), (130, 384), (250, 250, 250), -1)
-        kl.cv2.rectangle(top, (92, 388), (138, 412), (250, 250, 250), -1)
-        g_black = np.zeros((h, w), dtype=bool)
-        g_black[356:384, 100:130] = True
-
-        # 3) Negative control: white-outlined SFX on solid black hair (top-right) -> NOT a white bubble
-        kl.cv2.rectangle(base, (320, 40), (500, 220), (12, 12, 12), -1)
-        kl.cv2.rectangle(top, (320, 40), (500, 220), (12, 12, 12), -1)
-        kl.cv2.rectangle(base, (380, 100), (440, 160), (252, 252, 252), -1)
-        kl.cv2.rectangle(base, (392, 112), (428, 148), (15, 15, 15), -1)
-        g_sfx = np.zeros((h, w), dtype=bool)
-        g_sfx[112:148, 392:428] = True
-
-        # 4) Negative control: giant enclosed white panel (bottom-right, >3% area) -> NOT a spiky bubble
-        for img in (base, top):
-            kl.cv2.rectangle(img, (300, 280), (530, 530), (255, 255, 255), -1)
-            kl.cv2.rectangle(img, (300, 280), (530, 530), (18, 18, 18), 4)
-        kl.cv2.rectangle(base, (400, 390), (424, 420), (15, 15, 15), -1)
-        g_panel = np.zeros((h, w), dtype=bool)
-        g_panel[390:420, 400:424] = True
-
+        # Detected JP glyph at center-top
+        kl.cv2.rectangle(base, (142, 124), (176, 152), (15, 15, 15), -1)
+        # Missed adjacent CN stroke in top
+        kl.cv2.rectangle(top, (132, 156), (188, 168), (15, 15, 15), -1)
+        # Missed JP tail 24px below seed inside bubble (within search_r=28)
+        kl.cv2.rectangle(base, (148, 179), (170, 192), (15, 15, 15), -1)
+        g = np.zeros((h, w), dtype=bool)
+        g[124:152, 142:176] = True
         mask, _ = kl.compose(
-            base, top, [[g_spiky, g_black, g_sfx, g_panel], [], [], []], [[], [], [], []],
+            base, top, [[g], [], [], []], [[], [], [], []],
             np.zeros((h, w), dtype=np.uint8), valid_bounds=np.ones((h, w), dtype=bool),
         )
-        self.assertEqual(kl._LAST_COMPOSE_STATS['spiky_rooms'], 1)
-        self.assertEqual(kl._LAST_COMPOSE_STATS['black_rooms'], 1)
-        # Spiky white bubble erased undetected JP tail & did NOT spill onto surrounding screentone
-        self.assertTrue((mask[130:146, 104:124] == 255).all())
-        self.assertEqual(int(np.count_nonzero(mask[20:45, 20:210] >= 128)), 0)
-        # Solid-black bubble covered both JP and CN white text with zero holes & zero spill onto screentone
-        self.assertTrue((mask[356:384, 100:130] == 255).all())
-        self.assertTrue((mask[388:412, 92:138] == 255).all())
-        self.assertEqual(int(np.count_nonzero(mask[300:320, 50:180] >= 128)), 0)
-        # Giant white panel did NOT get flood-filled as a bubble (far corner stays 0)
-        self.assertEqual(int(mask[310, 320]), 0)
+        self.assertGreater(kl._LAST_COMPOSE_STATS['recovered_ink_px'], 0)
+        self.assertTrue((mask[156:168, 132:188] == 255).all())
+        self.assertTrue((mask[179:192, 148:170] == 255).all())
+        # Surrounding screentone stays 0
+        self.assertEqual(int(np.count_nonzero(mask[20:70, 20:300] >= 128)), 0)
+        self.assertEqual(int(np.count_nonzero(mask[250:300, 20:300] >= 128)), 0)
+
+    def test_inverted_white_text_on_solid_black_bubble_without_leaking_to_black_hair(self):
+        h, w = 320, 320
+        base = np.full((h, w, 3), 240, dtype=np.uint8)
+        top = base.copy()
+        # External black hair at top
+        base[:70, :] = 10
+        top[:70, :] = 10
+        # Solid black oval bubble connected by a thin black tail to external hair
+        for img in (base, top):
+            kl.cv2.ellipse(img, (160, 175), (52, 60), 0, 0, 360, (12, 12, 12), -1)
+            kl.cv2.rectangle(img, (158, 68), (162, 120), (12, 12, 12), -1)
+        # White JP text (detected), white CN text (inside), and missed adjacent white stroke (within light_r=16)
+        kl.cv2.rectangle(base, (140, 142), (176, 168), (250, 250, 250), -1)
+        kl.cv2.rectangle(top, (132, 174), (186, 196), (250, 250, 250), -1)
+        kl.cv2.rectangle(base, (184, 148), (196, 166), (250, 250, 250), -1)
+        g = np.zeros((h, w), dtype=bool)
+        g[142:168, 140:176] = True
+        mask, _ = kl.compose(
+            base, top, [[g], [], [], []], [[], [], [], []],
+            np.zeros((h, w), dtype=np.uint8), valid_bounds=np.ones((h, w), dtype=bool),
+        )
+        self.assertTrue((mask[142:168, 140:176] == 255).all())
+        self.assertTrue((mask[174:196, 132:186] == 255).all())
+        self.assertTrue((mask[148:166, 184:196] == 255).all())
+        # External black hair stays 0
+        self.assertEqual(int(np.count_nonzero(mask[:65, :] >= 128)), 0)
 
     def test_fix4b_protect_external_lineart_shields_active_glyph_interior(self):
         h, w = 200, 200
@@ -1900,13 +1973,20 @@ class AlignmentAndMaskingFixesTests(unittest.TestCase):
         translated = [[], [], [b1, b2], []]
         prior = np.zeros((h, w), dtype=np.uint8)
 
-        mask, _ = kl.compose(base, top, raw, translated, prior, valid_bounds=in_bounds)
+        mask, _ = kl.compose(base, top, raw, translated, prior, valid_bounds=in_bounds, mask_coverage=kl.MASK_COVERAGE_PLAIN_BUBBLE)
         self.assertGreater(kl._LAST_COMPOSE_STATS['oob_plain_px'], 0)
         # Bubble 1 OOB stray JP ink must be covered (255), while its HD dark left outline (x=12) stays 0
         self.assertTrue((mask[60:86, 24:34] == 255).all())
         self.assertEqual(int(mask[72, 12]), 0)
         # Bubble 2 clean ink-free OOB half stays completely untouched (0)
         self.assertEqual(int(np.count_nonzero(mask[145:235, :40] >= 128)), 0)
+
+        # TextOnly mode also covers OOB JP ink while leaving blank OOB paper (x=16..20) & Bubble 2 untouched
+        mask_to, _ = kl.compose(base, top, raw, translated, prior, valid_bounds=in_bounds, mask_coverage=kl.MASK_COVERAGE_TEXT_ONLY)
+        self.assertGreater(kl._LAST_COMPOSE_STATS['oob_plain_px'], 0)
+        self.assertTrue((mask_to[60:86, 24:34] == 255).all())
+        self.assertEqual(int(np.count_nonzero(mask_to[60:86, 16:20] >= 128)), 0)
+        self.assertEqual(int(np.count_nonzero(mask_to[145:235, :40] >= 128)), 0)
 
         # End-to-end serve() fills Bubble 1 OOB masked pixels with base white paper, preserving outline & logs
         class _Det:
@@ -1934,7 +2014,7 @@ class AlignmentAndMaskingFixesTests(unittest.TestCase):
         self.assertLess(int(out_top[72, 12, 0]), 30)
         logs = self._parse_logs(err_buf.getvalue())
         self.assertEqual(logs[-1]['event'], 'page_done')
-        for key in ('rim_trim_px', 'spiky_rooms', 'black_rooms', 'oob_plain_px'):
+        for key in ('rim_trim_px', 'recovered_ink_px', 'oob_plain_px', 'mask_coverage'):
             self.assertIsInstance(logs[-1][key], int)
         self.assertGreater(logs[-1]['oob_plain_px'], 0)
 
@@ -2003,126 +2083,6 @@ class LayoutBoundaryFixTests(unittest.TestCase):
         self.assertTrue(out[44:47, 34:46].all())
         self.assertFalse(out[46:50, 70:85].any())
         self.assertFalse(out[26:30, 32:48].any())
-
-    def test_discover_black_room_ignores_dark_halftone_and_thin_tail_to_hair(self):
-        h, w = 480, 480
-        # Dark halftone screentone background (every 3x3 has pixels > 45 while dark dots <= 45)
-        base = np.full((h, w), 24, dtype=np.uint8)
-        base[::2, ::2] = 115
-        top = np.full((h, w), 18, dtype=np.uint8)
-        top[1::2, 1::2] = 95
-        # Solid black hair block at the top reaching the local window boundary (y=144)
-        base[:160, :] = 10
-        top[:160, :] = 10
-        # Solid black oval bubble (pi*38*48 ~= 5730 <= 3% of 480x480 = 6912)
-        kl.cv2.ellipse(base, (240, 260), (38, 48), 0, 0, 360, 10, -1)
-        kl.cv2.ellipse(top, (240, 260), (38, 48), 0, 0, 360, 10, -1)
-        # 3px-wide thin black tail bridging the top of the bubble up to the black hair
-        base[158:218, 239:242] = 10
-        top[158:218, 239:242] = 10
-        # White JP text in base & white CN text in top inside the bubble
-        kl.cv2.rectangle(base, (220, 224), (260, 264), 250, -1)
-        kl.cv2.rectangle(top, (216, 268), (264, 294), 250, -1)
-        g_black = np.zeros((h, w), dtype=bool)
-        g_black[224:264, 220:260] = True
-        valid = np.ones((h, w), dtype=bool)
-        rooms, _parents = kl._discover_enclosed_black_rooms(
-            [[g_black], [], [], []], [[], [], [], []], [], base, top, valid,
-        )
-        self.assertEqual(len(rooms), 1)
-        reg_sub, (ry0, ry1, rx0, rx1) = rooms[0]
-        # Did not leak into the external black hair or dark halftone background
-        self.assertGreater(ry0, 195)
-        self.assertGreater(rx0, 190)
-        self.assertLess(rx1, 290)
-        self.assertTrue(reg_sub.any())
-
-    def test_discover_spiky_white_room_multi_glyph_long_tail_and_reject_noise(self):
-        h, w = 800, 800
-        base = np.full((h, w, 3), 155, dtype=np.uint8)
-        base[::2, ::2] = 205
-        top = base.copy()
-        # Closed spiky white bubble (~9000 px) with a long diagonal tail extending past old 80px pad
-        pts = np.array([
-            [260, 290], [320, 278], [368, 286], [395, 232], [386, 302],
-            [396, 355], [330, 368], [262, 358], [250, 324],
-        ], dtype=np.int32)
-        for img in (base, top):
-            kl.cv2.fillPoly(img, [pts], (252, 252, 252))
-            kl.cv2.polylines(img, [pts], True, (15, 15, 15), 4)
-        # 3 independent small glyphs (each ~576 px < 8% of room; union 1728 px > 15% of room)
-        glyphs = []
-        for x0 in (285, 318, 351):
-            kl.cv2.rectangle(base, (x0, 310), (x0 + 24, 334), (15, 15, 15), -1)
-            g = np.zeros((h, w), dtype=bool)
-            g[310:334, x0:x0 + 24] = True
-            glyphs.append(g)
-        # Undetected JP residual tail inside the spiky bubble
-        kl.cv2.rectangle(base, (330, 290), (354, 304), (15, 15, 15), -1)
-        # Reject case 1: large unchanged white box (~12000 px) with <0.5% edge noise (20 px)
-        for img in (base, top):
-            kl.cv2.rectangle(img, (100, 500), (200, 620), (252, 252, 252), -1)
-            kl.cv2.rectangle(img, (100, 500), (200, 620), (15, 15, 15), 4)
-        kl.cv2.rectangle(top, (110, 510), (114, 515), (15, 15, 15), -1)
-        g_noise = np.zeros((h, w), dtype=bool)
-        g_noise[530:560, 125:165] = True
-        # Reject case 2: single small glyph (~480 px, 4% fill ratio) on white box (~12000 px)
-        for img in (base, top):
-            kl.cv2.rectangle(img, (400, 500), (500, 620), (252, 252, 252), -1)
-            kl.cv2.rectangle(img, (400, 500), (500, 620), (15, 15, 15), 4)
-        kl.cv2.rectangle(base, (440, 548), (460, 572), (15, 15, 15), -1)
-        g_small = np.zeros((h, w), dtype=bool)
-        g_small[548:572, 440:460] = True
-
-        raw = [glyphs + [g_noise, g_small], [], [], []]
-        mask, _ = kl.compose(
-            base, top, raw, [[], [], [], []],
-            np.zeros((h, w), dtype=np.uint8), valid_bounds=np.ones((h, w), dtype=bool),
-        )
-        self.assertEqual(kl._LAST_COMPOSE_STATS['spiky_rooms'], 1)
-        # Residual JP tail erased and surrounding screentone stays untouched
-        self.assertTrue((mask[290:304, 330:354] == 255).all())
-        self.assertEqual(int(np.count_nonzero(mask[200:225, 250:420] >= 128)), 0)
-        # Noise box and low-fill single-glyph box remain unpromoted (below g_small y=548..572)
-        self.assertEqual(int(np.count_nonzero(mask[500:620, 100:200] >= 128)), 0)
-        self.assertEqual(int(np.count_nonzero(mask[585:615, 410:490] >= 128)), 0)
-
-    def test_compound_spiky_white_bubble_discovered_via_ctd_prior_and_full_text_union(self):
-        h, w = 800, 800
-        base = np.full((h, w, 3), 155, dtype=np.uint8)
-        base[::2, ::2] = 205
-        top = base.copy()
-        # Compound double white bubble: left spiky bubble + right bubble connected by a white bridge.
-        for img in (base, top):
-            kl.cv2.rectangle(img, (240, 290), (310, 370), (252, 252, 252), -1)
-            kl.cv2.rectangle(img, (240, 290), (310, 370), (15, 15, 15), 4)
-            kl.cv2.rectangle(img, (326, 280), (402, 380), (252, 252, 252), -1)
-            kl.cv2.rectangle(img, (326, 280), (402, 380), (15, 15, 15), 4)
-            # White bridge between left and right bubbles enclosed by dark top/bottom borders.
-            kl.cv2.rectangle(img, (306, 320), (330, 340), (252, 252, 252), -1)
-            kl.cv2.line(img, (308, 318), (328, 318), (15, 15, 15), 4)
-            kl.cv2.line(img, (308, 342), (328, 342), (15, 15, 15), 4)
-        # Right bubble: RF-DETR BUBBLE + large TEXT (2200 px) replaced by CN text.
-        b_right = np.zeros((h, w), dtype=bool)
-        b_right[280:380, 326:402] = True
-        kl.cv2.rectangle(base, (342, 300), (386, 350), (15, 15, 15), -1)
-        kl.cv2.rectangle(top, (338, 322), (390, 362), (15, 15, 15), -1)
-        g_right = np.zeros((h, w), dtype=bool)
-        g_right[300:350, 342:386] = True
-        # Left bubble: NO RF-DETR detection; small CTD prior (640 px < 1/10 compound area ~13600) + residual.
-        kl.cv2.rectangle(base, (255, 302), (271, 342), (15, 15, 15), -1)
-        kl.cv2.rectangle(base, (278, 344), (300, 360), (15, 15, 15), -1)  # undetected residual stroke!
-        prior = np.zeros((h, w), dtype=np.uint8)
-        prior[302:342, 255:271] = 255
-
-        raw = [[g_right], [], [b_right], []]
-        translated = [[], [], [b_right], []]
-        mask, _ = kl.compose(base, top, raw, translated, prior, valid_bounds=np.ones((h, w), dtype=bool))
-        self.assertEqual(kl._LAST_COMPOSE_STATS['spiky_rooms'], 1)
-        # Left bubble interior (including undetected residual stroke) is fully covered with no spill onto screentone.
-        self.assertTrue((mask[344:360, 278:300] == 255).all())
-        self.assertEqual(int(np.count_nonzero(mask[230:265, 220:420] >= 128)), 0)
-        self.assertEqual(int(np.count_nonzero(mask[400:435, 220:420] >= 128)), 0)
 
 
 if __name__ == '__main__':

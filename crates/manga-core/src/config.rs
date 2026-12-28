@@ -133,6 +133,20 @@ impl MaskExpandLevel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum MaskCoverageMode {
+    #[default]
+    TextOnly = 0,
+    PlainBubble = 1,
+}
+
+impl MaskCoverageMode {
+    pub fn to_wire_u8(self) -> u8 {
+        self as u8
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemakeConfig {
@@ -178,6 +192,8 @@ pub struct RemakeConfig {
     pub top_sharpen: TopSharpenLevel,
     #[serde(default)]
     pub mask_expand: MaskExpandLevel,
+    #[serde(default)]
+    pub mask_coverage: MaskCoverageMode,
 }
 
 fn default_match_to_son() -> bool {
@@ -217,6 +233,7 @@ impl Default for RemakeConfig {
             top_tone_match: TopToneMatchMode::default(),
             top_sharpen: TopSharpenLevel::default(),
             mask_expand: MaskExpandLevel::default(),
+            mask_coverage: MaskCoverageMode::default(),
         }
     }
 }

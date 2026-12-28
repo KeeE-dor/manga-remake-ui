@@ -816,6 +816,7 @@ const LEGACY_KNOWN_KEYS: &[&str] = &[
     "top_tone_match",
     "top_sharpen",
     "mask_expand",
+    "mask_coverage",
 ];
 
 /// Loads either a v2 ConfigV2 JSON object or a legacy v1 RemakeConfig JSON object,

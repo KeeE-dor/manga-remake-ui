@@ -34,9 +34,9 @@ pub use align::{
     KeypointSet, TpsAligner, XFeatOnnxExtractor,
 };
 pub use config::{
-    AlignMode, AlignResampleFilter, BlendMode, MaskExpandLevel, MatcherModel, NonRigidStrength,
-    OutputFormat, OutputMode, RemakeConfig, RomaWarpMode, SegmentModel, TopSharpenLevel,
-    TopToneMatchMode,
+    AlignMode, AlignResampleFilter, BlendMode, MaskCoverageMode, MaskExpandLevel, MatcherModel,
+    NonRigidStrength, OutputFormat, OutputMode, RemakeConfig, RomaWarpMode, SegmentModel,
+    TopSharpenLevel, TopToneMatchMode,
 };
 pub use domain::types::MatchSource;
 pub use matcher::{

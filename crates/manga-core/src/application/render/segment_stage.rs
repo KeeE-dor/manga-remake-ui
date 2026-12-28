@@ -171,6 +171,7 @@ fn build_layout_options(
         tone_match: config.align.top_tone_match,
         sharpen_level: config.align.top_sharpen,
         mask_expand: config.mask.mask_expand,
+        mask_coverage: config.mask.mask_coverage,
     }
 }
 
@@ -680,6 +681,7 @@ impl<'a> RenderEngine<'a> {
             tone_match = ?opts.tone_match,
             sharpen_level = ?opts.sharpen_level,
             mask_expand = ?opts.mask_expand,
+            mask_coverage = ?opts.mask_coverage,
             "koharu_sidecar_dispatch"
         );
         let result = self

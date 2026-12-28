@@ -1,6 +1,6 @@
 use crate::config::{
-    AlignResampleFilter, MaskExpandLevel, NonRigidStrength, RomaWarpMode, TopSharpenLevel,
-    TopToneMatchMode,
+    AlignResampleFilter, MaskCoverageMode, MaskExpandLevel, NonRigidStrength, RomaWarpMode,
+    TopSharpenLevel, TopToneMatchMode,
 };
 use image::{GrayImage, RgbImage};
 use std::{
@@ -39,6 +39,7 @@ pub struct LayoutRunOptions {
     pub tone_match: TopToneMatchMode,
     pub sharpen_level: TopSharpenLevel,
     pub mask_expand: MaskExpandLevel,
+    pub mask_coverage: MaskCoverageMode,
 }
 
 type StderrTail = Arc<Mutex<VecDeque<String>>>;
@@ -859,7 +860,7 @@ fn encode_request_header(
             opts.tone_match.to_wire_u8(),
             opts.sharpen_level.to_wire_u8(),
             opts.mask_expand.to_wire_u8(),
-            0,
+            opts.mask_coverage.to_wire_u8(),
             0,
         ]);
     }
@@ -1369,8 +1370,8 @@ mod tests {
     #[test]
     fn khl1_request_header_encodes_legacy_same_dim_and_native_top_options() {
         use crate::config::{
-            AlignResampleFilter, MaskExpandLevel, NonRigidStrength, RomaWarpMode, TopSharpenLevel,
-            TopToneMatchMode,
+            AlignResampleFilter, MaskCoverageMode, MaskExpandLevel, NonRigidStrength,
+            RomaWarpMode, TopSharpenLevel, TopToneMatchMode,
         };
 
         let opts = super::LayoutRunOptions {
@@ -1382,6 +1383,7 @@ mod tests {
             tone_match: TopToneMatchMode::Strong,
             sharpen_level: TopSharpenLevel::Medium,
             mask_expand: MaskExpandLevel::Wide,
+            mask_coverage: MaskCoverageMode::PlainBubble,
         };
 
         // Legacy frame (no align options, same dims): 12 bytes
@@ -1395,7 +1397,7 @@ mod tests {
         let same_ext = super::encode_request_header((800, 1200), (800, 1200), opts, true, false);
         assert_eq!(same_ext.len(), 20);
         assert_eq!(u32::from_le_bytes(same_ext[8..12].try_into().unwrap()), 0b1011);
-        assert_eq!(&same_ext[12..20], &[3, 2, 1, 3, 2, 2, 0, 0]);
+        assert_eq!(&same_ext[12..20], &[3, 2, 1, 3, 2, 2, 1, 0]);
 
         // Extended frame, native top dims != base dims: both FLAG_NATIVE_TOP (4) and FLAG_ALIGN_OPTIONS (8) set -> 28 bytes
         let native_ext = super::encode_request_header((1600, 2400), (640, 960), opts, true, false);
@@ -1405,14 +1407,14 @@ mod tests {
         assert_eq!(u32::from_le_bytes(native_ext[8..12].try_into().unwrap()), 0b1111);
         assert_eq!(u32::from_le_bytes(native_ext[12..16].try_into().unwrap()), 640);
         assert_eq!(u32::from_le_bytes(native_ext[16..20].try_into().unwrap()), 960);
-        assert_eq!(&native_ext[20..28], &[3, 2, 1, 3, 2, 2, 0, 0]);
+        assert_eq!(&native_ext[20..28], &[3, 2, 1, 3, 2, 2, 1, 0]);
     }
 
     #[test]
     fn khl1_split_prior_serializes_exact_wire_layout_for_diff_and_same_top_dims() {
         use crate::config::{
-            AlignResampleFilter, MaskExpandLevel, NonRigidStrength, RomaWarpMode, TopSharpenLevel,
-            TopToneMatchMode,
+            AlignResampleFilter, MaskCoverageMode, MaskExpandLevel, NonRigidStrength,
+            RomaWarpMode, TopSharpenLevel, TopToneMatchMode,
         };
         use image::{GrayImage, Luma, Rgb, RgbImage};
 
@@ -1425,6 +1427,7 @@ mod tests {
             tone_match: TopToneMatchMode::Auto,
             sharpen_level: TopSharpenLevel::Light,
             mask_expand: MaskExpandLevel::Standard,
+            mask_coverage: MaskCoverageMode::TextOnly,
         };
         let expected_opt_bytes = [2, 1, 0, 1, 1, 1, 0, 0];
 

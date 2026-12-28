@@ -5,8 +5,9 @@ use crate::ui::controls::stepper_control;
 use crate::views::sidebar::ThemePalette;
 use gpui::{div, prelude::*, px, rgb, AnyElement, Entity, FocusHandle, KeyDownEvent, MouseButton};
 use manga_core::config::{
-    AlignMode, AlignResampleFilter, MaskExpandLevel, MatcherModel, NonRigidStrength, OutputFormat,
-    OutputMode, RemakeConfig, RomaWarpMode, TopSharpenLevel, TopToneMatchMode,
+    AlignMode, AlignResampleFilter, MaskCoverageMode, MaskExpandLevel, MatcherModel,
+    NonRigidStrength, OutputFormat, OutputMode, RemakeConfig, RomaWarpMode, TopSharpenLevel,
+    TopToneMatchMode,
 };
 use manga_core::logging::LogLevel;
 
@@ -455,6 +456,11 @@ const MASK_EXPAND_OPTIONS: [(MaskExpandLevel, &str); 3] = [
     (MaskExpandLevel::Wide, "宽松"),
 ];
 
+const MASK_COVERAGE_OPTIONS: [(MaskCoverageMode, &str); 2] = [
+    (MaskCoverageMode::TextOnly, "仅覆盖文字"),
+    (MaskCoverageMode::PlainBubble, "纯白气泡整框"),
+];
+
 const ROMA_WARP_OPTIONS: [(RomaWarpMode, &str); 4] = [
     (RomaWarpMode::Auto, "自动"),
     (RomaWarpMode::GlobalHomography, "仅全局透视"),
@@ -780,6 +786,14 @@ fn render_match_coarse_align_group(
                         "setting_manual_mode_changed"
                     );
                 },
+            ),
+            setting_select_row(
+                state, pal, anim, "mask_coverage", "气泡蒙版策略",
+                "仅覆盖文字（推荐）：只盖变化字迹与紧贴边缘，最护画不带入纸面噪点；纯白气泡整框：对 AI 识别到的正规纯白气泡整框填充，可隐藏纸色差",
+                enum_label(cfg.mask_coverage, &MASK_COVERAGE_OPTIONS), true, entity.clone(),
+                enum_select_options("mask_coverage", cfg.mask_coverage, &MASK_COVERAGE_OPTIONS, |t, v| {
+                    t.state.config.mask_coverage = v;
+                }),
             ),
             setting_select_row(
                 state, pal, anim, "mask_expand", "蒙版外扩范围",
@@ -1670,5 +1684,19 @@ mod tests {
         assert_eq!(cfg.top_tone_match, TopToneMatchMode::Strong);
         assert_eq!(cfg.top_sharpen, TopSharpenLevel::Medium);
         assert_eq!(cfg.mask_expand, MaskExpandLevel::Wide);
+
+        let cfg = RemakeConfig {
+            mask_coverage: MaskCoverageMode::PlainBubble,
+            ..Default::default()
+        };
+        assert!(ALIGN_SCENE_PRESETS[0].matches(&cfg));
+        assert_eq!(
+            enum_label(MaskCoverageMode::TextOnly, &MASK_COVERAGE_OPTIONS),
+            "仅覆盖文字"
+        );
+        assert_eq!(
+            enum_label(MaskCoverageMode::PlainBubble, &MASK_COVERAGE_OPTIONS),
+            "纯白气泡整框"
+        );
     }
 }

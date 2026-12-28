@@ -1,7 +1,7 @@
 use crate::config::{
-    AlignMode, AlignResampleFilter, BlendMode, MaskExpandLevel, MatcherModel, NonRigidStrength,
-    OutputFormat, OutputMode, RemakeConfig, RomaWarpMode, SegmentModel, TopSharpenLevel,
-    TopToneMatchMode,
+    AlignMode, AlignResampleFilter, BlendMode, MaskCoverageMode, MaskExpandLevel, MatcherModel,
+    NonRigidStrength, OutputFormat, OutputMode, RemakeConfig, RomaWarpMode, SegmentModel,
+    TopSharpenLevel, TopToneMatchMode,
 };
 use crate::domain::types::ConflictPolicy;
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,8 @@ pub struct MaskConfig {
     pub manual_mode: bool,
     #[serde(default)]
     pub mask_expand: MaskExpandLevel,
+    #[serde(default)]
+    pub mask_coverage: MaskCoverageMode,
 }
 
 fn deserialize_blend_id<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -234,6 +236,7 @@ impl Default for MaskConfig {
             koharu_layout: d.koharu_layout,
             manual_mode: d.manual_mode,
             mask_expand: d.mask_expand,
+            mask_coverage: d.mask_coverage,
         }
     }
 }
@@ -336,6 +339,7 @@ impl ConfigV2 {
                 koharu_layout: legacy.koharu_layout,
                 manual_mode: legacy.manual_mode,
                 mask_expand: legacy.mask_expand,
+                mask_coverage: legacy.mask_coverage,
             },
             output: OutputConfig {
                 output_root: None,
@@ -403,6 +407,7 @@ impl ConfigV2 {
             top_tone_match: self.align.top_tone_match,
             top_sharpen: self.align.top_sharpen,
             mask_expand: self.mask.mask_expand,
+            mask_coverage: self.mask.mask_coverage,
         }
     }
 
@@ -531,6 +536,8 @@ mod tests {
         assert_eq!(MaskExpandLevel::Compact.to_wire_u8(), 0);
         assert_eq!(MaskExpandLevel::Standard.to_wire_u8(), 1);
         assert_eq!(MaskExpandLevel::Wide.to_wire_u8(), 2);
+        assert_eq!(MaskCoverageMode::TextOnly.to_wire_u8(), 0);
+        assert_eq!(MaskCoverageMode::PlainBubble.to_wire_u8(), 1);
 
         let legacy = RemakeConfig {
             roma_warp_mode: RomaWarpMode::SmoothNonRigid,
@@ -539,6 +546,7 @@ mod tests {
             top_tone_match: TopToneMatchMode::Strong,
             top_sharpen: TopSharpenLevel::Medium,
             mask_expand: MaskExpandLevel::Wide,
+            mask_coverage: MaskCoverageMode::PlainBubble,
             ..Default::default()
         };
         let v2 = ConfigV2::from_legacy(&legacy);
@@ -549,6 +557,7 @@ mod tests {
         assert_eq!(roundtrip.top_tone_match, TopToneMatchMode::Strong);
         assert_eq!(roundtrip.top_sharpen, TopSharpenLevel::Medium);
         assert_eq!(roundtrip.mask_expand, MaskExpandLevel::Wide);
+        assert_eq!(roundtrip.mask_coverage, MaskCoverageMode::PlainBubble);
 
         // Old settings JSON missing new fields deserializes cleanly to defaults.
         let old_legacy: RemakeConfig = serde_json::from_str("{}").expect("old legacy json");
@@ -558,6 +567,7 @@ mod tests {
         assert_eq!(old_legacy.top_tone_match, TopToneMatchMode::Off);
         assert_eq!(old_legacy.top_sharpen, TopSharpenLevel::Off);
         assert_eq!(old_legacy.mask_expand, MaskExpandLevel::Standard);
+        assert_eq!(old_legacy.mask_coverage, MaskCoverageMode::TextOnly);
 
         let old_v2: ConfigV2 = serde_json::from_str(r#"{"version":2}"#).expect("old v2 json");
         assert_eq!(old_v2.align.roma_warp_mode, RomaWarpMode::Auto);
@@ -566,5 +576,6 @@ mod tests {
         assert_eq!(old_v2.align.top_tone_match, TopToneMatchMode::Off);
         assert_eq!(old_v2.align.top_sharpen, TopSharpenLevel::Off);
         assert_eq!(old_v2.mask.mask_expand, MaskExpandLevel::Standard);
+        assert_eq!(old_v2.mask.mask_coverage, MaskCoverageMode::TextOnly);
     }
 }
