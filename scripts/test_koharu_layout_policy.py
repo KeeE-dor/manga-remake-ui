@@ -2255,6 +2255,64 @@ class LayoutBoundaryFixTests(unittest.TestCase):
         self.assertEqual(mask_mod.MASK_THRESH['dark_ink'], 110)
         self.assertEqual(mask_mod.MASK_THRESH['strong_diff'], 95)
 
+    def test_text_only_plain_bubble_does_not_trace_shifted_rim_or_outside_art(self):
+        h, w = 240, 240
+        base = np.full((h, w, 3), 235, dtype=np.uint8)
+        top = base.copy()
+        b_u8 = np.zeros((h, w), dtype=np.uint8)
+        kl.cv2.ellipse(b_u8, (110, 120), (50, 50), 0, 0, 360, 1, -1)
+        b_mask = b_u8 > 0
+        for img in (base, top):
+            kl.cv2.ellipse(img, (110, 120), (50, 50), 0, 0, 360, (252, 252, 252), -1)
+        kl.cv2.ellipse(top, (110, 120), (50, 50), 0, 0, 360, (15, 15, 15), 4)
+        kl.cv2.ellipse(base, (110, 120), (50, 50), 0, 45, 315, (15, 15, 15), 4)
+        kl.cv2.ellipse(base, (114, 120), (50, 50), 0, -45, 45, (15, 15, 15), 4)
+        # External dark hair/lineart streak shifted by 4px, ~14px outside the bubble right edge.
+        kl.cv2.rectangle(base, (178, 95), (181, 145), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (182, 95), (185, 145), (15, 15, 15), -1)
+        # Changed text inside the plain bubble.
+        kl.cv2.rectangle(base, (100, 95), (112, 145), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (85, 114), (135, 126), (15, 15, 15), -1)
+        g = np.zeros((h, w), dtype=bool)
+        g[95:145, 100:112] = True
+        mask, _ = kl.compose(
+            base, top, [[g], [], [b_mask], []], [[], [], [b_mask], []],
+            np.zeros((h, w), dtype=np.uint8), valid_bounds=np.ones((h, w), dtype=bool),
+            mask_coverage=kl.MASK_COVERAGE_TEXT_ONLY,
+        )
+        self.assertTrue((mask[98:142, 102:110] == 255).all())
+        self.assertEqual(int(np.count_nonzero(mask[105:135, 159:168] >= 128)), 0)
+        self.assertEqual(int(np.count_nonzero(mask[90:150, 174:188] >= 128)), 0)
+
+    def test_oob_plain_bubble_covers_truncated_glyph_when_top_bubble_clips_oob_stroke(self):
+        h, w = 220, 220
+        base = np.full((h, w, 3), 200, dtype=np.uint8)
+        top = base.copy()
+        for img in (base, top):
+            kl.cv2.ellipse(img, (110, 50), (60, 42), 0, 0, 360, (252, 252, 252), -1)
+            kl.cv2.ellipse(img, (110, 50), (60, 42), 0, 0, 360, (15, 15, 15), 4)
+        # OOB Japanese stroke (y=20..32) separated from outer wall (y=8..10) by white paper.
+        kl.cv2.rectangle(base, (98, 20), (112, 32), (15, 15, 15), -1)
+        # In-bounds changed text inside the bubble.
+        kl.cv2.rectangle(base, (104, 45), (116, 72), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (88, 52), (132, 64), (15, 15, 15), -1)
+        b_top_u8 = np.zeros((h, w), dtype=np.uint8)
+        kl.cv2.ellipse(b_top_u8, (110, 50), (60, 42), 0, 0, 360, 1, -1)
+        b_top = b_top_u8 > 0
+        b_top[:28, :] = False  # clips ~8px of the OOB stroke outside p_sub
+        in_bounds = np.ones((h, w), dtype=bool)
+        in_bounds[:32, :] = False
+        g = np.zeros((h, w), dtype=bool)
+        g[45:72, 104:116] = True
+        for mc in (kl.MASK_COVERAGE_TEXT_ONLY, kl.MASK_COVERAGE_PLAIN_BUBBLE):
+            mask, _ = kl.compose(
+                base, top, [[g], [], [], []], [[], [], [b_top], []],
+                np.zeros((h, w), dtype=np.uint8), valid_bounds=in_bounds,
+                mask_coverage=mc,
+            )
+            self.assertTrue((mask[20:32, 98:112] == 255).all())
+            self.assertEqual(int(np.count_nonzero(mask[6:12, 90:130] >= 128)), 0)
+
 
 if __name__ == '__main__':
     unittest.main()
