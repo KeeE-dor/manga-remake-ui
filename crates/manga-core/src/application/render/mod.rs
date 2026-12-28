@@ -235,7 +235,6 @@ impl<'a> RenderEngine<'a> {
             base,
             aligned.processed_top,
             effective_mask_mode,
-            aligned.poor_alignment,
             &page_id,
             config,
             ctx,

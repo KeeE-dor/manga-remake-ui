@@ -9,7 +9,6 @@ use super::DirectResizeAligner;
 
 pub(super) struct AlignStageOutput {
     pub processed_top: RgbImage,
-    pub poor_alignment: bool,
     pub report: StageReport,
 }
 
@@ -88,7 +87,6 @@ pub(super) fn align_and_refine_stage(
     aligned.report.page_id = page_id.clone();
 
     let mut processed_top = aligned.image;
-    let mut poor_alignment = false;
     let mut prev_metrics = aligned.report.alignment_metrics.clone();
 
     let uses_patch_reg = config.mask.model_id.as_str() != ids::MASK_FULL_TOP;
@@ -153,7 +151,6 @@ pub(super) fn align_and_refine_stage(
             review_threshold,
             aligned.report.fallback_reason.is_some(),
         );
-        poor_alignment = hard_poor;
 
         let reasons = build_alignment_reasons(
             mae_after,
@@ -276,7 +273,6 @@ pub(super) fn align_and_refine_stage(
 
     Ok(AlignStageOutput {
         processed_top,
-        poor_alignment,
         report: aligned.report,
     })
 }

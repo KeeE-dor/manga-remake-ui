@@ -382,12 +382,15 @@
                 content_fingerprint: None,
             }),
             decision: None,
-            no_mask: false,
+            no_mask: true,
         };
         let mut cfg = ConfigV2::default();
         cfg.align.algorithm_id = ids::ALIGN_DIRECT_RESIZE.to_string();
         cfg.align.align_review_mae_threshold = 28.0;
         cfg.mask.model_id = ids::MASK_HYBRID_TEXT_BUBBLE.to_string();
+        // Manual/blank-project path avoids ctd.onnx dependency while still exercising
+        // high-MAE alignment grading and NeedsReview outcome.
+        cfg.mask.koharu_layout = false;
 
         let job = JobPlan::new(
             "job_high_mae",
@@ -431,7 +434,7 @@
     }
 
     #[test]
-    fn direct_overlay_preserves_pixel_provenance_and_marks_poor_alignment() {
+    fn direct_overlay_preserves_pixel_provenance_and_poor_alignment_enters_segment() {
         let (w, h) = (48u32, 48u32);
         let mut base = RgbImage::from_pixel(w, h, Rgb([235, 240, 245]));
         let mut top = base.clone();
@@ -497,8 +500,9 @@
             assert_eq!(overlaid.get_pixel(8, i), base.get_pixel(8, i));
         }
 
-        // 2) Under highres direct overlay, poor alignment (MAE > 32) flags warnings,
-        // zeros the mask, bypasses Poisson blending, and preserves the original page 100%.
+        // 2) Poor alignment (MAE > 32) must no longer skip mask generation:
+        // alignment quality is still reported for review, and the hybrid segment stage
+        // runs normally (here it fails only because this test engine has no ctd.onnx).
         let mismatched_top = RgbImage::from_pixel(w, h, Rgb([15, 20, 25]));
         let plan = PagePlan {
             raw: make_record("raw", PathBuf::from("01.png")),
@@ -511,46 +515,33 @@
         cfg.mask.koharu_layout = true;
         cfg.output.blend_id = ids::BLEND_SOFT_ALPHA.to_string();
 
-        let mut engine = RenderEngine::with_direct_resize();
-        let res = engine
-            .render_page(&base, &mismatched_top, &plan, &cfg, &RunContext::new())
-            .expect("poor alignment highres render should succeed with warnings");
-
-        let align_report = res
-            .reports
-            .iter()
-            .find(|r| r.stage == PipelineStage::Align)
-            .expect("align report present");
+        let mut aligner = DirectResizeAligner;
+        let aligned = super::align_stage::align_and_refine_stage(
+            &mut aligner,
+            &base,
+            &mismatched_top,
+            &plan.raw.page_id(),
+            false,
+            &cfg,
+            &RunContext::new(),
+        )
+        .expect("align stage succeeds");
         assert!(
-            align_report
+            aligned
+                .report
                 .warning_codes
                 .iter()
                 .any(|c| c == WARN_ALIGN_NEEDS_REVIEW),
             "expected {WARN_ALIGN_NEEDS_REVIEW}, got {:?}",
-            align_report.warning_codes
+            aligned.report.warning_codes
         );
-        let seg_report = res
-            .reports
-            .iter()
-            .find(|r| r.stage == PipelineStage::Segment)
-            .expect("segment report present");
-        assert!(
-            seg_report
-                .warning_codes
-                .iter()
-                .any(|c| c == "overlay.poor_alignment"),
-            "expected overlay.poor_alignment, got {:?}",
-            seg_report.warning_codes
-        );
-        let out_mask = res.mask.expect("mask present");
-        assert!(
-            out_mask.as_raw().iter().all(|&v| v == 0),
-            "poor alignment must zero out the overlay mask"
-        );
-        assert_eq!(
-            res.flattened, base,
-            "poor alignment must preserve 100% of original base image"
-        );
+
+        let mut engine = RenderEngine::with_direct_resize();
+        let err = engine
+            .render_page(&base, &mismatched_top, &plan, &cfg, &RunContext::new())
+            .expect_err("poor alignment must still enter segment stage");
+        assert_eq!(err.code, crate::domain::ErrorCode::MissingModel);
+        assert!(err.message.contains("ctd.onnx"));
     }
 
     #[test]
@@ -863,7 +854,7 @@
     }
 
     #[test]
-    fn manual_mode_poor_alignment_skips_roma() {
+    fn manual_mode_poor_alignment_keeps_blank_mask_without_skip() {
         let base = RgbImage::from_pixel(64, 64, Rgb([10, 10, 10]));
         let top = RgbImage::from_pixel(64, 64, Rgb([200, 200, 200]));
         let plan = PagePlan {
@@ -874,20 +865,29 @@
         };
         let mut cfg = make_base_config();
         cfg.mask.koharu_layout = true;
-        cfg.mask.roma_refine = true;
+        cfg.mask.roma_refine = false;
         let mut engine = RenderEngine::with_direct_resize();
 
         let layers = engine
             .render_page(&base, &top, &plan, &cfg, &RunContext::new())
             .expect("poor alignment still returns blank project");
 
+        let align_report = layers
+            .reports
+            .iter()
+            .find(|r| r.stage == PipelineStage::Align)
+            .expect("align report present");
+        assert!(align_report
+            .warning_codes
+            .iter()
+            .any(|c| c == WARN_ALIGN_NEEDS_REVIEW));
         let seg_report = layers
             .reports
             .iter()
             .find(|r| r.stage == PipelineStage::Segment)
             .expect("segment report present");
         assert_eq!(seg_report.actual_algorithm, ids::MASK_BLANK_PROJECT);
-        assert_eq!(seg_report.warning_codes, vec!["overlay.poor_alignment"]);
+        assert!(seg_report.warning_codes.is_empty());
         assert!(seg_report.fallback_reason.is_none());
         assert!(layers.mask.expect("mask").pixels().all(|p| p[0] == 0));
         assert_eq!(layers.flattened, base);

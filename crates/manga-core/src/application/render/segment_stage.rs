@@ -202,7 +202,6 @@ impl<'a> RenderEngine<'a> {
         base: &RgbImage,
         processed_top: RgbImage,
         effective_mask_mode: &str,
-        poor_alignment: bool,
         page_id: &PageId,
         config: &ConfigV2,
         ctx: &RunContext,
@@ -213,7 +212,6 @@ impl<'a> RenderEngine<'a> {
             ids::MASK_BLANK_PROJECT => self.run_blank_project_stage(
                 base,
                 processed_top,
-                poor_alignment,
                 page_id,
                 config,
                 ctx,
@@ -239,7 +237,6 @@ impl<'a> RenderEngine<'a> {
             _ => self.run_hybrid_segment_stage(
                 base,
                 processed_top,
-                poor_alignment,
                 page_id,
                 config,
                 ctx,
@@ -252,28 +249,11 @@ impl<'a> RenderEngine<'a> {
         &mut self,
         base: &RgbImage,
         processed_top: RgbImage,
-        poor_alignment: bool,
         page_id: &PageId,
         config: &ConfigV2,
         ctx: &RunContext,
     ) -> Result<SegmentStageOutput, EngineError> {
         let (w, h) = base.dimensions();
-        if poor_alignment {
-            tracing::warn!(
-                page = %page_id.relative_path.display(),
-                "manual_align_roma_skipped_poor_alignment"
-            );
-            return Ok(blank_project_output(
-                GrayImage::new(w, h),
-                processed_top,
-                page_id,
-                "cpu",
-                0,
-                vec!["overlay.poor_alignment".to_string()],
-                None,
-                Some("poor_alignment".to_string()),
-            ));
-        }
         let want_roma = config.mask.koharu_layout
             && config.mask.roma_refine
             && self.layout_fallback_reason.is_none();
@@ -353,38 +333,11 @@ impl<'a> RenderEngine<'a> {
         &mut self,
         base: &RgbImage,
         processed_top: RgbImage,
-        poor_alignment: bool,
         page_id: &PageId,
         config: &ConfigV2,
         ctx: &RunContext,
     ) -> Result<SegmentStageOutput, EngineError> {
-        let base_dim = base.dimensions();
         let seg_start = Instant::now();
-
-        if poor_alignment {
-            tracing::warn!(
-                page = %page_id.relative_path.display(),
-                "hybrid_segment_skipped_poor_alignment"
-            );
-            return Ok(SegmentStageOutput {
-                raw_mask_opt: Some(GrayImage::new(base_dim.0, base_dim.1)),
-                processed_top,
-                review_text: None,
-                report: StageReport {
-                    page_id: page_id.clone(),
-                    stage: PipelineStage::Segment,
-                    requested_algorithm: ids::MASK_HYBRID_TEXT_BUBBLE.to_string(),
-                    actual_algorithm: ids::MASK_HYBRID_TEXT_BUBBLE.to_string(),
-                    device: "cpu".to_string(),
-                    elapsed_ms: seg_start.elapsed().as_millis(),
-                    warning_codes: vec!["overlay.poor_alignment".into()],
-                    fallback_reason: None,
-                    align_metrics: None,
-                    alignment_metrics: None,
-                    details: Some("poor_alignment".into()),
-                },
-            });
-        }
 
         let Some(ctd) = self.ctd_model.as_mut() else {
             return Err(EngineError::new(
