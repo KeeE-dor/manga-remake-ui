@@ -64,7 +64,6 @@ class InkEvidence:
 @dataclass
 class MaskWorkspace:
     plain_cover: np.ndarray
-    plain_rooms: np.ndarray
     non_plain_cover: np.ndarray
     room_text_cover: np.ndarray
     text: np.ndarray
@@ -76,7 +75,6 @@ class MaskWorkspace:
 def _new_workspace(h, w):
     return MaskWorkspace(
         plain_cover=np.zeros((h, w), dtype=bool),
-        plain_rooms=np.zeros((h, w), dtype=bool),
         non_plain_cover=np.zeros((h, w), dtype=bool),
         room_text_cover=np.zeros((h, w), dtype=bool),
         text=np.zeros((h, w), dtype=bool),
@@ -690,54 +688,19 @@ def _extend_oob_plain_bubbles(active_plain_cores, rooms, room_parents, base_gray
         p_sub = roi_sub(parent, p_bbox)
         if not (np.any(active_plain_cores[y0:y1, x0:x1] & p_sub) and np.any(oob[y0:y1, x0:x1] & p_sub)):
             continue
-        pad = max(16, r * 3)
-        sl = _bbox_slices(p_bbox, pad, h, w)
+        sl = _bbox_slices(p_bbox, r + 4, h, w)
         p_s, oob_s, bg_s = _roi_to_window(p_sub, p_bbox, sl), oob[sl], base_gray[sl]
-        in_s = active_plain_cores[sl] & valid_top[sl]
-        if not in_s.any():
+        ap_s = active_plain_cores[sl] & valid_top[sl]
+        dark = bg_s < wall_g
+        bubble_wall = select_connected(dark, grow(~p_s, 2), connectivity=8)
+        passable = p_s & (~bubble_wall) & (ap_s | oob_s)
+        seed = passable & ap_s
+        if not seed.any():
             continue
-        bound = grow(p_s, max(12, r * 3))
-        white_oob = (bg_s >= wall_g) & oob_s & bound
-        flood = select_connected(in_s | white_oob, in_s, connectivity=4)
-        solid = _fill_holes_sub(flood)
-        ext_dark = select_connected(bg_s < wall_g, (~bound) | ((bg_s < wall_g) & (~solid)), connectivity=8)
-        added = solid & oob_s & (~grow(ext_dark, 1))
+        added = select_connected(passable, seed, connectivity=4) & oob_s & (~grow(bubble_wall, 1))
         if int(np.count_nonzero(added & (bg_s < 165))) >= 8:
             oob_ext[sl] |= (grow(added & (bg_s < wall_g), max(2, r)) & added) if mask_coverage == MASK_COVERAGE_TEXT_ONLY else added
     return oob_ext
-
-
-def _trim_shifted_base_wall(exp_sub, exp_bb, base_gray, active_glyphs, r):
-    y0, y1, x0, x1 = exp_bb
-    bg_s = base_gray[y0:y1, x0:x1]
-    ag_s = active_glyphs[y0:y1, x0:x1]
-    wall_g = MASK_THRESH['bubble_wall_gray']
-    b_dark_c = cv2.morphologyEx((bg_s < wall_g).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) > 0
-    b_wall = select_connected(b_dark_c, grow(~exp_sub, 1), connectivity=8) & exp_sub
-    if not b_wall.any():
-        return exp_sub
-    cav = exp_sub & (~b_wall)
-    n_lbl, lbl, stats, _ = cv2.connectedComponentsWithStats(cav.astype(np.uint8), connectivity=4)
-    if n_lbl <= 2:
-        return exp_sub
-    areas = sorted([(int(stats[i, cv2.CC_STAT_AREA]), i) for i in range(1, n_lbl)], reverse=True)
-    exp_edge = grow(~exp_sub, 2)
-    min_cresc = max(48, r * r * 2)
-    dropped = np.zeros_like(exp_sub)
-    for area, cid in areas[1:]:
-        if area < min_cresc:
-            continue
-        comp = lbl == cid
-        if (comp & exp_edge).any() and int(np.count_nonzero(comp & ag_s)) < max(16, int(area * 0.05)):
-            dropped |= comp
-    if not dropped.any():
-        return exp_sub
-    rim_band = b_wall & (~ag_s) & (grow(dropped, max(8, r * 2)) | grow(~exp_sub, max(8, r * 2)))
-    div_wall = select_connected(rim_band, b_wall & (~ag_s) & grow(dropped, max(4, r)), connectivity=8)
-    if not div_wall.any():
-        return exp_sub
-    kept = exp_sub & (~(dropped | div_wall))
-    return select_connected(kept, lbl == areas[0][1], connectivity=4)
 
 
 def _apply_active_rooms(ws, rooms, room_parents, ev, prior, r, mask_coverage=MASK_COVERAGE_TEXT_ONLY):
@@ -753,13 +716,11 @@ def _apply_active_rooms(ws, rooms, room_parents, ev, prior, r, mask_coverage=MAS
                 ws.active_plain_cores |= core
             if exp_roi is None:
                 continue
-            _write_roi_or(ws.plain_rooms, exp_roi[0], exp_roi[1])
-            safe_sub = _trim_shifted_base_wall(exp_roi[0], exp_roi[1], ev.base_gray, ws.active_glyphs, r)
             if mask_coverage == MASK_COVERAGE_PLAIN_BUBBLE:
-                _write_roi_or(ws.plain_cover, safe_sub, exp_roi[1])
-                _write_roi_or(ws.text, safe_sub, exp_roi[1])
+                _write_roi_or(ws.plain_cover, exp_roi[0], exp_roi[1])
+                _write_roi_or(ws.text, exp_roi[0], exp_roi[1])
             else:
-                tc = _room_changed_text_cover(safe_sub, exp_roi[1], ev.base_gray, ev.top_gray, ev.diff, ev.strong, r)
+                tc = _room_changed_text_cover(exp_roi[0], exp_roi[1], ev.base_gray, ev.top_gray, ev.diff, ev.strong, r)
                 _write_roi_or(ws.non_plain_cover, tc, exp_roi[1])
                 _write_roi_or(ws.text, tc, exp_roi[1])
                 _write_roi_or(ws.room_text_cover, tc, exp_roi[1])
@@ -836,25 +797,18 @@ def _build_active_bubble_union(active_room_indices, room_parents, h, w):
     return union
 
 
-def _finalize_non_plain_cover(ws, ev, r, mask_coverage=MASK_COVERAGE_TEXT_ONLY):
-    in_plain = ws.non_plain_cover & ws.plain_rooms
-    out_plain = ws.non_plain_cover & (~ws.plain_rooms)
-    out_plain, recovered_ink_px = _trace_local_changed_ink(
-        out_plain, ws.plain_rooms, ev.base_gray, ev.top_gray, ev.valid_top, ev.unchanged_wall, r,
+def _finalize_non_plain_cover(ws, ev, r):
+    ws.non_plain_cover, recovered_ink_px = _trace_local_changed_ink(
+        ws.non_plain_cover, ws.plain_cover, ev.base_gray, ev.top_gray, ev.valid_top, ev.unchanged_wall, r,
     )
-    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-    unblocked = ~(ev.unchanged_wall & (~grow(ev.strong, 2)))
-    if out_plain.any():
-        closed_out = cv2.morphologyEx(out_plain.astype(np.uint8), cv2.MORPH_CLOSE, close_k) > 0
-        out_plain |= closed_out & unblocked & (~ws.plain_rooms)
-        out_plain = _absorb_white_halo_rim(
-            out_plain, ws.plain_rooms, ev.base_gray, ev.top_gray, ev.valid_top, ev.diff,
+    if ws.non_plain_cover.any():
+        close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        closed = cv2.morphologyEx(ws.non_plain_cover.astype(np.uint8), cv2.MORPH_CLOSE, close_k) > 0
+        ws.non_plain_cover |= closed & (~(ev.unchanged_wall & (~grow(ev.strong, 2))))
+        ws.non_plain_cover = _absorb_white_halo_rim(
+            ws.non_plain_cover, ws.plain_cover, ev.base_gray, ev.top_gray, ev.valid_top, ev.diff,
             halo_r=max(5, r + 5), box_r=max(24, r * 7), b3=ev.b3, t3=ev.t3,
         )
-    if in_plain.any() and mask_coverage == MASK_COVERAGE_TEXT_ONLY:
-        closed_in = cv2.morphologyEx(in_plain.astype(np.uint8), cv2.MORPH_CLOSE, close_k) > 0
-        in_plain |= closed_in & unblocked & ws.plain_rooms
-    ws.non_plain_cover = in_plain | out_plain
     return recovered_ink_px
 
 
@@ -874,7 +828,7 @@ def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_g
         ws.non_plain_cover |= prior_pad
         ws.text |= prior_pad
     _apply_active_rooms(ws, rooms, room_parents, ev, prior, r, mask_coverage=mask_coverage)
-    recovered_ink_px = _finalize_non_plain_cover(ws, ev, r, mask_coverage=mask_coverage)
+    recovered_ink_px = _finalize_non_plain_cover(ws, ev, r)
     ws.plain_cover &= valid_top
     ws.non_plain_cover &= valid_top
     ws.text = (ws.text | ws.non_plain_cover) & valid_top
@@ -882,7 +836,6 @@ def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_g
     return (
         ws.plain_cover | ws.non_plain_cover, ws.plain_cover, ws.text,
         ws.active_plain_cores, ev.strong | (ws.room_text_cover & valid_top), glyph_shield, recovered_ink_px,
-        ws.plain_rooms | ws.active_plain_cores,
     )
 
 
@@ -906,12 +859,12 @@ def compose(base, top, raw, translated, prior, valid_bounds=None, mask_expand=MA
     valid_top = valid_bounds.copy() if valid_bounds is not None else ~_detect_oob_border(base_gray, top_gray)
     bubbles = _solidify_and_merge_bubbles_roi(raw[BUBBLE], translated[BUBBLE], h, w)
     rooms, room_parents = _extract_bubble_rooms(bubbles, r, h, w)
-    cover, plain_cover, text, active_plain_cores, strong, glyph_shield, recovered_ink_px, oob_plain_seed = _collect_changed_regions(
+    cover, plain_cover, text, active_plain_cores, strong, glyph_shield, recovered_ink_px = _collect_changed_regions(
         raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top, mask_coverage=mask_coverage,
     )
     oob_plain_px = 0
-    if valid_bounds is not None and (~valid_top).any() and oob_plain_seed.any():
-        oob_ext = _extend_oob_plain_bubbles(oob_plain_seed, rooms, room_parents, base_gray, valid_top, r, mask_coverage=mask_coverage)
+    if valid_bounds is not None and (~valid_top).any() and active_plain_cores.any():
+        oob_ext = _extend_oob_plain_bubbles(active_plain_cores, rooms, room_parents, base_gray, valid_top, r, mask_coverage=mask_coverage)
         oob_plain_px = int(np.count_nonzero(oob_ext))
         if oob_plain_px > 0:
             plain_cover |= oob_ext
