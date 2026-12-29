@@ -9,6 +9,7 @@ import json
 from typing import Any, Protocol
 
 from ..domain.config import ConfigV2
+from ..domain.types import AlignResult
 
 
 def _stable_hash(payload: dict[str, Any]) -> str:
@@ -37,6 +38,11 @@ def align_params_fingerprint(config: ConfigV2) -> str:
     return _stable_hash(
         {
             "algorithm_id": a.algorithm_id,
+            "mask_mode": config.mask.model_id,
+            "manual": config.mask.manual_mode,
+            "roma": config.mask.roma_refine,
+            "koharu": config.mask.koharu_layout,
+            "ctd": (config.mask.tiled_inference, config.mask.tile_size, config.mask.tile_overlap),
             "align_review_mae_threshold": a.align_review_mae_threshold,
             "roma_warp_mode": int(a.roma_warp_mode),
             "roma_nonrigid_strength": int(a.roma_nonrigid_strength),
@@ -113,6 +119,8 @@ class StageCacheKey:
 
 
 def _estimate_bytes(value: Any) -> int:
+    if isinstance(value, AlignResult):
+        return _estimate_bytes((value.aligned_top, value.valid_mask, value.warped_prior))
     nbytes = getattr(value, "nbytes", None)
     if isinstance(nbytes, int):
         return nbytes

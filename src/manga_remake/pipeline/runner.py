@@ -267,7 +267,8 @@ class SerialPipelineRunner:
                 simulated=self.simulated,
             )
         filtered = {k: raw_out[k] for k in spec.outputs if k in raw_out}
-        self.cache.put(key, (filtered, report))
+        if raw_out.get("cacheable", True):
+            self.cache.put(key, (filtered, report))
         return filtered, report, key_digest
 
     @staticmethod

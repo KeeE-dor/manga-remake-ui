@@ -594,11 +594,19 @@ def _run_phase_p3(args, run_dir):
     return verify_engine(args, run_dir, tests, check_matching)
 
 
+def _run_phase_p4(args, run_dir):
+    from tools.reference.alignment_checks import check_alignment
+    from tools.reference.engine_checks import verify_engine
+    tests = ("tests/test_align.py", "tests/test_match.py", "tests/test_pipeline.py", "tests/test_inference_policy.py")
+    return verify_engine(args, run_dir, tests, check_alignment)
+
+
 PHASE_HANDLERS: dict[str, Callable[[argparse.Namespace, Path], tuple[int, dict[str, Any]]]] = {
     "P0": _run_phase_p0,
     "P1": _run_phase_p1,
     "P2": _run_phase_p2,
     "P3": _run_phase_p3,
+    "P4": _run_phase_p4,
 }
 
 

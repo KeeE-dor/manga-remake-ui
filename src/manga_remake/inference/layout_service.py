@@ -366,6 +366,28 @@ class LayoutInferenceService:
             cancel_token.check_cancelled(PipelineStage.ALIGN)
         return warp, confidence
 
+    def prepare_alignment(self, base, top_in, raw, opts, prior_copy, top_prior_copy, run_roma, cancel_token):
+        """Return pre-sharpening geometry and the merged prior, without masking."""
+        from ..layout import align, enhance
+
+        detector = self.get_detector()
+        h, w = base.shape[:2]
+        aligned, in_bounds, metrics, roma_ms, warped_top_prior = _align_page_top(
+            align, opts, base, top_in, raw, self._root_for_layout(),
+            detector, run_roma, w, h, top_prior_copy,
+            device_override=self._requested_device,
+            allow_cpu_fallback=self._allow_cpu_fallback,
+            roma_loader=lambda _root: self.get_roma(),
+            runtime_state=self._runtime_state,
+        )
+        if cancel_token is not None:
+            cancel_token.check_cancelled(PipelineStage.ALIGN)
+        self._roma_device = self._runtime_state.roma_device
+        aligned, in_bounds, tone_status, merged_prior = _post_align_top(
+            enhance, base, aligned, in_bounds, metrics, opts, prior_copy, warped_top_prior
+        )
+        return aligned, in_bounds, metrics, roma_ms, tone_status, merged_prior
+
     def run_layout_page(
         self,
         base_rgb: np.ndarray,
@@ -381,7 +403,7 @@ class LayoutInferenceService:
         t_page = time.perf_counter()
         if cancel_token is not None:
             cancel_token.check_cancelled(PipelineStage.SEGMENT)
-        from ..layout import align, enhance, mask as mask_mod, protocol, runtime
+        from ..layout import enhance, mask as mask_mod, protocol, runtime
 
         base = np.ascontiguousarray(base_rgb)
         top_in = np.ascontiguousarray(top_rgb)
@@ -404,19 +426,8 @@ class LayoutInferenceService:
             raw_ms = round((time.perf_counter() - t0) * 1000)
         if cancel_token is not None:
             cancel_token.check_cancelled(PipelineStage.SEGMENT)
-        aligned, in_bounds, metrics, roma_ms, warped_top_prior = _align_page_top(
-            align, opts, base, top_in, raw, self._root_for_layout(),
-            detector, run_roma, w, h, top_prior_copy,
-            device_override=self._requested_device,
-            allow_cpu_fallback=self._allow_cpu_fallback,
-            roma_loader=lambda _root: self.get_roma(),
-            runtime_state=self._runtime_state,
-        )
-        if cancel_token is not None:
-            cancel_token.check_cancelled(PipelineStage.SEGMENT)
-        self._roma_device = self._runtime_state.roma_device
-        aligned, in_bounds, tone_status, merged_prior = _post_align_top(
-            enhance, base, aligned, in_bounds, metrics, opts, prior_copy, warped_top_prior
+        aligned, in_bounds, metrics, roma_ms, tone_status, merged_prior = self.prepare_alignment(
+            base, top_in, raw, opts, prior_copy, top_prior_copy, run_roma, cancel_token
         )
         raw_objs = sum(len(g) for g in raw)
         if align_only:

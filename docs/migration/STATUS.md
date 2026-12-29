@@ -2,6 +2,7 @@
 
 - **旧版对照仓库 (`$R`)**：`D:\manga-remake\manga-remake-rs`（分支 `master`，冻结基线 HEAD `9329b39caad6aff336a9d1757b655ce232e84f52`，保持只读不修改生产代码）
 - **独立 Python 仓库 (`$P`)**：`D:\manga-remake\manga-remake-py`（分支 `python-modular`，远端 `origin` 指向同一 GitHub 仓库 `https://github.com/KeeE-dor/manga-remake-ui.git`）
+- **本轮实际开发副本**：`D:\workspace\manga-remake-py`，分支 `python-modular`。P3 与 P4 仅在本地副本，原目录未更新。
 
 | 阶段 | 名称 | 状态 | 验收命令映射 | 交接单 | 备注 |
 |---|---|---|---|---|---|
@@ -11,7 +12,7 @@
 | P2.1 | P0/P2 首轮复审修复与基线重冻 | ☑ PASS | `python tools/verify.py --phase P0\|P2 --profile full` | `docs/migration/handoff/P2.1.md` | 提交 `0785620`；Rust 匹配探针、黑边+Lanczos3+CLS、强制 CPU、统一 RoMa 生命周期、88 组灰度、缺项退出码 2 |
 | P2.2 | 二次复审全项收口（CTD 真先验与全指标门禁） | ☑ PASS | `python tools/verify.py --phase P0\|P1\|P2 --profile full` | `docs/migration/handoff/P2.2.md` | Rust 原版 CTD `global∪local(1024,192)`、`PIL.BILINEAR`（`max_mae=0.20`, `min_iou=0.9928`）、4 组完整套件、19 区段全门禁、79 项单测含全指标反向故障注入、独立非冻结 P0 全通 |
 | P3 | 匹配引擎与人工配对 | ☑ PASS | `python tools/verify.py --phase P3 --profile fast\|full` | `docs/migration/handoff/P3.md` | 双模型 CPU / CUDA 各 9 对，人工状态与缓存测试通过 |
-| P4 | 对齐引擎与坐标系统 | ☐ | `python tools/verify.py --phase P4 --profile fast\|full` | — | 待注册 |
+| P4 | 对齐引擎与坐标系统 | ☑ PASS | `python tools/verify.py --phase P4 --profile fast\|full` | `docs/migration/handoff/P4.md` | 本地 50 项，40 组固定场与 4 对真实页，顶图、有效区、合并先验零差异 |
 | P5 | 蒙版、图像增强与合成 | ☐ | `python tools/verify.py --phase P5 --profile fast\|full` | — | 待注册 |
 | P6 | 工程、导出与纯 Python CLI | ☐ | `python tools/verify.py --phase P6 --profile fast\|full` | — | 待注册 |
 | P7 | Qt 主界面与配置 | ☐ | `python tools/verify.py --phase P7 --profile fast\|full` | — | 待注册 |
