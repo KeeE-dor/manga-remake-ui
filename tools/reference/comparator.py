@@ -394,7 +394,7 @@ def _check_frozen_rows(
     if not isinstance(ref_rows, list) or not isinstance(cur_rows, list) or not ref_rows or len(ref_rows) != len(cur_rows):
         return {"section": section, "diff_kind": "row_count_mismatch", "ref": len(ref_rows or []), "cand": len(cur_rows or [])}
     for i, (r_row, c_row) in enumerate(zip(ref_rows, cur_rows)):
-        for field in ("anon_id", "gpu_flag", "raw_objs", "top_objs", "route", "error_code"):
+        for field in ("anon_id", "mode", "in_bounds_pct", "base_shape", "top_shape", "pairing_source", "gpu_flag", "raw_objs", "top_objs", "route", "error_code"):
             if r_row.get(field) != c_row.get(field):
                 return {"section": section, "idx": i, "anon_id": r_row.get("anon_id"), "diff_kind": "field_mismatch", "field": field, "ref": r_row.get(field), "cand": c_row.get(field)}
         if c_row.get("error_code") is not None:
@@ -496,6 +496,10 @@ def compare_against_frozen_baseline(
     cur_cal = cur_real.get("cold_warm_calibration", {})
     cal_max = cur_cal.get("text_only_mask_diff_max_px")
 
+    if "per_page" in ref_real.get("python_vs_rust_ctd", {}):
+        diff = _check_ctd_details(cur_real)
+        if diff:
+            return {"passed": False, "checked_sections": checked, "first_diff": diff}
     checks_to_run = [
         _check_metadata_and_devices(baseline, current),
         _check_frozen_core_sections(baseline, current, max_mask_diff_px),
@@ -520,3 +524,19 @@ def compare_against_frozen_baseline(
         if diff is not None:
             return {"passed": False, "checked_sections": checked, "first_diff": diff}
     return {"passed": True, "checked_sections": checked, "first_diff": None}
+
+
+def _check_ctd_details(real):
+    stats = real.get("python_vs_rust_ctd", {})
+    rows = stats.get("per_page") or []
+    failure = {"section": "python_vs_rust_ctd", "diff_kind": "incomplete_or_inconsistent_page_metrics"}
+    if not rows or [r.get("anon_id") for r in rows] != [p["anon_id"] for p in real["anon_pages"]]:
+        return failure
+    tiles = [r.get(key) or {} for r in rows for key in ("suite1_raw", "suite1_top", "suite2_raw", "suite2_top")]
+    for key, aggregate, op, limit in (("iou_128", "min_iou_128", min, 1),
+                                       ("mae_u8", "max_mae_u8", max, 255),
+                                       ("max_abs_diff_u8", "max_abs_diff_u8", max, 255)):
+        values = [t.get(key) for t in tiles]
+        if any(v is None or not 0 <= v <= limit for v in values) or op(values) != stats.get(aggregate):
+            return failure
+    return None

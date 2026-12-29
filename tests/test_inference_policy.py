@@ -14,6 +14,7 @@ from __future__ import annotations
 import io
 import struct
 from pathlib import Path
+import os
 from unittest.mock import patch
 
 import numpy as np
@@ -302,7 +303,7 @@ def test_roma_lifecycle_ownership_and_service_isolation() -> None:
 def test_p2_function_level_replay_covers_all_88_grayscale_cases() -> None:
     from tools.reference.p2_khl_diff import run_function_level_replay_diff
 
-    rs_root = Path(__file__).resolve().parents[2] / "manga-remake-rs"
+    rs_root = Path(os.environ.get("MANGA_RS_ROOT", Path(__file__).resolve().parents[2] / "manga-remake-rs"))
     report = run_function_level_replay_diff(rs_root)
     assert report["passed"] is True
     assert report["checked_cases"] == 110

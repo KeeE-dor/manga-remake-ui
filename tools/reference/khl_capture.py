@@ -19,6 +19,7 @@ from typing import Any, Iterator
 import cv2
 import numpy as np
 
+from manga_remake.inference.ctd import predict_prob_map as _ctd_predict_prob_rust_exact
 from tools.reference.comparator import blend_soft_alpha_exact, compare_masks
 from tools.reference.synthetic_gen import (
     COVERAGE_MODES,
@@ -321,144 +322,6 @@ def _run_khl_worker_once(
     }
 
 
-def _rust_round_half_away(x: float) -> int:
-    """Match Rust f32::round() for non-negative values."""
-    return int(math.floor(x + 0.5))
-
-
-def _ctd_predict_prob(session: Any, img_rgb: np.ndarray) -> np.ndarray:
-    """ComicTextDetector ONNX preprocessing matching Rust segment.rs (anti-aliased bilinear)."""
-    from PIL import Image
-
-    h, w = img_rgb.shape[:2]
-    side = 1024
-    scale = side / float(max(w, h))
-    rw = max(1, min(side, _rust_round_half_away(w * scale)))
-    rh = max(1, min(side, _rust_round_half_away(h * scale)))
-    if rw == w and rh == h:
-        resized = img_rgb
-    else:
-        resized = np.asarray(
-            Image.fromarray(img_rgb).resize((rw, rh), Image.Resampling.BILINEAR),
-            dtype=np.uint8,
-        )
-    buf = np.zeros((1, 3, side, side), dtype=np.float32)
-    buf[0, :, :rh, :rw] = np.transpose(resized.astype(np.float32) / 255.0, (2, 0, 1))
-    inp_name = session.get_inputs()[0].name
-    seg = session.run(["seg"], {inp_name: buf})[0]
-    prob = np.clip(seg[0, 0, :rh, :rw], 0.0, 1.0)
-    mask = np.clip(np.floor(prob * 255.0 + 0.5), 0.0, 255.0).astype(np.uint8)
-    if rw == w and rh == h:
-        return mask
-    return np.asarray(
-        Image.fromarray(mask, mode="L").resize((w, h), Image.Resampling.BILINEAR),
-        dtype=np.uint8,
-    )
-
-
-def _ctd_tiled_inference_prob(
-    session: Any,
-    img_rgb: np.ndarray,
-    tile_size: int = 1024,
-    tile_overlap: int = 192,
-) -> np.ndarray:
-    """Tiled CTD inference strictly matching Rust segment.rs:211-333."""
-    h, w = img_rgb.shape[:2]
-    if w == 0 or h == 0:
-        return np.zeros((h, w), dtype=np.uint8)
-    tile_w = min(max(tile_size, 64), w)
-    tile_h = min(max(tile_size, 64), h)
-    overlap = min(tile_overlap, tile_w // 2, tile_h // 2)
-    stride_x = max(1, tile_w - overlap)
-    stride_y = max(1, tile_h - overlap)
-
-    xs: list[int] = []
-    x = 0
-    while True:
-        start = max(0, w - tile_w) if x + tile_w >= w else x
-        if not xs or xs[-1] != start:
-            xs.append(start)
-        if start + tile_w >= w:
-            break
-        x += stride_x
-
-    ys: list[int] = []
-    y = 0
-    while True:
-        start = max(0, h - tile_h) if y + tile_h >= h else y
-        if not ys or ys[-1] != start:
-            ys.append(start)
-        if start + tile_h >= h:
-            break
-        y += stride_y
-
-    accum_val = np.zeros((h, w), dtype=np.float32)
-    accum_weight = np.zeros((h, w), dtype=np.float32)
-    for ty in ys:
-        for tx in xs:
-            cw = min(tile_w, w - tx)
-            ch = min(tile_h, h - ty)
-            tile = img_rgb[ty:ty + ch, tx:tx + cw]
-            pred = _ctd_predict_prob(session, tile).astype(np.float32)
-            has_left = tx > 0
-            has_right = tx + cw < w
-            has_top = ty > 0
-            has_bottom = ty + ch < h
-            if cw > 1 and overlap > 0:
-                px = np.arange(cw, dtype=np.float32)
-                left_w = np.minimum((px + 1.0) / float(overlap), 1.0) if has_left else np.ones(cw, dtype=np.float32)
-                right_w = np.minimum((float(cw - 1) - px + 1.0) / float(overlap), 1.0) if has_right else np.ones(cw, dtype=np.float32)
-                wx_lut = np.minimum(left_w, right_w)
-            else:
-                wx_lut = np.ones(cw, dtype=np.float32)
-            if ch > 1 and overlap > 0:
-                py = np.arange(ch, dtype=np.float32)
-                top_w = np.minimum((py + 1.0) / float(overlap), 1.0) if has_top else np.ones(ch, dtype=np.float32)
-                bot_w = np.minimum((float(ch - 1) - py + 1.0) / float(overlap), 1.0) if has_bottom else np.ones(ch, dtype=np.float32)
-                wy_lut = np.minimum(top_w, bot_w)
-            else:
-                wy_lut = np.ones(ch, dtype=np.float32)
-            weight = np.maximum(wy_lut[:, None] * wx_lut[None, :], 1e-3).astype(np.float32)
-            accum_val[ty:ty + ch, tx:tx + cw] += pred * weight
-            accum_weight[ty:ty + ch, tx:tx + cw] += weight
-
-    out = np.zeros((h, w), dtype=np.uint8)
-    valid = accum_weight > 0.0
-    out[valid] = np.clip(np.floor(accum_val[valid] / accum_weight[valid] + 0.5), 0.0, 255.0).astype(np.uint8)
-    return out
-
-
-def _ctd_predict_prob_rust_exact(
-    session: Any,
-    img_rgb: np.ndarray,
-    *,
-    tiled_inference: bool = True,
-    tile_size: int = 1024,
-    tile_overlap: int = 192,
-) -> np.ndarray:
-    """Faithfully replicate Rust ComicTextDetectorOnnx::predict_prob_map."""
-    h, w = img_rgb.shape[:2]
-    if max(h, w) > 1024:
-        global_map = _ctd_predict_prob(session, img_rgb)
-        local_map = _ctd_tiled_inference_prob(session, img_rgb, tile_size=1024, tile_overlap=192)
-        return np.maximum(global_map, local_map)
-    if tiled_inference:
-        return _ctd_tiled_inference_prob(session, img_rgb, tile_size=tile_size, tile_overlap=tile_overlap)
-    return _ctd_predict_prob(session, img_rgb)
-
-
-def _ctd_predict_prob_tiled(
-    session: Any,
-    img_rgb: np.ndarray,
-    tile_size: int = 1024,
-    tile_overlap: int = 192,
-) -> np.ndarray:
-    """Backward-compatible wrapper around exact Rust CTD predictor."""
-    return _ctd_predict_prob_rust_exact(
-        session, img_rgb, tiled_inference=True, tile_size=tile_size, tile_overlap=tile_overlap
-    )
-
-
 def _sha256_file_hex(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -629,19 +492,19 @@ def _count_threshold_and_review_crossings(
     py_sim: np.ndarray,
     rs_matrix: list[list[float | None]],
     threshold: float,
-    review_gap: float = 0.05,
+    review_gap: float = 0.03,
 ) -> tuple[int, int]:
     rs_arr = np.array([[0.0 if v is None else float(v) for v in row] for row in rs_matrix], dtype=np.float32)
     if py_sim.size == 0 or rs_arr.size == 0 or py_sim.shape != rs_arr.shape:
-        return 0, 0
-    th_cross = 0
+        raise ValueError("empty or mismatched similarity matrices")
+    if not np.isfinite(py_sim).all() or not np.isfinite(rs_arr).all():
+        raise ValueError("non-finite similarity matrix")
+    th_cross = int(np.count_nonzero((py_sim >= threshold) != (rs_arr >= threshold)))
     gap_cross = 0
     n_cols = py_sim.shape[1]
     for i in range(py_sim.shape[0]):
         py_sorted = np.sort(py_sim[i])[::-1]
         rs_sorted = np.sort(rs_arr[i])[::-1]
-        if (float(py_sorted[0]) >= threshold) != (float(rs_sorted[0]) >= threshold):
-            th_cross += 1
         if n_cols >= 2:
             py_gap = float(py_sorted[0] - py_sorted[1])
             rs_gap = float(rs_sorted[0] - rs_sorted[1])

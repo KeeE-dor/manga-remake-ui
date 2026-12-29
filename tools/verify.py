@@ -9,6 +9,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import os
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -17,6 +18,7 @@ import sys
 from typing import Any, Callable
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -36,9 +38,9 @@ EXIT_ENV_MISSING = 2
 
 
 def _make_run_dir() -> tuple[str, Path]:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = PROJECT_ROOT / ".local" / "runs" / f"verify_{stamp}"
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=False)
     return stamp, run_dir
 
 
@@ -322,6 +324,7 @@ def _run_p2_fast(rs_root: Path, run_dir: Path) -> tuple[int, dict[str, Any]]:
             "tests/test_inference_manifest.py",
             "tests/test_inference_policy.py",
             "tests/test_inference_faults.py",
+            "tests/test_migration_guards.py",
         )
     )
     replay_diff = (
@@ -390,7 +393,7 @@ def _load_baseline_pair_fingerprints(baseline_path: Path) -> dict[str, tuple[str
             if tid and page and page.get("raw_sha256") and page.get("top_sha256"):
                 out[str(tid)] = (str(page["raw_sha256"]), str(page["top_sha256"]))
         return out
-    except Exception:
+    except (OSError, ValueError, TypeError, AttributeError):
         return {}
 
 
@@ -414,11 +417,7 @@ def _locate_required_pair(
         if stem_raw is not None or stem_top is not None:
             return {"status": "fingerprint_mismatch", "target_id": target_id, "pair": None, "fingerprint_verified": False}
         return None
-    raw_match = next((p for p in raw_imgs if p.stem == target_id), None)
-    top_match = next((p for p in top_imgs if p.stem == target_id), None)
-    if raw_match is None or top_match is None:
-        return None
-    return raw_match, top_match
+    return None
 
 
 def _run_p2_real_dual_prior_diff(
@@ -516,6 +515,11 @@ def _run_p2_full(rs_root: Path, run_dir: Path, raw_dir: Path, top_dir: Path) -> 
     raw_imgs = _scan_dir_images(raw_dir)
     top_imgs = _scan_dir_images(top_dir)
     expected_fps = _load_baseline_pair_fingerprints(PROJECT_ROOT / "docs" / "migration" / "baseline.json")
+    if not {"005", "006"} <= expected_fps.keys():
+        report["khl1_diff_real_in_memory"] = {"available": False, "reason": "missing_baseline_fingerprints"}
+        report["exit_code"] = EXIT_ENV_MISSING
+        _write_outputs(run_dir, report)
+        return EXIT_ENV_MISSING, report
     p005 = _locate_required_pair(raw_imgs, top_imgs, "005", expected_fingerprints=expected_fps)
     p006 = _locate_required_pair(raw_imgs, top_imgs, "006", expected_fingerprints=expected_fps)
     mismatches = [
@@ -565,7 +569,7 @@ def _run_p2_full(rs_root: Path, run_dir: Path, raw_dir: Path, top_dir: Path) -> 
         and bool(onnx_smoke.get("passed"))
         and bool(diff_synth_text.get("passed"))
         and bool(diff_synth_plain.get("passed"))
-        and bool(real_diff.get("passed"))
+        and fp_verified and real_diff.get("passed") is True
     )
     report["exit_code"] = EXIT_PASS if ok else EXIT_FAIL
     _write_outputs(run_dir, report)
@@ -608,7 +612,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Manga Remake 2.0 unified verifier")
     parser.add_argument("--phase", required=True, choices=sorted(PHASE_HANDLERS.keys()))
     parser.add_argument("--profile", required=True, choices=("fast", "full"))
-    parser.add_argument("--rs-root", default=str(PROJECT_ROOT.parent / "manga-remake-rs"))
+    parser.add_argument("--rs-root", default=os.environ.get("MANGA_RS_ROOT", str(PROJECT_ROOT.parent / "manga-remake-rs")))
     parser.add_argument("--raw-dir", default=None)
     parser.add_argument("--top-dir", default=None)
     parser.add_argument("--freeze-baseline", action="store_true")
@@ -618,6 +622,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    os.environ["MANGA_RS_ROOT"] = str(Path(args.rs_root).resolve())
     run_id, run_dir = _make_run_dir()
     code, report = PHASE_HANDLERS[args.phase](args, run_dir)
     print(f"[verify] run={run_id} phase={args.phase} profile={args.profile} exit={code} tests={report.get('executed_test_count', 0)}")

@@ -282,6 +282,21 @@ _ROMA = None
 _ROMA_DEVICE = 'cpu'
 
 
+from functools import wraps
+from threading import RLock
+
+_roma_lock = RLock()
+
+
+def serialized_roma(fn):
+    """RoMa allocates tensors on a module-wide device, even for separate models."""
+    @wraps(fn)
+    def call(*args, **kwargs):
+        with _roma_lock:
+            return fn(*args, **kwargs)
+    return call
+
+
 def _set_roma_device(target_device):
     """同步 romav2 子模块中的全局 `device` 引用，确保设备迁移后张量分配位置一致。"""
     dev = torch.device(target_device)
@@ -290,6 +305,7 @@ def _set_roma_device(target_device):
             mod.device = dev
 
 
+@serialized_roma
 def create_roma_instance(root, *, target_device=None, allow_cpu_fallback=True):
     """懒加载全局单例 RoMaV2；劫持 torch.hub 以完全离线地从本地仓库加载 DINOv3 与权重。"""
     global _ROMA, _ROMA_DEVICE

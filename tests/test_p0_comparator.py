@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import struct
 import subprocess
 import sys
@@ -39,7 +40,7 @@ from tools.reference.synthetic_gen import (
     build_synthetic_scenarios,
 )
 
-RS_ROOT = PROJECT_ROOT.parent / "manga-remake-rs"
+RS_ROOT = Path(os.environ.get("MANGA_RS_ROOT", PROJECT_ROOT.parent / "manga-remake-rs"))
 
 
 def test_eleven_synthetic_scenarios_present():

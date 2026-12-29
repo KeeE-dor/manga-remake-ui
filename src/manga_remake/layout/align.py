@@ -563,28 +563,23 @@ def _resize_prior_fallback(top_prior, w, h):
     return cv2.resize(top_prior, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
+@runtime.serialized_roma
 def _invoke_roma_on_device(model, base, top, root, dev, roma_loader=None, *, runtime_state=None):
     if model is None:
         model = roma_loader(root) if roma_loader is not None else runtime.load_roma(root)
-    if runtime_state is not None:
-        changed = runtime_state.roma_device != dev
-        if changed or (roma_loader is not None and hasattr(model, 'to')):
-            model.to(dev)
-        if changed:
-            runtime_state.roma_device = dev
-            runtime._set_roma_device(dev)
-    elif roma_loader is not None and hasattr(model, 'to'):
+    if hasattr(model, "to") and (roma_loader is not None or runtime._ROMA_DEVICE != dev):
         model.to(dev)
-    elif runtime_state is None and runtime._ROMA_DEVICE != dev:
-        model.to(dev)
-        runtime._ROMA_DEVICE = dev
     if runtime_state is None:
-        runtime._set_roma_device(dev)
+        runtime._ROMA_DEVICE = dev
+    else:
+        runtime_state.roma_device = dev
+    runtime._set_roma_device(dev)
     ctx = torch.autocast('cuda', dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()) if dev == 'cuda' else contextlib.nullcontext()
     with ctx:
         return model, model.match(base.copy(), top.copy())
 
 
+@runtime.serialized_roma
 def _offload_roma_to_cpu(model, *, runtime_state=None):
     if model is not None:
         model.to('cpu')

@@ -114,7 +114,7 @@ def preprocess_ctd_1024_rgb(
 
     Returns `(tensor_nchw_f32, meta)` where each meta item is `(orig_h, orig_w, resized_h, resized_w)`.
     """
-    import cv2
+    from PIL import Image
 
     batch = _as_rgb_batch(images)
     out = np.zeros((len(batch), 3, target_size, target_size), dtype=np.float32)
@@ -124,10 +124,9 @@ def preprocess_ctd_1024_rgb(
             raise ValueError(f"expected RGB HWC image, got shape={rgb.shape}")
         h, w = rgb.shape[:2]
         scale = min(target_size / max(1, w), target_size / max(1, h))
-        nw = max(1, min(target_size, int(round(w * scale))))
-        nh = max(1, min(target_size, int(round(h * scale))))
-        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
-        resized = cv2.resize(rgb, (nw, nh), interpolation=interp)
+        nw = max(1, min(target_size, math.floor(w * scale + 0.5)))
+        nh = max(1, min(target_size, math.floor(h * scale + 0.5)))
+        resized = np.asarray(Image.fromarray(rgb).resize((nw, nh), Image.Resampling.BILINEAR))
         out[idx, :, :nh, :nw] = np.transpose(resized.astype(np.float32) / 255.0, (2, 0, 1))
         meta.append((h, w, nh, nw))
     return out, meta
