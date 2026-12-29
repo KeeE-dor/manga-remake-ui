@@ -135,6 +135,10 @@ def main(root, models, scale):
             result["event_ticks"] = walk(w,root)
             assert result["event_ticks"] > 2
             result["exports"] = [export_check(w,root,i,m) for i,m in enumerate(("text","bubble"))]
+            if os.environ.get("MANGA_CHECK_EDITOR")=="1":
+                from tools.reference.editor_checks import check
+                result["editor"] = check(w,root,wait,accept)
+                w.controls.fields["mask","mask_coverage"].setCurrentIndex(1)
             w.controls.desktop["language"].setCurrentIndex(1)
             w.save()
             wait(w)
@@ -151,7 +155,7 @@ def main(root, models, scale):
     (root/f"desktop_{scale}.json").write_text(json.dumps(result),encoding="utf8")
 
 
-def verify_desktop(run,models):
+def verify_desktop(run,models,editor=False):
     evidence = dict(cli=integration(run, models), desktop=[])
     for folder in ("base","translation"):
         Image.new("RGB",(400,510),"white").save(run/folder/"002.png")
@@ -160,7 +164,7 @@ def verify_desktop(run,models):
     for scale in ("1","1.5","2"):
         start = time.monotonic()
         project = Path(__file__).resolve().parents[2]
-        env = dict(os.environ, QT_SCALE_FACTOR=str(float(scale)/baseline), PYTHONPATH=os.pathsep.join(map(str,[project/"src",project])))
+        env = dict(os.environ, MANGA_CHECK_EDITOR=str(int(editor)), QT_SCALE_FACTOR=str(float(scale)/baseline), PYTHONPATH=os.pathsep.join(map(str,[project/"src",project])))
         proc = subprocess.run([sys.executable,"-m","tools.reference.desktop_checks",str(run),str(models),scale],
                               env=env,cwd=run,capture_output=True,timeout=480,encoding="utf8",errors="replace")
         if proc.returncode:

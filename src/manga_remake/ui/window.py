@@ -1,19 +1,23 @@
 """Manga Remake · desktop workbench."""
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 import sys
 from time import monotonic
 
 from PyQt6.QtCore import Qt, QSortFilterProxyModel, QTimer, QSize
-from PyQt6.QtGui import QKeySequence, QPixmap, QShortcut
+from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                              QLineEdit, QPushButton, QLabel, QTableView, QFileDialog, QHeaderView,
                              QAbstractItemView, QScrollArea, QStackedWidget, QMessageBox, QCheckBox,
                              QSplitter, QDockWidget, QListView)
-from ..application.batch import preflight, execute
+from ..application.batch import preflight
+from ..application.flow import Flow
+from ..editor import Document
+from ..domain.types import PageLayers
+from .editor import Editor, read_document
 from ..application.workflow import save_state, match_state
 from ..domain.errors import EngineError
-from ..storage.files import settings, open_project, log
+from ..storage.files import settings, log
 from .model import Pairs, Tasks, Preferences
 from .controls import Controls, combo, read
 from .table import Candidates, Table, qimage
@@ -53,11 +57,15 @@ class Folder(QLineEdit):
             event.acceptProposedAction()
 
 
-class Window(QMainWindow):
+class Window(Editor,QMainWindow):
     def __init__(self, path, models=None):
         super().__init__()
         self.prefs = Preferences(path)
         self.tasks = Tasks(models)
+        self.queue = deque()
+        self.retry_pages = ()
+        self.seq = 0
+        self.flow = Flow()
         self.pairs = Pairs()
         self.last = self.frame = self.result = None
         self.identity = self.preview_key = None
@@ -126,7 +134,7 @@ class Window(QMainWindow):
         self.info.setMaximumHeight(90)
         self.stop = button(tr("取消","Cancel"),self.tasks.cancel)
         self.stop.setEnabled(False)
-        row(outer,self.info,button(tr("详情","Details"),self.details),self.stop)
+        row(outer,self.info,button(tr("暂停 / 继续","Pause / Resume"),self.pause),button(tr("详情","Details"),self.details),self.stop)
 
     def home(self):
         tr = self.trx
@@ -149,6 +157,11 @@ class Window(QMainWindow):
         self.match_btn = button(tr("开始配对","Match"), self.match, True)
         row(box,self.strategy,self.split,self.match_btn,self.find)
         self.grid(box)
+        self.recalc = combo([("重新对齐","align.geometry"),("重生成蒙版","mask.coverage"),
+                             ("重新合成","blend.soft_alpha")],"mask.coverage")
+        row(box,self.recalc,button(tr("重算","Recompute"),lambda:self.preview(read(self.recalc))),
+            button(tr("重试失败页","Retry failed"),self.retry),
+            button(tr("清缓存","Clear cache"),self.clear_cache))
         self.drawer()
         row(box,button(tr("候选与换配","Candidates"),self.show_choices),
             button(tr("锁定","Pin"),lambda:self.choose("lock")),
@@ -175,7 +188,7 @@ class Window(QMainWindow):
         self.table.setSortingEnabled(True)
         self.table.sortByColumn(-1, Qt.SortOrder.AscendingOrder)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.verticalHeader().setDefaultSectionSize(round(78*self.zoom))
         self.table.setIconSize(QSize(68,68))
         self.table.setShowGrid(False)
@@ -195,22 +208,6 @@ class Window(QMainWindow):
         index = self.current()
         if self.identity and (index < 0 or self.pairs.rows[index].raw.page_id != self.identity):
             self.clear_preview()
-
-    def editor(self):
-        ed = QWidget()
-        box = QVBoxLayout(ed)
-        self.canvas = QLabel()
-        self.canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.canvas.setMinimumSize(260,220)
-        self.canvas.setScaledContents(False)
-        self.canvas.setSizePolicy(self.canvas.sizePolicy().Policy.Ignored,self.canvas.sizePolicy().Policy.Ignored)
-        self.title = QLabel(self.trx("选择配对页预览，或打开工程","Preview a pair or open a project"))
-        box.addWidget(self.title)
-        box.addWidget(self.canvas,1)
-        row(box,button("‹",lambda:self.step(-1)),button("›",lambda:self.step(1)),
-            button(self.trx("重新预览","Refresh"),self.preview),
-            button(self.trx("导出选中页","Export selected"),self.export,True))
-        self.stack.addWidget(scroll(ed))
 
     def configure(self, cfg, ui):
         panel = QWidget()
@@ -257,9 +254,23 @@ class Window(QMainWindow):
         if path:
             field.setText(path)
 
+    def pause(self):
+        if self.tasks.current and self.tasks.current[0]=="export":
+            self.flow.toggle()
+
+    def clear_cache(self):
+        def clear(w,*args):
+            from ..pipeline.cache import BoundedMemoryCache
+            w.close()
+            w.runner.cache = BoundedMemoryCache()
+            self.model.disk.clear()
+        self.submit("clear",clear,lambda _:self.model.reset_pages())
+
     def clear_preview(self):
+        self.seq += 1
+        self.stash()
         self.frame = self.identity = self.preview_key = None
-        self.canvas.clear()
+        self.canvas.attach(None)
         self.title.clear()
         self.inspecting = False
 
@@ -367,7 +378,10 @@ class Window(QMainWindow):
         self.say(f"{self.state_text('failed')} · {exc}")
 
     def tick(self):
+        self.saves.poll(self.say)
         if not self.tasks.current:
+            if self.queue:
+                self.start_next()
             return
         name, future, token, done, start = self.tasks.current
         elapsed = monotonic()-start
@@ -377,7 +391,10 @@ class Window(QMainWindow):
             if work and work.layout:
                 device = work.layout.actual_device or device
             state = self.state_text("cancelled") if token.is_cancelled() else self.tasks.progress
-            self.say(f"{state}  ·  {device}  ·  {elapsed:.1f} s")
+            details = self.flow.timing if name=="export" else ""
+            if name=="export" and self.flow.paused.is_set():
+                state = "暂停 / Paused"
+            self.say(f"{state} · {device} · {elapsed:.1f} s · {details} · FIFO {len(self.queue)}")
             return
         self.tasks.current = None
         self.stop.setEnabled(False)
@@ -443,7 +460,7 @@ class Window(QMainWindow):
             self.table.selectRow(dest)
             self.preview()
 
-    def preview(self):
+    def preview(self,stage=None):
         i = self.current()
         if i < 0:
             return self.say(self.trx("请先选择一页","Select a page"))
@@ -457,18 +474,27 @@ class Window(QMainWindow):
         self.stack.setCurrentIndex(1)
         if not pair.top or pair.decision.excluded:
             return self.say(self.state_text("excluded" if pair.decision.excluded else "unmatched"))
+        seq = self.seq
         def render(w,t,n,u,p):
-            out = w.render(pair,t)
+            w.runner.recompute = stage
+            try:
+                out = w.render(pair,t)
+            finally:
+                w.runner.recompute = None
             image = qimage(out.layers.flattened),out.status.value,sorted({r.device for r in out.reports})
-            return self.preview_signature(pair, w.runner.config), image
+            return self.preview_signature(pair, w.runner.config), image, out.layers
         def show(result):
-            key, image = result
+            key, image, layers = result
+            if seq!=self.seq:
+                return
             index = self.current()
             if self.identity != pair.raw.page_id or index < 0 or key != self.preview_signature(
                     self.pairs.rows[index], self.values()[0]):
                 self.clear_preview()
                 return self.say(self.trx("页面或设置已改变，请重新预览","Preview changed · refresh"))
             self.preview_key = key
+            if isinstance(layers,PageLayers):
+                self.canvas.attach(Document(layers,pair.raw,pair.top))
             self.display(image)
         self.submit("preview",render,show)
 
@@ -478,10 +504,7 @@ class Window(QMainWindow):
         self.say(f"{self.message}  ·  {self.state_text(state)}  ·  {', '.join(devices)}")
 
     def draw(self):
-        if self.frame is not None:
-            pix = QPixmap.fromImage(self.frame)
-            self.canvas.setPixmap(pix.scaled(self.canvas.size(),Qt.AspectRatioMode.KeepAspectRatio,
-                                              Qt.TransformationMode.SmoothTransformation))
+        self.canvas.update()
 
     def resizeEvent(self,event):
         super().resizeEvent(event)
@@ -494,10 +517,13 @@ class Window(QMainWindow):
 
     def reopen(self,path):
         def load(*args):
-            metadata, layers = open_project(path)
-            return metadata, (qimage(layers.flattened),"completed",["MRP"])
+            doc = read_document(path)
+            return doc, (qimage(doc.composite),"completed",["MRP"])
         def show(loaded):
-            metadata, result = loaded
+            doc, result = loaded
+            self.clear_preview()
+            self.canvas.attach(doc)
+            metadata = doc.meta
             self.stack.setCurrentIndex(1)
             self.title.setText(path.name)
             self.identity = self.preview_key = None
@@ -510,15 +536,34 @@ class Window(QMainWindow):
     def counts(self,states):
         return "    ".join(f"{self.state_text(k)}  {v}" for k,v in Counter(states).items())
 
-    def export(self,all_pages=False):
-        if self.tasks.current:
-            return
+    def retry(self):
+        if self.retry_pages and not self.tasks.current:
+            self.export(retry=self.retry_pages)
+
+    def start_next(self):
+        pairs,paths,cfg,edits,guard = self.queue.popleft()
+        try:
+            if self.values()[0]!=cfg or any(pair not in self.pairs.rows for pair in pairs):
+                return self.say("配对或设置已改变，请重新导出")
+        except Exception as exc:
+            return self.fail(exc)
+        def plan(w,t,n,u,p):
+            return preflight(w,pairs,p[2],token=t,edits=edits),p[2],w.runner.config
+        def ready(planned):
+            if guard and not guard():
+                return self.say("页面已变化，请重新导出 / Page changed")
+            self.confirm(planned)
+        self.submit("preflight",plan,ready)
+
+    def export(self,all_pages=False,retry=None):
         if self.stack.currentIndex()==1 and self.inspecting:
-            return self.say(self.trx("当前工程只读，请返回重嵌选择配对页","Read only · select a pair in Match"))
+            return self.save_as()
         i = self.current()
         if not self.paths[2].text().strip() or not self.pairs.rows or (not all_pages and i<0):
             return self.say(self.trx("请选择页面与输出目录","Select pages and an output folder"))
-        pairs = tuple(self.pairs.rows) if all_pages else (self.pairs.rows[i],)
+        selected = sorted(self.proxy.mapToSource(idx).row() for idx in self.table.selectionModel().selectedRows())
+        pairs = tuple(self.pairs.rows) if all_pages else tuple(self.pairs.rows[k] for k in selected or [i])
+        pairs = retry or pairs
         if not all_pages and self.stack.currentIndex() == 1:
             try:
                 valid = self.preview_key == self.preview_signature(pairs[0], self.values()[0])
@@ -527,14 +572,28 @@ class Window(QMainWindow):
             if not valid:
                 self.clear_preview()
                 return self.say(self.trx("页面或设置已改变，请重新预览","Preview changed · refresh"))
-        def plan(w,t,n,u,p):
-            return preflight(w,pairs,p[2],token=t), p[2], w.runner.config
-        def confirmed(planned):
-            index = self.current()
-            if not all_pages and (index < 0 or self.pairs.rows[index] != pairs[0]):
-                return self.say(self.trx("选中页已变化，请重新导出","Selection changed · retry"))
-            self.confirm(planned)
-        self.submit("preflight",plan,confirmed)
+        try:
+            cfg,_,paths = self.values()
+        except Exception as exc:
+            return self.fail(exc)
+        doc = self.canvas.doc
+        edits = {}
+        if doc and not self.inspecting and doc.raw.page_id in {pair.raw.page_id for pair in pairs}:
+            doc.finish()
+            if doc.version:
+                self.stash()
+                edits[doc.raw.page_id] = doc.freeze()
+        version = doc.version if doc else None
+        def valid():
+            if doc and doc.version!=version:
+                return False
+            return (all_pages or retry or len(pairs)>1 or self.current()>=0 and self.pairs.rows[self.current()]==pairs[0])
+        busy = bool(self.tasks.current or self.queue)
+        if len(self.queue)>=32:
+            return self.say("队列已满 / Queue full")
+        self.queue.append((pairs,paths,cfg,edits,valid if not busy else None))
+        if not busy:
+            self.start_next()
 
     def confirm(self,planned):
         jobs,root,cfg = planned
@@ -545,17 +604,22 @@ class Window(QMainWindow):
         policy = self.decide(summary,jobs,cfg)
         if not policy:
             return
+        self.flow = Flow()
         def run(w,t,n,u,p):
             if p[2] != root or w.runner.config != cfg:
                 raise ValueError("配置变化，请重新预检 / Settings changed")
             current = jobs
             if policy == "version":
-                current = preflight(w,[j.pair for j in jobs],root,policy=policy,token=t)
+                edits = {j.pair.raw.page_id:j.edited for j in jobs if j.edited}
+                current = preflight(w,[j.pair for j in jobs],root,policy=policy,token=t,edits=edits)
             elif policy == "overwrite":
                 for job in current:
                     if job.status=="conflict":
                         job.status="ready"
-            return execute(w,current,policy=policy,token=t,progress=n)
+            result = self.flow.run(w,current,policy,t,n)
+            self.retry_pages = tuple(job.pair for job,r in zip(current,result["rows"])
+                                     if r["status"] in ("failed","cancelled","conflict"))
+            return result
         self.submit("export",run,self.finished)
 
     def decide(self,summary,jobs,cfg):
@@ -593,6 +657,9 @@ class Window(QMainWindow):
         self.say(summary)
 
     def closeEvent(self,event):
+        if not self.leave():
+            event.ignore()
+            return
         self.timer.stop()
         self.model.clock.stop()
         self.tasks.close()

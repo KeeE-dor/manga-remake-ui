@@ -26,6 +26,9 @@ class Job:
     previous: dict = field(default_factory=dict)
     done: dict = field(default_factory=dict)
     detail: str = ""
+    edited: object = None
+    renderer: object = None
+    writer: object = None
 
 
 def _paths(pair, root, cfg, action, suffix):
@@ -126,7 +129,7 @@ def _probe(directory):
     temp.unlink()
 
 
-def preflight(work, pairs, root, action="render", policy="fail", token=None):
+def preflight(work, pairs, root, action="render", policy="fail", token=None, edits=None):
     root = Path(root).resolve()
     if policy not in ("fail", "skip", "version", "overwrite") or action not in ("copy", "reverse", "render"):
         raise ValueError("Unknown operation or conflict policy")
@@ -152,6 +155,12 @@ def preflight(work, pairs, root, action="render", policy="fail", token=None):
             version += 1
             paths = _paths(pair, root, cfg, action, f"_v{version}")
         job = Job(pair, paths, key=_key(pair, signature))
+        job.edited = (edits or {}).get(pair.raw.page_id)
+        if job.edited is not None:
+            stamp = sha256(job.edited.mask).hexdigest()+sha256(job.edited.top).hexdigest()
+            job.key = sha256((job.key+stamp).encode()).hexdigest()
+            if "manifest.json" in paths and "mask.png" not in paths:
+                paths["mask.png"] = paths["manifest.json"].with_name("mask.png")
         for path in paths.values():
             _safe(root, path, inputs)
             if path in used:
@@ -225,12 +234,16 @@ def _run(work, job, token, action, progress):
                 raise FileExistsError(f"导出文件已变动，请重新预检 {path.name}")
         return dict(status="reused")
     outcome = None
-    if action == "render" and len(job.done) < len(job.paths)-1:
+    if action == "render" and job.edited is None and len(job.done) < len(job.paths)-1:
         progress("render")
-        outcome = work.render(job.pair, token)
+        outcome = (job.renderer or work.render)(job.pair, token)
     progress("export")
-    artifacts = _artifacts(job, outcome.layers if outcome else None, work.runner.config, action)
-    commit(job, () if len(job.done) == len(job.paths)-1 else artifacts, token)
+    artifacts = _artifacts(job, outcome.layers if outcome else job.edited, work.runner.config, action)
+    args = (job, () if len(job.done) == len(job.paths)-1 else artifacts, token)
+    if job.writer:
+        job.writer.submit(commit,*args).result()
+    else:
+        commit(*args)
     if not outcome:
         return dict(status="completed")
     return dict(status=outcome.status.value, warnings=outcome.warnings,

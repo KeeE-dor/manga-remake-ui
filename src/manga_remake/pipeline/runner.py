@@ -118,6 +118,7 @@ class SerialPipelineRunner:
         self.cache: CacheBackend = cache if cache is not None else BoundedMemoryCache()
         self.simulated = simulated
         self.progress = None
+        self.recompute = None
 
     def run_batch_match(
         self,
@@ -212,14 +213,16 @@ class SerialPipelineRunner:
         try:
             token.check_cancelled(PipelineStage.ALIGN, page_id=page_id)
             input_fps = _page_input_fingerprints(page_ref, decision, matched_ref, state, ctx)
+            refresh = False
             for spec in graph.ordered_specs:
+                refresh |= spec.stage_id == self.recompute
                 token.check_cancelled(spec.pipeline_stage, page_id=page_id)
                 if not spec.enabled:
                     continue
                 if self.progress:
                     self.progress(spec.stage_id)
                 outputs, report, key_digest = self._run_stage(
-                    graph, spec, state, page_ref, input_fps, ctx, tuple(upstream_digests)
+                    graph, spec, state, page_ref, input_fps, ctx, tuple(upstream_digests), refresh
                 )
                 state.update(outputs)
                 reports.append(report)
@@ -268,11 +271,12 @@ class SerialPipelineRunner:
         input_fingerprints: tuple[str, ...],
         ctx: StageContext,
         upstream_keys: tuple[str, ...],
+        refresh=False,
     ) -> tuple[dict[str, Any], StageReport, str]:
         stage = graph.stages[spec.stage_id]
         key = self._stage_key(stage, page_ref, input_fingerprints, upstream_keys)
         key_digest = key.digest()
-        cached = ctx.cache.get(key)
+        cached = None if refresh else ctx.cache.get(key)
         if cached is not None:
             outputs, report = cached
             ctx.cache_hits += 1

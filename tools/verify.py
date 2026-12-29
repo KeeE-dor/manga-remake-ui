@@ -658,8 +658,10 @@ def _run_application_phase(args, run_dir):
     try:
         targets = ("tests/test_storage.py", "tests/test_page_reliability.py",
                    "tests/test_match.py", "tests/test_pipeline.py")
-        if args.phase == "P7":
+        if args.phase in ("P7","P8"):
             targets += ("tests/test_ui.py",)
+        if args.phase == "P8":
+            targets += ("tests/test_editor.py",)
         tests = _run_pytest_files(targets)
         report.update(tests=tests, executed_test_count=tests["executed"],
                       skips="skipped" in tests.get("summary_line", ""))
@@ -667,9 +669,9 @@ def _run_application_phase(args, run_dir):
             raise ValueError("Required tests failed or skipped")
         if args.profile == "full":
             models = Path(os.environ.get("MANGA_MODELS_DIR", Path(args.rs_root)/"models"))
-            if args.phase == "P7":
+            if args.phase in ("P7","P8"):
                 from tools.reference.desktop_checks import verify_desktop
-                report.update(verify_desktop(run_dir, models))
+                report.update(verify_desktop(run_dir, models, args.phase=="P8"))
             else:
                 from tools.reference.cli_checks import verify_storage
                 report.update(verify_storage(run_dir, PROJECT_ROOT, models))
@@ -695,6 +697,7 @@ PHASE_HANDLERS: dict[str, Callable[[argparse.Namespace, Path], tuple[int, dict[s
     "P5": _run_phase_p5,
     "P6": _run_application_phase,
     "P7": _run_application_phase,
+    "P8": _run_application_phase,
 }
 
 

@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from PyQt6.QtCore import QAbstractListModel, QAbstractTableModel, Qt, QTimer
 from PyQt6.QtGui import QImage, QPixmap
 
+from .cache import Thumbnails
 from ..engines.match import load_rgb
 from ..storage.files import log
 
@@ -24,6 +25,7 @@ class Table(QAbstractTableModel):
     def __init__(self, owner):
         super().__init__(owner)
         self.owner = owner
+        self.disk = Thumbnails(owner.prefs.path.parent/"cache")
         self.epoch = 0
         self.size = 68
         self.cache = OrderedDict()
@@ -97,7 +99,7 @@ class Table(QAbstractTableModel):
         if key not in self.pending:
             if len(self.pending) >= 30:
                 self.pending.pop(next(iter(self.pending))).cancel()
-            self.pending[key] = self.pool.submit(thumb,page,self.size)
+            self.pending[key] = self.pool.submit(self.disk.lookup,page,self.size,thumb)
 
 
 class Candidates(QAbstractListModel):

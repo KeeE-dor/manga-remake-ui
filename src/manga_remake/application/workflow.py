@@ -148,12 +148,16 @@ class Workspace:
     def render(self, pair, token=None):
         token = token or CancelToken()
         token.check_cancelled(PipelineStage.ALIGN)
+        inputs = dict(base_rgb=load_rgb(pair.raw), top_rgb=load_rgb(pair.top))
+        return self.render_inputs(pair,token,inputs)
+
+    def render_inputs(self,pair,token,inputs):
+        token.check_cancelled(PipelineStage.ALIGN)
         if self.graph is None:
             from ..engines.mask import build_page_graph
             from ..inference.layout_service import LayoutInferenceService
             self.layout = LayoutInferenceService(self.models, **self.options)
             self.graph = build_page_graph(self.sessions(), self.layout)
-        inputs = dict(base_rgb=load_rgb(pair.raw), top_rgb=load_rgb(pair.top))
         out = self.runner.run_page(self.graph, pair.raw, pair.decision, inputs,
                                    VersionGuard("render", 1, 0), token, matched_ref=pair.top)
         if out.error:
