@@ -110,8 +110,8 @@ def test_production_source_audit_passes_and_rejects_injected_faults(tmp_path):
     for tag, bad_code in (
         ("tools_import", "import tools.verify\n"),
         ("subprocess_import", "import subprocess\n"),
-        ("rs_literal", 'ROOT = "D:\\\\manga-remake\\\\manga-remake-rs"\n'),
-        ("conda_literal", 'PY = "D:\\\\Anaconda\\\\envs\\\\manga-env\\\\python.exe"\n'),
+        ("rs_literal", 'ROOT = "Z:/fixture/manga-remake-rs"\n'),
+        ("conda_literal", 'PY = "Z:\\\\Anaconda\\\\envs\\\\fixture\\\\python.exe"\n'),
         ("directml_literal", 'DLL = "DirectML.dll"\n'),
     ):
         fake = tmp_path / tag / "manga_remake"
@@ -328,3 +328,26 @@ def test_p9_gate_rejects_every_injected_report_failure(mutation):
 
     code, fails = evaluate_p9_report(rep, profile="full")
     assert code != 0 and fails, f"P9 gate failed to catch {mutation}"
+
+
+def test_launch_probe_cannot_report_ready_on_dll_failure(tmp_path, monkeypatch, capsys):
+    def broken():
+        raise ImportError("DLL load failed while importing _imaging")
+    monkeypatch.setattr(boot, "_probe_runtime", broken)
+    assert boot._check_launch(tmp_path) == 1
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert not data["ok"] and data["code"] == "runtime_load_failed"
+    assert "launch_failed" in captured.err and "_imaging" in data["detail"]
+
+
+def test_packaging_is_included_in_source_identity(tmp_path):
+    import subprocess
+    from tools.verify import _source_identity
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path/"packaging").mkdir()
+    path = tmp_path/"packaging"/"boot.py"
+    path.write_text("a = 1", encoding="utf8")
+    before = _source_identity(tmp_path)
+    path.write_text("a = 2", encoding="utf8")
+    assert before["source_sha256"] != _source_identity(tmp_path)["source_sha256"]

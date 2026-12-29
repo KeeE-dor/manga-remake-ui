@@ -1,4 +1,5 @@
 """Application services shared by the CLI and Qt."""
+import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -115,7 +116,10 @@ class Workspace:
         self.runner = SerialPipelineRunner(config)
         self.manager = self.layout = self.graph = None
         self.match_cache = BoundedMemoryCache(max_entries=4096)
-        self.options = dict(requested_device="auto" if config.resource.use_gpu_directml else "cpu",
+        force_cpu = os.environ.get("MANGA_LAYOUT_FORCE_CPU") == "1"
+        if force_cpu:
+            log("info", "workspace_forced_cpu")
+        self.options = dict(requested_device="auto" if config.resource.use_gpu_directml and not force_cpu else "cpu",
                             allow_cpu_fallback=config.resource.allow_cpu_fallback)
 
     def sessions(self):

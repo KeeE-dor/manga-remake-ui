@@ -63,7 +63,7 @@ class Window(Editor,QMainWindow):
         self.prefs = Preferences(path)
         self.tasks = Tasks(models)
         self.queue = deque()
-        self.retry_pages = ()
+        self.retry_batch = None
         self.seq = 0
         self.flow = Flow()
         self.pairs = Pairs()
@@ -542,8 +542,19 @@ class Window(Editor,QMainWindow):
         return "    ".join(f"{self.state_text(k)}  {v}" for k,v in Counter(states).items())
 
     def retry(self):
-        if self.retry_pages and not self.tasks.current:
-            self.export(retry=self.retry_pages)
+        if not self.retry_batch or self.tasks.current or self.queue:
+            return
+        pairs, cfg, edits = self.retry_batch
+        try:
+            current, _, paths = self.values()
+        except (EngineError, ValueError, RuntimeError) as exc:
+            return self.fail(exc)
+        if current != cfg or any(pair not in self.pairs.rows for pair in pairs):
+            return self.say(self.trx("配对或设置已改变，请恢复原配置或重新导出",
+                                     "Restore the original pairing and settings or export again"))
+        log("info", "batch_retry", pages=len(pairs), edited=len(edits))
+        self.queue.append((pairs, paths, cfg, edits, None))
+        self.start_next()
 
     def start_next(self):
         pairs,paths,cfg,edits,guard = self.queue.popleft()
@@ -560,16 +571,21 @@ class Window(Editor,QMainWindow):
             self.confirm(planned)
         self.submit("preflight",plan,ready)
 
-    def export(self,all_pages=False,retry=None):
+    def export(self,all_pages=False):
         if self.stack.currentIndex()==1 and self.inspecting:
             return self.save_as()
         i = self.current()
         if not self.paths[2].text().strip() or not self.pairs.rows or (not all_pages and i<0):
             return self.say(self.trx("请选择页面与输出目录","Select pages and an output folder"))
-        selected = sorted(self.proxy.mapToSource(idx).row() for idx in self.table.selectionModel().selectedRows())
-        pairs = tuple(self.pairs.rows) if all_pages else tuple(self.pairs.rows[k] for k in selected or [i])
-        pairs = retry or pairs
-        if not all_pages and self.stack.currentIndex() == 1:
+        editor = self.stack.currentIndex() == 1
+        if all_pages:
+            pairs = tuple(self.pairs.rows)
+        elif editor:
+            pairs = (self.pairs.rows[i],)
+        else:
+            selected = sorted(self.proxy.mapToSource(idx).row() for idx in self.table.selectionModel().selectedRows())
+            pairs = tuple(self.pairs.rows[k] for k in selected or [i])
+        if not all_pages and editor:
             try:
                 valid = self.preview_key == self.preview_signature(pairs[0], self.values()[0])
             except (ValueError, RuntimeError, EngineError) as exc:
@@ -592,7 +608,7 @@ class Window(Editor,QMainWindow):
         def valid():
             if doc and doc.version!=version:
                 return False
-            return (all_pages or retry or len(pairs)>1 or self.current()>=0 and self.pairs.rows[self.current()]==pairs[0])
+            return (all_pages or len(pairs)>1 or self.current()>=0 and self.pairs.rows[self.current()]==pairs[0])
         busy = bool(self.tasks.current or self.queue)
         if len(self.queue)>=32:
             return self.say("队列已满 / Queue full")
@@ -622,10 +638,15 @@ class Window(Editor,QMainWindow):
                     if job.status=="conflict":
                         job.status="ready"
             result = self.flow.run(w,current,policy,t,n)
-            self.retry_pages = tuple(job.pair for job,r in zip(current,result["rows"])
-                                     if r["status"] in ("failed","cancelled","conflict"))
-            return result
-        self.submit("export",run,self.finished)
+            return result, current
+        def complete(outcome):
+            result, current = outcome
+            failed = [job for job, row in zip(current, result["rows"], strict=True)
+                      if row["status"] in ("failed", "cancelled", "conflict")]
+            edits = {job.pair.raw.page_id: job.edited for job in failed if job.edited is not None}
+            self.retry_batch = (tuple(job.pair for job in failed), cfg, edits) if failed else None
+            self.finished(result)
+        self.submit("export",run,complete)
 
     def decide(self,summary,jobs,cfg):
         tr = self.trx

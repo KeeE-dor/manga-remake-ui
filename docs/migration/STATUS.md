@@ -1,7 +1,7 @@
 # Manga Remake 2.0 迁移总进度表
 
-- **旧版对照仓库 (`$R`)**：`D:\manga-remake\manga-remake-rs`（分支 `master`，冻结基线 HEAD `9329b39caad6aff336a9d1757b655ce232e84f52`，保持只读不修改生产代码）
-- **独立 Python 仓库 (`$P`)**：`D:\manga-remake\manga-remake-py`（分支 `python-modular`，远端 `origin` 指向同一 GitHub 仓库 `https://github.com/KeeE-dor/manga-remake-ui.git`）
+- **旧版对照仓库 (`$R`)**：由环境变量 `MANGA_RS_ROOT` 指定（分支 `master`，冻结基线 HEAD `9329b39caad6aff336a9d1757b655ce232e84f52`，保持只读不修改生产代码）
+- **独立 Python 仓库 (`$P`)**：本项目根目录（分支 `python-modular`，远端 `origin` 指向同一 GitHub 仓库 `https://github.com/KeeE-dor/manga-remake-ui.git`）
 - **当前工作区**　原 Python 仓库 `python-modular` 已包含 P3 `1de7f36` 和 P4 `1f1486b`。P3 / P4 交接中的副本路径为历史记录。
 
 | 阶段 | 名称 | 状态 | 验收命令映射 | 交接单 | 备注 |
@@ -20,3 +20,4 @@
 | P7.1 | 预览身份、输入保护、断点复核和单页隔离 | ☑ PASS | `python -m tools.verify --phase P7 --profile full` | `docs/migration/handoff/P7.1.md` | 329 项测试，复验 P5、P6、P7，CLI 142 页单点故障与双模式差异检查 |
 | P8 | 编辑器、批处理与阶段复用 | ☑ PASS | `python tools/verify.py --phase P8 --profile fast\|full` | `docs/migration/handoff/P8.md` | 88 项，全 7 类竞态 + 缓存调用计数 + Windows 三档缩放/画笔/批处理/断点复用通过 |
 | P9 | 发布验收与 Rust 退役 | ☑ PASS | `python tools/verify.py --phase P9 --profile fast\|full` | `docs/migration/handoff/P9.md` | 104 项（全仓 382 通过），无模型/含模型独立包、纯净中文路径沙箱、CPU/CUDA 设备矩阵、原生 Qt E2E、Rust/Python 基准与 0 px 回滚演练通过；待负责人决定切换默认入口 |
+| P9.1 | 编辑恢复与独立包启动 | 定向复验通过 | `python -m tools.verify --phase P9 --profile fast` | `docs/migration/handoff/P9.1.md` | 全仓 390 项，P8 完整 94 项，P9 快速 112 项。独立包分项验证，完整性能对照未重跑 |

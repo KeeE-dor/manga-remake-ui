@@ -160,6 +160,35 @@ def _missing_models(models_dir: Path) -> list[str]:
     return [name for name in sorted(entries) if not (models_dir / name).is_file()]
 
 
+def _probe_runtime() -> str:
+    # Import native extensions in production order and initialize the Qt platform.
+    import torch
+    from PIL import Image
+    import cv2
+    import onnxruntime as ort
+    from PyQt6.QtWidgets import QApplication
+    from manga_remake.ui.window import Window
+
+    if not ort.get_available_providers() or not cv2.__version__ or not torch.__version__:
+        raise RuntimeError("Incomplete inference runtime")
+    Image.new("RGB", (1, 1)).load()
+    app = QApplication.instance() or QApplication(["MangaRemake"])
+    return app.platformName()
+
+
+def _check_launch(models_dir: Path) -> int:
+    try:
+        platform = _probe_runtime()
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        error = dict(code="runtime_load_failed", reason=type(exc).__name__, detail=str(exc))
+        sys.stderr.write("@INFER_LOG " + json.dumps(dict(level="error", event="launch_failed", **error)) + "\n")
+        print(json.dumps(dict(ok=False, **error), ensure_ascii=False))
+        return 1
+    print(json.dumps(dict(ok=True, code="ready", offline=True, models_dir=str(models_dir),
+                          qt_platform=platform), ensure_ascii=False))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv if argv is None else argv)
     cleaned_argv, opts = _extract_boot_flags(raw_argv)
@@ -193,9 +222,9 @@ def main(argv: list[str] | None = None) -> int:
                 "Manga Remake",
                 48,
             )
-        elif opts["check_launch"]:
-            print(json.dumps({"ok": True, "code": "ready", "offline": True, "models_dir": str(models_dir)}, ensure_ascii=False))
-            return 0
+            return 2
+        if opts["check_launch"]:
+            return _check_launch(models_dir)
         if sys.platform == "win32":
             # Load PyTorch runtime DLLs on the main thread before PyQt6 initializes Qt6.
             import torch as _torch_preload  # noqa: F401

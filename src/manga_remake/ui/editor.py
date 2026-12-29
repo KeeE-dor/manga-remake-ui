@@ -5,7 +5,7 @@ from PyQt6.QtWidgets import (QFileDialog, QComboBox, QSpinBox, QMessageBox,
 from PyQt6.QtGui import QShortcut, QKeySequence
 
 from ..domain.types import PageRef
-from ..storage.files import REGION, digest, open_project
+from ..storage.files import REGION, digest, open_project, log
 from ..editor import Document
 from ..editor.canvas import Canvas
 from ..editor.saves import Saves
@@ -77,13 +77,62 @@ class Editor:
             self.saves.submit(doc)
             self.say("编辑已排队保存 · 从恢复打开副本 / Recovery queued")
 
+    def resolve_failed_save(self):
+        key, item = next(iter(self.saves.failed.items()))
+        tr = self.trx
+        box = QMessageBox(self)
+        box.setWindowTitle("MRP")
+        box.setText(tr("保存失败", "Save failed") + f" · {item.raw.display_name} v{key[1]}")
+        archived = item.journaled and item.recovery.is_file()
+        if archived:
+            box.setInformativeText(str(item.recovery))
+        role = QMessageBox.ButtonRole
+        retry = box.addButton(tr("重试", "Retry"), role.ActionRole)
+        save = box.addButton(tr("另存为", "Save as"), role.ActionRole)
+        label = tr("保留恢复副本并继续退出", "Keep recovery and close") if archived else tr(
+            "放弃未保存的版本", "Discard unsaved revision")
+        dismiss = box.addButton(label, role.DestructiveRole)
+        box.setDefaultButton(box.addButton(QMessageBox.StandardButton.Cancel))
+        box.exec()
+        chosen = box.clickedButton()
+        if chosen is retry:
+            self.saves.retry()
+        elif chosen is save:
+            name = QFileDialog.getSaveFileName(self, "MRP", item.raw.display_name+".mrp", "MRP (*.mrp)")[0]
+            if name:
+                try:
+                    self.saves.redirect(key, Path(name).with_suffix(".mrp"))
+                except OSError as exc:
+                    self.say(str(exc))
+        elif chosen is dismiss:
+            return self.dismiss_failed_save(key, item, archived)
+        return False
+
+    def dismiss_failed_save(self, key, item, archived):
+        if not archived:
+            prompt = self.trx("此版本没有恢复副本，确定放弃？", "No recovery copy exists. Discard this revision?")
+            if QMessageBox.question(self, "MRP", prompt, defaultButton=QMessageBox.StandardButton.No
+                                    ) != QMessageBox.StandardButton.Yes:
+                return False
+        elif not item.recovery.is_file():
+            return False
+        del self.saves.failed[key]
+        log("warning", "save_dismissed", version=key[1], recovery=archived)
+        doc = item.owner()
+        if doc and archived:
+            doc.confirm(key[1])
+        if doc and not archived and self.canvas.doc is doc and doc.version == key[1] and not doc.before:
+            self.canvas.attach(None)
+        return not self.saves.failed
+
     def leave(self):
         self.saves.poll(self.say)
-        if self.saves.failed:
-            if QMessageBox.question(self,"MRP","保存失败，重试？ / Retry failed saves?")==QMessageBox.StandardButton.Yes:
-                self.saves.retry()
+        if self.saves.pending:
+            self.say("正在保存，完成后请再次关闭 / Saving · close again when complete")
             return False
-        if self.saves.pending or self.canvas.doc and self.canvas.doc.dirty:
+        if self.saves.failed and not self.resolve_failed_save():
+            return False
+        if self.canvas.doc and self.canvas.doc.dirty:
             self.stash()
             self.say("正在保存，完成后请再次关闭 / Saving · close again when complete")
             return False

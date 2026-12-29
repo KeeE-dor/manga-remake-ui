@@ -18,7 +18,7 @@ from manga_remake.storage.files import digest
 from tools.reference.cli_checks import fixture
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def app():
     os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
     return QApplication.instance() or QApplication([])
@@ -238,3 +238,86 @@ def test_gui_cli_modes_have_distinct_coverage(window):
         np.testing.assert_array_equal(gui, cli)
         masks.append(np.count_nonzero(gui))
     assert 0 < masks[0] < masks[1]
+
+
+def _edited_preview(window):
+    import numpy as np
+    from types import SimpleNamespace
+    from manga_remake.domain.types import PageLayers
+
+    base = np.asarray(Image.open(window.pairs.rows[0].raw.path))
+    layers = PageLayers(base, 255-base, np.zeros(base.shape[:2], np.uint8), None, base)
+    result = SimpleNamespace(layers=layers, status=SimpleNamespace(value="completed"), reports=())
+    window.tasks.work.render = lambda *args: result
+    window.preview()
+    wait(window)
+    doc = window.canvas.doc
+    doc.paint((10, 10), (50, 50), 4, 255)
+    doc.finish()
+    return doc
+
+
+def test_retry_keeps_edited_mask_after_switch_and_rechecks_conflict(window):
+    import numpy as np
+    from pathlib import Path
+    from unittest.mock import Mock
+    from manga_remake.storage.files import open_project
+
+    doc = _edited_preview(window)
+    window.decide = lambda *args: "fail"
+    window.export()
+    wait(window)
+    original = Path(window.result["rows"][0]["targets"][1])
+    stamp = digest(original)
+    doc.paint((50, 50), (60, 50), 4, 255)
+    doc.finish()
+    expected = doc.freeze()
+    window.decide = lambda *args: "skip"
+    window.export()
+    wait(window)
+    assert window.result["counts"] == {"conflict": 1}
+    window.stack.setCurrentIndex(0)
+    window.table.selectRow(1)
+    window.tasks.work.render_inputs = Mock(side_effect=AssertionError("recomputed edited page"))
+    window.decide = Mock(return_value="version")
+    window.retry()
+    wait(window)
+    window.decide.assert_called_once()
+    assert window.result["ok"] and not window.retry_batch and digest(original) == stamp
+    project = Path(window.result["rows"][0]["targets"][1])
+    assert project != original
+    actual = open_project(project)[1]
+    assert actual.edit_version and np.count_nonzero(actual.mask) > 0
+    np.testing.assert_array_equal(expected.mask, actual.mask)
+    np.testing.assert_array_equal(expected.flattened, actual.flattened)
+    window.tasks.work.render_inputs.assert_not_called()
+
+
+def test_editor_exports_current_only_even_when_list_has_multiple_selections(window):
+    from PyQt6.QtCore import QItemSelectionModel
+    flags = QItemSelectionModel.SelectionFlag
+    window.table.selectionModel().select(window.proxy.index(1, 0), flags.Select | flags.Rows)
+    assert len(window.table.selectionModel().selectedRows()) == 2
+    doc = _edited_preview(window)
+    seen = []
+    window.decide = lambda summary, jobs, cfg: seen.append([j.pair.raw for j in jobs])
+    window.export()
+    wait(window)
+    assert seen == [[doc.raw]]
+    window.stack.setCurrentIndex(0)
+    window.export()
+    wait(window)
+    assert len(seen[-1]) == 2
+    for task, _, _ in list(window.saves.pending.values()):
+        task.result(timeout=5)
+    window.saves.poll(window.say)
+
+
+def test_force_cpu_reaches_onnx_and_layout_options(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANGA_LAYOUT_FORCE_CPU", "1")
+    work = Workspace(ConfigV2(), tmp_path)
+    try:
+        assert work.options["requested_device"] == "cpu"
+        assert work.sessions().requested_device == "cpu"
+    finally:
+        work.close()

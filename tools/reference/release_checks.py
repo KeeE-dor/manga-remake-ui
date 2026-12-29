@@ -315,6 +315,7 @@ def verify_clean_room(skeleton_pkg: Path, full_pkg: Path, run_dir: Path) -> dict
         and fl_doc_json.get("ok") is True
         and fl_gui_rc == 0
         and fl_gui_json.get("code") == "ready"
+        and fl_gui_json.get("qt_platform") == "windows"
         and not fl_leaks
         and special_path_ok
     )
@@ -335,10 +336,29 @@ def verify_clean_room(skeleton_pkg: Path, full_pkg: Path, run_dir: Path) -> dict
             "python_version": fl_doc_json.get("python"),
             "gui_check_exit": fl_gui_rc,
             "gui_code": fl_gui_json.get("code"),
+            "qt_platform": fl_gui_json.get("qt_platform"),
             "decoy_leaks": fl_leaks,
             "stderr_tail": fl_doc_err[-300:] if fl_doc_rc != 0 else "",
         },
     }
+
+
+def verify_forced_cpu(full_pkg: Path, fixture: Path, run_dir: Path) -> dict[str, Any]:
+    """Exercise the launcher override with default GPU preferences and a real ONNX session."""
+    plan = run_dir / "forced_cpu_plan.json"
+    rc, _, err, elapsed = run_sandboxed(
+        ["cmd.exe", "/d", "/c", "call", str(full_pkg / "start.cmd"), "--force-cpu", "match",
+         "--raw", str(fixture / "base"), "--top", str(fixture / "translation"),
+         "--settings", str(run_dir / "forced_defaults.json"), "--strategy", "model", "--plan", str(plan)],
+        cwd=run_dir, decoy_root=run_dir / "decoy_device",
+    )
+    events = [json.loads(line.removeprefix("@INFER_LOG ")) for line in err.splitlines()
+              if line.startswith("@INFER_LOG ")]
+    sessions = [event for event in events if event.get("event") == "onnx_session_loaded"]
+    passed = rc == 0 and plan.is_file() and bool(sessions) and all(
+        event["requested_device"] == event["actual_device"] == "cpu"
+        and event["providers"] == ["CPUExecutionProvider"] for event in sessions)
+    return dict(passed=passed, exit_code=rc, elapsed_s=elapsed, sessions=sessions)
 
 
 def verify_device_matrix(full_pkg: Path, project_root: Path, run_dir: Path) -> dict[str, Any]:
@@ -346,6 +366,7 @@ def verify_device_matrix(full_pkg: Path, project_root: Path, run_dir: Path) -> d
     fx = run_dir / "device_fixture"
     fx.mkdir(parents=True, exist_ok=True)
     small_fixture(fx)
+    forced = verify_forced_cpu(full_pkg, fx, run_dir)
     out_json = run_dir / "device_matrix.json"
     probe_script = project_root / "tools" / "reference" / "standalone_gui_probe.py"
     decoy = run_dir / "decoy_device"
@@ -376,7 +397,8 @@ def verify_device_matrix(full_pkg: Path, project_root: Path, run_dir: Path) -> d
     data["decoy_leaks"] = leaks
     if rc != 0:
         data["stderr_tail"] = stderr[-800:]
-    data["passed"] = rc == 0 and bool(data.get("passed")) and not leaks
+    data["forced_cpu"] = forced
+    data["passed"] = rc == 0 and bool(data.get("passed")) and forced["passed"] and not leaks
     return data
 
 

@@ -1,6 +1,6 @@
 """Durable recovery copies, serialized independently of inference."""
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 from weakref import ref
@@ -60,6 +60,25 @@ class Saves:
         for key in list(self.failed):
             self.enqueue(key,self.failed.pop(key))
 
+    def redirect(self, key, target):
+        """Save the exact failed revision, even if its editor has since closed."""
+        new_key = (*key[:2], target)
+        if new_key in self.pending or target.exists():
+            raise FileExistsError(target.name)
+        item = self.failed.pop(key)
+        if item.journaled and item.recovery.is_file():
+            item = replace(item, target=target)
+        else:
+            # A different writable destination can itself be the durable copy.
+            item = replace(item, recovery=target, target=None, journaled=False)
+        self.enqueue(new_key, item)
+
+    def _resolve_revision(self, key):
+        for old in list(self.failed):
+            if old[:2] == key[:2]:
+                del self.failed[old]
+                log("info", "failed_save_superseded", version=key[1])
+
     def poll(self,notify):
         for key,(future,token,item) in list(self.pending.items()):
             if not future.done():
@@ -72,6 +91,8 @@ class Saves:
                 log("error","save_failed",reason=type(exc).__name__,version=key[1])
                 notify(f"保存失败 · {exc} · 可重试")
                 continue
+            if key[2] is not None:
+                self._resolve_revision(key)
             doc = item.owner()
             if doc is not None:
                 doc.confirm(key[1])

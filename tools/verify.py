@@ -607,7 +607,8 @@ def _source_identity(root):
     from tools.reference.khl_capture import _git_head_sha
 
     digest = hashlib.sha256()
-    keys = ("src", "tests", "tools", "pyproject.toml", "docs/migration/baseline.json")
+    keys = ("src", "tests", "tools", "packaging", "pyproject.toml", "docs/migration/baseline.json",
+            "LICENSE", "THIRD_PARTY_NOTICES.md")
     names = subprocess.run(
         ["git", "--no-optional-locks", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *keys],
         cwd=root, capture_output=True, check=True, timeout=15,

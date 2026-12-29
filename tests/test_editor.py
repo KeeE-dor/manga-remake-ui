@@ -36,7 +36,7 @@ from manga_remake.ui.window import Window
 from tools.reference.cli_checks import fixture
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def qt_app():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     return QApplication.instance() or QApplication([])
@@ -218,7 +218,10 @@ def test_race_slow_preview_a_superseded_by_b_preserves_b_edits(tmp_path, qt_app,
         assert win.identity == page_b and win.canvas.doc.raw.page_id == page_b
         np.testing.assert_array_equal(win.canvas.doc.mask, snap)
     finally:
+        win.stash()
+        settle(win.saves)
         win.close()
+        win.saves.pool.shutdown(wait=True)
         win.tasks.pool.shutdown(wait=True)
         win.model.pool.shutdown(wait=True)
         win.deleteLater()
@@ -437,3 +440,62 @@ def test_thumbnail_cache_eviction_and_safe_clear(tmp_path, qt_app):
         assert db.execute("SELECT count(*) FROM thumbnails").fetchone()[0] == 0
     assert recovery.read_bytes() == b"precious-user-data"
     assert models.read_bytes() == b"precious-user-data"
+
+
+def test_save_as_retires_failed_target_only_for_same_version(doc, tmp_path):
+    q = Saves(tmp_path/"autosaves")
+    blocked = tmp_path/"blocked.mrp"
+    blocked.write_bytes(b"keep")
+    try:
+        brush(doc)
+        q.submit(doc, blocked)
+        settle(q)
+        assert q.failed and doc.dirty
+        q.submit(doc, tmp_path/"new.mrp")
+        settle(q)
+        assert not q.failed and not doc.dirty and blocked.read_bytes() == b"keep"
+        np.testing.assert_array_equal(open_project(q.last_path)[1].mask, doc.mask)
+    finally:
+        q.pool.shutdown()
+
+
+def test_redirect_preserves_failed_snapshot_if_recovery_folder_unwritable(doc, tmp_path):
+    bad = tmp_path/"not-a-directory"
+    bad.write_bytes(b"invalid")
+    q = Saves(bad)
+    try:
+        brush(doc)
+        q.submit(doc)
+        settle(q)
+        key = next(iter(q.failed))
+        assert not q.failed[key].journaled
+        brush(doc, 60)
+        q.redirect(key, tmp_path/"rescue.mrp")
+        settle(q)
+        assert not q.failed and doc.dirty and doc.saved == 1
+        mask = open_project(q.last_path)[1].mask
+        assert mask[256, 256] == 255 and mask[60, 60] == 0
+    finally:
+        q.pool.shutdown()
+
+
+def test_leave_with_durable_recovery_after_conflict(qt_app, doc, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+    win = Window(tmp_path/"prefs.json", tmp_path)
+    occupied = tmp_path/"existing.mrp"
+    occupied.write_bytes(b"original")
+    win.canvas.attach(doc)
+    brush(doc)
+    win.saves.submit(doc, occupied)
+    settle(win.saves)
+    recovery = next(iter(win.saves.failed.values())).recovery
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: None)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: next(
+        b for b in box.buttons() if box.buttonRole(b) == QMessageBox.ButtonRole.DestructiveRole))
+    assert win.close()
+    assert not win.saves.failed and not doc.dirty and occupied.read_bytes() == b"original"
+    np.testing.assert_array_equal(open_project(recovery)[1].mask, doc.mask)
+    win.tasks.pool.shutdown(wait=True)
+    win.model.pool.shutdown(wait=True)
+    win.deleteLater()
+    qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
