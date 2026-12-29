@@ -1,3 +1,15 @@
+//! 运行时算法能力探测与组件装配入口。
+//!
+//! 通过 [`CapabilityRegistry`] 统一记录各阶段算法（内置与模型驱动）的可用状态，
+//! 并将 ONNX Runtime 会话生命周期收口在 [`SessionManager`] 内部，避免向上层 UI 泄露底层会话句柄。
+//!
+//! 探测边界：
+//! - 仅 `matcher_resnet50` 在探测阶段会走 `probe_onnx_capability`，可按 `run_smoke_probe`
+//!   决定是否执行真实推理烟测；
+//! - 其余可选模型（`dinov2`、`xfeat`、`ctd` 等）采用无烟测的静态文件校验（存在性、大小与 SHA-256），
+//!   标记为 [`CapabilityStatus::VerifiedFile`]，直到首次调用时才真正加载 GPU/CPU 会话，
+//!   避免启动期一次性占用全部显存。
+
 use crate::adapters::onnx::{
     matcher_resnet50_descriptor, resolve_model_path, xfeat_descriptor, ActualDevice,
     ManagedSession, SessionManager,
@@ -10,13 +22,17 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// 单项算法能力的探测状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CapabilityStatus {
+    /// 权重文件已通过存在性、大小与 SHA-256 校验，但尚未创建推理会话（延迟加载）。
     VerifiedFile { model_path: PathBuf },
+    /// 算法已就绪（内置算法或已成功加载/烟测验证的 ONNX 模型）。
     Available {
         actual_device: ActualDevice,
         model_path: PathBuf,
     },
+    /// 能力不可用，并携带可展示给用户的失败原因。
     Unavailable {
         reason: String,
     },
@@ -44,6 +60,7 @@ pub struct AlgorithmCapability {
     pub status: CapabilityStatus,
 }
 
+/// 运行时能力注册表，保存探测结果并负责按配置安全构建模型会话、[`RenderEngine`] 与 [`Exporter`]。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CapabilityRegistry {
     capabilities: Vec<AlgorithmCapability>,
@@ -119,8 +136,10 @@ impl CapabilityRegistry {
         }
     }
 
-    /// Loads ComicTextDetector for `MASK_HYBRID_TEXT_BUBBLE`.
-    /// Fails explicitly if the file is missing or fails integrity verification (no silent fallback).
+    /// 为 `MASK_HYBRID_TEXT_BUBBLE` 显式加载 ComicTextDetector (`ctd.onnx`) 会话。
+    ///
+    /// 文件缺失或哈希/形状校验失败时直接返回明确错误（缺失归类为 `MissingModel`，其余归类为
+    /// `InvalidShape`），绝不静默降级为无蒙版或全图覆盖。
     pub fn load_hybrid_models(
         &self,
         manager: &SessionManager,
@@ -160,7 +179,11 @@ impl CapabilityRegistry {
         Ok(ctd_model)
     }
 
-    /// Constructs a `RenderEngine` from the capability registry without leaking ORT sessions to UI.
+    /// 根据能力注册表与 [`ConfigV2`] 装配 [`RenderEngine`]，屏蔽底层 ORT 会话细节。
+    ///
+    /// - 对齐器：按 `config.align.algorithm_id` 构建 `DirectResize` 或基于 XFeat 的 Homography/TPS 对齐器；
+    /// - 蒙版模型：`no_mask` 或 `MASK_BLANK_PROJECT` / `MASK_FULL_TOP` 模式下跳过 CTD 加载，
+    ///   其余情况必须通过注册表校验并调用 [`Self::load_hybrid_models`]。
     pub fn build_render_engine(
         &self,
         manager: &SessionManager,
@@ -391,8 +414,11 @@ fn probe_onnx_capability(
     }
 }
 
-/// Probes all registered algorithms and marks model-backed capabilities `Available`
-/// only when their model file exists and passes contract validation (and optional smoke test).
+/// 探测所有已注册算法并构建 [`CapabilityRegistry`]。
+///
+/// - 仅 ResNet50 匹配模型会在探测期调用 [`SessionManager::get_or_load`] 并受 `run_smoke_probe` 控制；
+///   当 `run_smoke_probe` 为 `true` 时会执行烟测验证推理契约，为 `false` 时仅验证会话可创建。
+/// - 其余可选模型仅做文件级完整性校验（无烟测），防止启动阶段过度占用显存或拖慢冷启动。
 pub fn probe_capabilities_with_manager(
     manager: &SessionManager,
     user_models_dir: Option<&Path>,

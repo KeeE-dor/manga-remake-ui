@@ -1,3 +1,27 @@
+//! Koharu / RoMa 版面推理 Python 子进程管理器与 `KHL1` 二进制帧协议实现。
+//!
+//! Rust 主进程通过标准输入/输出管道与常驻的 `scripts/koharu_layout.py` 通信，
+//! 并使用独立线程读取 `stderr`，将 `@KHL_LOG ` 前缀的 JSON 行转发至 `tracing` 日志系统。
+//!
+//! `KHL1` 请求/响应帧布局（小端序 `u32`）：
+//!
+//! ```text
+//! 请求帧:
+//!   [w: u32][h: u32][flags: u32]
+//!   (可选，当 FLAG_NATIVE_TOP 置位时)     [tw: u32][th: u32]
+//!   (可选，当 FLAG_ALIGN_OPTIONS 置位时)  [warp, nonrigid, resample, tone, sharpen, expand, coverage, 0] (8 bytes)
+//!   base_rgb (w * h * 3 bytes)
+//!   top_rgb  (tw * th * 3 bytes)
+//!   base_prior (w * h bytes)
+//!   (可选，当 FLAG_NATIVE_TOP_PRIOR 置位时) top_prior (tw * th bytes)
+//!
+//! 响应帧:
+//!   [magic: b"KHL1"][cuda: u32][count0: u32][count1: u32] (16 bytes)
+//!   out_top_rgb (w * h * 3 bytes)
+//!   mask        (w * h bytes)
+//!   text        (w * h bytes)
+//! ```
+
 use crate::config::{
     AlignResampleFilter, MaskCoverageMode, MaskExpandLevel, NonRigidStrength, RomaWarpMode,
     TopSharpenLevel, TopToneMatchMode,
@@ -79,6 +103,10 @@ fn emit_python_structured_log(level: &str, event: &str, fields: &str) {
     }
 }
 
+/// 解析 Python 子进程的一行 `stderr` 输出。
+///
+/// - 若以 `@KHL_LOG ` 开头，则作为结构化 JSON 日志直接转发到 `tracing`，不会写入报错尾部缓存 `tail`；
+/// - 否则压入有界环形缓存 `tail`（最多保留 [`STDERR_TAIL_LIMIT`] 行），并在包含异常关键词时提升为 `warn`。
 fn forward_python_stderr_line(line: &str, tail: &StderrTail) {
     if let Some(json_str) = line.strip_prefix(KHL_LOG_PREFIX) {
         if let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(json_str) {
@@ -119,6 +147,10 @@ fn with_stderr_context(err: io::Error, tail: &StderrTail) -> io::Error {
     }
 }
 
+/// 常驻 Python 版面推理子进程句柄。
+///
+/// 实现了 [`Drop`] 语义：析构时自动调用 `shutdown()` 依次关闭 `stdin`/`stdout` 管道、
+/// 强制终止子进程并 `wait()` 回收，最后 `join()` `stderr` 读取线程，避免残留僵尸进程或句柄泄露。
 pub struct Worker {
     child: Child,
     use_gpu: bool,
@@ -128,6 +160,7 @@ pub struct Worker {
     stdout: Option<ChildStdout>,
 }
 impl Worker {
+    /// 幂等地关闭子进程与关联管道，并回收 `stderr` 转发线程。
     fn shutdown(&mut self) {
         tracing::debug!(use_gpu = self.use_gpu, "koharu_worker_shutdown");
         drop(self.stdin.take());
@@ -206,9 +239,13 @@ fn is_bundled_python(python: &Path) -> bool {
     crate::paths::app_root_dir().is_some_and(|root| is_bundled_python_in(python, &root))
 }
 
-/// Applies hermetic environment settings to a Python child process: ignores host user
-/// site-packages, forces UTF-8 everywhere, and (for the bundled portable runtime) strips
-/// Conda/venv variables and isolates `PATH` to bundled DLL and Windows system directories.
+/// 为 Python 子进程配置隔离的运行环境，避免宿主环境变量污染便携运行时。
+///
+/// - 对所有解释器：禁用用户级 `site-packages`（`PYTHONNOUSERSITE=1`）、强制 UTF-8 编码，
+///   并移除 `PYTHONHOME` / `PYTHONPATH`；
+/// - 若位于 `<app_root>/python` 或 `<app_root>/venv` 内（便携包模式）：额外清除
+///   `CONDA_PREFIX` / `CONDA_DEFAULT_ENV` / `VIRTUAL_ENV`，并在 Windows 上将 `PATH`
+///   严格收敛为内置 Python DLL 目录与系统目录，确保脱离宿主环境可稳定启动。
 fn configure_python_command_with_root(cmd: &mut Command, python: &Path, app_root: Option<&Path>) {
     cmd.env("PYTHONNOUSERSITE", "1")
         .env("PYTHONUTF8", "1")
@@ -328,6 +365,12 @@ fn resolve_python_candidates() -> io::Result<Vec<PathBuf>> {
     resolve_python_candidates_for_root(app_root.as_deref())
 }
 
+/// 按优先级收集候选 Python 解释器路径：
+/// 1. 显式环境变量 `MANGA_LAYOUT_PYTHON`（若已设置且不存在则直接报错，不回退）；
+/// 2. 应用根目录下的内置便携运行时（`python/`、`venv/`，一旦存在即严格锁定，绝不静默回退宿主）；
+/// 3. 当前激活的 `CONDA_PREFIX` 与动态探测到的 `manga-env` conda 环境；
+/// 4. 非 Windows 平台下的常见 venv、Homebrew 与系统路径；
+/// 5. `PATH` 中的 `python3`/`python`/`python.exe`。
 fn resolve_python_candidates_for_root(app_root: Option<&Path>) -> io::Result<Vec<PathBuf>> {
     let hint = if cfg!(windows) {
         "请设置环境变量 MANGA_LAYOUT_PYTHON 指向可用的 python.exe，或将运行时放置于程序目录的 python/ 或 venv/Scripts/ 下"
@@ -626,6 +669,10 @@ fn select_python_interpreter(candidates: Vec<PathBuf>, script: &Path) -> io::Res
     Err(last_err.unwrap_or_else(|| io::Error::other("未找到通过依赖预检的 Python 解释器")))
 }
 
+/// 解释器探测缓存键：绑定脚本路径与关键环境变量（`MANGA_LAYOUT_PYTHON`、`CONDA_PREFIX`）。
+///
+/// 任一维度变化都会命中不同缓存槽；若缓存路径文件已不存在或在启动子进程时失败，
+/// 调用方会自动移除旧条目并重新探测。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PythonCacheKey {
     script_path: PathBuf,
@@ -817,6 +864,10 @@ fn validate_split_prior_dimensions(
     Ok(())
 }
 
+/// 编码 `KHL1` 请求帧头（小端序）。
+///
+/// 布局：`[w: u32][h: u32][flags: u32]` + 可选原生上层图尺寸 `[tw: u32][th: u32]`
+/// + 可选 8 字节对齐/后处理选项（各枚举字节**必须与 `scripts/layout/protocol.py` 逐字节一致**）。
 fn encode_request_header(
     base_dims: (u32, u32),
     top_dims: (u32, u32),
@@ -885,6 +936,9 @@ fn write_khl_request<W: Write>(
     writer.flush()
 }
 
+/// 通过管道发送完整 `KHL1` 请求并阻塞读取 16 字节响应头及三张原始图像缓冲。
+///
+/// 响应头校验前 4 字节必须为 `b"KHL1"`，后 3 个小端 `u32` 依次为 `cuda` 标志与两个计数。
 #[allow(clippy::too_many_arguments)]
 fn exchange_khl_frame(
     input: &mut ChildStdin,
@@ -1082,6 +1136,11 @@ impl Worker {
         self.run_encoded_frame(&header, base, top, base_prior, top_prior, cancel)
     }
 
+    /// 在独立作用域线程中执行单帧 `KHL1` 收发，并在主线程按 [`POLL_INTERVAL`] 轮询取消与超时状态机：
+    /// - 执行前若已取消，直接 `shutdown()` 并返回 `Interrupted`；
+    /// - 运行中检测到 `cancel` 或超出 [`INFERENCE_TIMEOUT`] 时，先强杀并回收子进程以打断阻塞 IO，
+    ///   再经由 `RunOutcome` 统一调用 `shutdown()` 清理管道与 `stderr` 线程；
+    /// - 若子进程意外断开或发生 IO 错误，会附加最近 `stderr` 尾部片段以便定位根因。
     fn run_encoded_frame(
         &mut self,
         header: &[u8],

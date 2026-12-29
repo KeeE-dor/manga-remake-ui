@@ -1,3 +1,8 @@
+//! 漫画重嵌配置结构与跨语言协议枚举定义。
+//!
+//! 本模块中所有实现 `to_wire_u8` 的枚举（[`RomaWarpMode`] 至 [`MaskCoverageMode`]）
+//! 直接参与 `KHL1` 二进制协议头编码，其判别值**必须与 `scripts/layout/protocol.py` 逐字节一致**。
+
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -41,6 +46,9 @@ pub enum OutputFormat {
     Webp,
 }
 
+/// RoMa 几何配准变换模式。
+///
+/// 线协议编号（`to_wire_u8`）**必须与 `scripts/layout/protocol.py` 逐字节一致**。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum RomaWarpMode {
@@ -52,11 +60,15 @@ pub enum RomaWarpMode {
 }
 
 impl RomaWarpMode {
+    /// 返回与 `scripts/layout/protocol.py` 严格一致的 1 字节协议编号。
     pub fn to_wire_u8(self) -> u8 {
         self as u8
     }
 }
 
+/// 非刚性形变平滑强度。
+///
+/// 线协议编号（`to_wire_u8`）**必须与 `scripts/layout/protocol.py` 逐字节一致**。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum NonRigidStrength {
@@ -67,11 +79,15 @@ pub enum NonRigidStrength {
 }
 
 impl NonRigidStrength {
+    /// 返回与 `scripts/layout/protocol.py` 严格一致的 1 字节协议编号。
     pub fn to_wire_u8(self) -> u8 {
         self as u8
     }
 }
 
+/// 对齐重采样插值核。
+///
+/// 线协议编号（`to_wire_u8`）**必须与 `scripts/layout/protocol.py` 逐字节一致**。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum AlignResampleFilter {
@@ -81,11 +97,15 @@ pub enum AlignResampleFilter {
 }
 
 impl AlignResampleFilter {
+    /// 返回与 `scripts/layout/protocol.py` 严格一致的 1 字节协议编号。
     pub fn to_wire_u8(self) -> u8 {
         self as u8
     }
 }
 
+/// 上层图色调匹配强度。
+///
+/// 线协议编号（`to_wire_u8`）**必须与 `scripts/layout/protocol.py` 逐字节一致**。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum TopToneMatchMode {
@@ -97,11 +117,15 @@ pub enum TopToneMatchMode {
 }
 
 impl TopToneMatchMode {
+    /// 返回与 `scripts/layout/protocol.py` 严格一致的 1 字节协议编号。
     pub fn to_wire_u8(self) -> u8 {
         self as u8
     }
 }
 
+/// 上层图锐化等级。
+///
+/// 线协议编号（`to_wire_u8`）**必须与 `scripts/layout/protocol.py` 逐字节一致**。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum TopSharpenLevel {
@@ -113,11 +137,15 @@ pub enum TopSharpenLevel {
 }
 
 impl TopSharpenLevel {
+    /// 返回与 `scripts/layout/protocol.py` 严格一致的 1 字节协议编号。
     pub fn to_wire_u8(self) -> u8 {
         self as u8
     }
 }
 
+/// 文本/气泡蒙版外扩级别。
+///
+/// 线协议编号（`to_wire_u8`）**必须与 `scripts/layout/protocol.py` 逐字节一致**。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum MaskExpandLevel {
@@ -128,11 +156,15 @@ pub enum MaskExpandLevel {
 }
 
 impl MaskExpandLevel {
+    /// 返回与 `scripts/layout/protocol.py` 严格一致的 1 字节协议编号。
     pub fn to_wire_u8(self) -> u8 {
         self as u8
     }
 }
 
+/// 蒙版覆盖范围策略（仅文字区域 vs 包含纯色气泡内部）。
+///
+/// 线协议编号（`to_wire_u8`）**必须与 `scripts/layout/protocol.py` 逐字节一致**。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum MaskCoverageMode {
@@ -142,42 +174,60 @@ pub enum MaskCoverageMode {
 }
 
 impl MaskCoverageMode {
+    /// 返回与 `scripts/layout/protocol.py` 严格一致的 1 字节协议编号。
     pub fn to_wire_u8(self) -> u8 {
         self as u8
     }
 }
 
+/// 重嵌流水线总配置，支持通过 `#[serde(default)]` 向后兼容旧版配置文件。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemakeConfig {
+    /// 生肉（底图）根目录。
     pub match_to_dir: PathBuf,
+    /// 汉化/上层图来源根目录。
     pub match_from_dir: PathBuf,
+    /// 是否递归扫描上层图子目录。
     pub match_from_son: bool,
+    /// 是否递归扫描底图子目录（缺省为 `true`）。
     #[serde(default = "default_match_to_son")]
     pub match_to_son: bool,
+    /// 自动匹配的余弦相似度阈值，低于此值的边将被匈牙利算法排除。
     pub similar_threshold: f32,
+    /// 是否使用匈牙利算法做全局一对一最优分配；为 `false` 时退回贪心匹配。
     pub use_hungarian_matching: bool,
     pub matcher_model: MatcherModel,
+    /// 是否优先尝试 GPU 执行提供程序（Windows 为 DirectML，macOS 为 CoreML）。
     pub use_gpu_directml: bool,
     pub align_mode: AlignMode,
     pub segment_model: SegmentModel,
+    /// 是否启用分块推理以降低高分辨率页面的显存峰值。
     pub tiled_inference: bool,
+    /// 分块推理的单块边长（像素）。
     pub tile_size: u32,
+    /// 相邻分块的重叠宽度（像素），用于减弱接缝。
     pub tile_overlap: u32,
+    /// 是否启用 RoMa 稠密匹配精修。
     pub roma_refine: bool,
+    /// 是否启用 Koharu Python 子进程进行版面与蒙版分析。
     pub koharu_layout: bool,
 
 
+    /// 对齐平均绝对误差（MAE）人工复核阈值。
     pub align_review_mae_threshold: f32,
     pub blend_mode: BlendMode,
     pub output_mode: OutputMode,
     pub output_format: OutputFormat,
+    /// JPEG 输出质量（1–100）。
     pub jpeg_quality: u8,
+    /// 重命名阶段是否采用复制模式而非原地移动。
     pub rename_copy: bool,
 
+    /// 是否允许覆盖已存在的重嵌输出文件。
     #[serde(default)]
     pub overwrite_existing_remake: bool,
-    /// Manual mode: batch jobs only align and leave the mask blank for hand painting.
+    /// 手动模式：批处理仅执行对齐并生成空白蒙版，留待人工手绘。
     #[serde(default)]
     pub manual_mode: bool,
     #[serde(default)]

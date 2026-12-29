@@ -1,3 +1,8 @@
+//! ONNX Runtime 会话构造与全局环境管理。
+//!
+//! 全进程共享同一个 [`ort::environment::Environment`] 单例，按平台优先构造
+//! DirectML（Windows）或 CoreML（macOS）会话；GPU 初始化失败时记录告警并回退至 CPU。
+
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use std::path::Path;
@@ -16,6 +21,10 @@ pub enum CoreError {
     InvalidInput(String),
 }
 
+/// 获取全局共享的 ONNX Runtime [`ort::environment::Environment`] 单例。
+///
+/// ORT 环境在进程生命周期内只能初始化一次，使用 `OnceLock` 缓存初始化结果；
+/// 若首次初始化失败，后续调用会返回相同的错误消息拷贝。
 pub(crate) fn shared_env() -> Result<Arc<ort::environment::Environment>, CoreError> {
     static ENV: OnceLock<Result<Arc<ort::environment::Environment>, String>> = OnceLock::new();
     let res = ENV.get_or_init(|| {
@@ -38,6 +47,7 @@ pub enum DeviceKind {
     Cpu,
 }
 
+/// 构建纯 CPU 推理会话，开启 `Level3` 图优化。
 fn build_cpu_session(
     env: &Arc<ort::environment::Environment>,
     model_path: &Path,
@@ -51,6 +61,7 @@ fn build_cpu_session(
         .and_then(|mut b| b.commit_from_file(model_path).map_err(|e| e.to_string()))
 }
 
+/// 在 Windows 上尝试构建 DirectML GPU 会话；`error_on_failure()` 确保注册失败时立即报错而非隐式回退。
 #[cfg(windows)]
 fn try_gpu_session(
     env: &Arc<ort::environment::Environment>,
@@ -68,6 +79,7 @@ fn try_gpu_session(
     Ok((session, DeviceKind::DirectMl))
 }
 
+/// 在 macOS 上尝试构建 CoreML GPU 会话；`error_on_failure()` 确保注册失败时立即报错而非隐式回退。
 #[cfg(target_os = "macos")]
 fn try_gpu_session(
     env: &Arc<ort::environment::Environment>,
@@ -88,6 +100,12 @@ fn try_gpu_session(
     Ok((session, DeviceKind::CoreMl))
 }
 
+/// 按指定设备偏好创建 ONNX Runtime 会话，并返回实际落地的 [`DeviceKind`] 及可选降级告警。
+///
+/// 执行提供程序（EP）失败处理策略：
+/// - `try_gpu_session` 内部通过 `error_on_failure()` 捕获 EP 注册或初始化失败；
+/// - 当前实现忽略 `error_on_ep_failure` 参数，在 GPU 初始化失败时统一尝试回退到 CPU，
+///   并通过返回值中的 `Some(warning)` 如实上报降级原因；仅当 CPU 回退也失败时返回 [`CoreError::Ort`]。
 pub fn build_session_with_device(
     model_path: &Path,
     prefer_gpu: bool,

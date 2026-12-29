@@ -1,5 +1,15 @@
+"""Koharu 布局分析常驻工作进程入口与 `scripts/layout` 公共符号重导出层。
+
+上游由 Rust `layout_worker.rs` 通过 stdio 按 KHL1 二进制协议驱动：
+1. 启动时完成便携 Python 环境 `site-packages` 注入并冻结离线环境变量。
+2. 支持 `--check-deps` 零重型依赖快速预检（不触发 `torch`/`cv2` 导入）。
+3. 正常常驻模式重定向 `stdout -> stderr`，避免第三方库打印污染 KHL1 二进制帧流，
+   仅通过原始 `sys.__stdout__.buffer` 回写响应帧。
+"""
+
 import sys,os,gc,site,glob as _glob
 from pathlib import Path
+# 便携版/嵌入式 Python 可能忽略 site-packages，启动时显式补齐各潜在 prefix 下的依赖目录
 _exe_dir = Path(sys.executable).parent
 _py_roots = []
 for _r in (_exe_dir, _exe_dir.parent, Path(sys.prefix), Path(getattr(sys, 'base_prefix', sys.prefix))):
@@ -15,11 +25,13 @@ for _r in _py_roots:
         _s = str(_cand)
         if os.path.isdir(_s) and _s not in sys.path:
             site.addsitedir(_s)
+# 冻结 HuggingFace/Transformers/Albumentations/RF-DETR/YOLO 的联网检查与遥测，确保纯离线确定性运行
 os.environ.update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',NO_ALBUMENTATIONS_UPDATE='1',RFDETR_NO_TELEMETRY='1',DO_NOT_TRACK='1',YOLO_OFFLINE='true')
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF','max_split_size_mb:128')
 os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK','1')
 
 def check_dependencies():
+    """零依赖快速预检：仅用 `importlib.util.find_spec` 探测模块存在性，不触发重型库初始化。"""
     import importlib.util
     required = (
         ('torch', 'torch'), ('torchvision', 'torchvision'), ('einops', 'einops'), ('rich', 'rich'),
@@ -128,6 +140,7 @@ from layout.mask import (
 
 
 def _align_page_top(base, top, raw, root, detector, opts, run_roma, w, h, top_prior=None):
+    """按 `run_roma` 选择居中缩放或 RoMa 精配准；同步处理可选 `top_prior` 几何变换。"""
     if not run_roma:
         if top_prior is None:
             aligned, in_bounds = _center_resize_with_bounds(top, w, h, _interp_flag(opts['resample_filter']))
@@ -162,6 +175,7 @@ def _align_page_top(base, top, raw, root, detector, opts, run_roma, w, h, top_pr
 
 
 def _post_align_top(base, top, in_bounds, metrics, opts, prior, warped_top_prior):
+    """对齐后置步骤：色阶匹配、扫描白边裁切，并仅在有效区内合并 `warped_top_prior`。"""
     top, tone_status = _apply_top_tone_match(base, top, in_bounds, opts['tone_match'])
     in_bounds, rim_trim_px = _trim_white_scan_rim(
         cv2.cvtColor(base, cv2.COLOR_RGB2GRAY), cv2.cvtColor(top, cv2.COLOR_RGB2GRAY), in_bounds
@@ -174,6 +188,7 @@ def _post_align_top(base, top, in_bounds, metrics, opts, prior, warped_top_prior
 
 
 def _process_page(req, root, detector, writer):
+    """单页主流程：底图检测 -> 译图对齐与后处理 -> 译图检测与蒙版合成 -> 锐化/越界清理 -> 写 KHL1 响应帧。"""
     t_page = time.perf_counter()
     w, h, flags, opts, base, top, prior, top_prior = req
     run_roma, align_only = bool(flags & FLAG_ROMA), bool(flags & FLAG_ALIGN_ONLY)
@@ -217,6 +232,7 @@ def _process_page(req, root, detector, writer):
 
 
 def serve(root, reader, writer):
+    """常驻 IPC 循环：一次加载 Detector，逐帧处理 KHL1 请求并在每页后按阈值回收 CUDA 缓存。"""
     detector = Detector(_resolve_model_path(root, 'MANGA_KOHARU_WEIGHTS', 'koharu.safetensors'))
     while True:
         req = _read_khl_request(reader)
@@ -226,6 +242,7 @@ def serve(root, reader, writer):
         _trim_cuda_cache(detector)
 
 if __name__=='__main__':
+    # 重定向 Python stdout 到 stderr，防止 torch/rfdetr 等库打印污染 KHL1 二进制响应通道
     with contextlib.redirect_stdout(sys.stderr):
         serve(Path(__file__).resolve().parents[1],sys.stdin.buffer,sys.__stdout__.buffer)
 

@@ -1,3 +1,10 @@
+"""变更墨迹证据构建、气泡分室判定与合成蒙版生成。
+
+位于 `scripts/layout` 算法编排层（依赖 `protocol` 与 `geometry`），由入口
+`scripts/koharu_layout.py` 在双图均完成 RF-DETR 检测与对齐后调用。
+输出二值替换蒙版 `result`（255 表示取译图，0 表示保留底图）与文字覆盖掩膜 `text`。
+"""
+
 from dataclasses import dataclass
 import cv2
 import numpy as np
@@ -13,6 +20,11 @@ from layout.geometry import (
     select_connected, roi_sub, roi_in_window,
 )
 
+# 蒙版判别阈值表（面向黑白漫画扫描件，假设底图/译图已基本对齐且纸面接近纯白）：
+# dark_ink/light_ink/strong_diff=强墨迹变化；wall_*=未改动暗线墙体（阻断膨胀）；
+# edge_*=强边缘吸附；changed_*=局部追踪；shared_dark_diff=共享暗线保护；
+# bubble_wall_gray/paper_*=纯白气泡判定；merge_iou/nested_*=气泡合并去重；
+# halo_*=文字白/黑晕残边吸收；box_*=黑底白框吸收与面积上限。
 MASK_THRESH = {
     'dark_ink': 110,
     'dark_ink_erode_bg': 150,
@@ -45,31 +57,34 @@ MASK_THRESH = {
     'box_max_area_frac': 0.025,
 }
 
+# 最近一次 compose 的诊断统计（供 `_emit_page_log` 上报）
 _LAST_COMPOSE_STATS = {'recovered_ink_px': 0, 'oob_plain_px': 0}
 
 
 @dataclass(frozen=True)
 class InkEvidence:
-    base_gray: np.ndarray
-    top_gray: np.ndarray
-    diff: np.ndarray
-    b3: np.ndarray
-    t3: np.ndarray
-    strong: np.ndarray
-    unchanged_wall: np.ndarray
-    edge_hi: np.ndarray
-    valid_top: np.ndarray
+    """只读灰度与差异证据缓存：base/top 灰度、绝对差、3x3 平滑、强墨迹、未改动墙体、强边缘及有效区。"""
+    base_gray: np.ndarray  # 底图灰度
+    top_gray: np.ndarray  # 对齐后译图灰度
+    diff: np.ndarray  # 双图绝对灰度差
+    b3: np.ndarray  # 底图 3x3 均值（int16 防溢出）
+    t3: np.ndarray  # 译图 3x3 均值（int16 防溢出）
+    strong: np.ndarray  # 强墨迹变化掩膜（已裁剪至 valid_top）
+    unchanged_wall: np.ndarray  # 未改动暗线墙体（膨胀阻断边界）
+    edge_hi: np.ndarray  # 底图强边缘且差异显著区（已裁剪至 valid_top）
+    valid_top: np.ndarray  # 译图几何有效区（排除越界与白边裁切）
 
 
 @dataclass
 class MaskWorkspace:
-    plain_cover: np.ndarray
-    non_plain_cover: np.ndarray
-    room_text_cover: np.ndarray
-    text: np.ndarray
-    active_plain_cores: np.ndarray
-    active_glyphs: np.ndarray
-    active_room_indices: set
+    """可变累加工作区：plain/non_plain 覆盖区、room_text、text、active_plain_cores、active_glyphs 与房间索引。"""
+    plain_cover: np.ndarray  # PlainBubble 模式整块激活的纯白纸房间覆盖区
+    non_plain_cover: np.ndarray  # 非纯白区域及 TextOnly 模式下的精细变更覆盖区
+    room_text_cover: np.ndarray  # 纯白气泡内 TextOnly 模式提取的文字变化区（并入 strong）
+    text: np.ndarray  # 最终输出的文字覆盖掩膜累加区
+    active_plain_cores: np.ndarray  # 激活的纯白纸房间内芯（豁免外部线稿保护并用于越界延拓）
+    active_glyphs: np.ndarray  # 已确认变更的字形/先验区域（腐蚀后生成 glyph_shield）
+    active_room_indices: set  # 命中有效变更的房间索引集合
 
 
 def _new_workspace(h, w):
@@ -150,6 +165,7 @@ def _merge_bubble_into(merged, sub, bb, ba):
 
 
 def _solidify_and_merge_bubbles_roi(raw_bubbles, top_bubbles, h, w):
+    """汇总双图气泡并填孔实化，按 IoU 合并重复检出，同时剔除被大框几乎完全包含的嵌套小框。"""
     items = []
     for raw_b in raw_bubbles + top_bubbles:
         roi = _as_roi(raw_b)
@@ -184,6 +200,7 @@ def _solidify_and_merge_bubbles(raw_bubbles, top_bubbles):
 
 
 def _split_touching_bubble(bubble, bbox, sub_cores, h=None, w=None):
+    """对腐蚀后分裂出多个内芯的粘连气泡，按到各内芯的 L2 距离场做 Voronoi 分室。"""
     if len(sub_cores) == 1:
         return [(bubble, bbox)]
     if h is None or w is None:
@@ -214,6 +231,7 @@ def _split_touching_bubble(bubble, bbox, sub_cores, h=None, w=None):
 
 
 def _extract_bubble_rooms(bubbles, r, h=None, w=None):
+    """对每个合并气泡做内缩腐蚀提取稳定内芯（大半径无果时降半重试），并记录对应的分室父掩膜。"""
     if not bubbles:
         return [], []
     rooms, room_parents = [], []
@@ -249,6 +267,7 @@ def _extract_bubble_rooms(bubbles, r, h=None, w=None):
 
 
 def _is_plain_paper_room(core, parent_bbox, top_gray, base_gray):
+    """判定房间是否为纯白纸气泡：背景高一致度偏白且几乎不包含双图共享的实心暗色画面。"""
     h, w = base_gray.shape[:2]
     sl = _bbox_slices(parent_bbox, 2, h, w)
     if sl is None:
@@ -275,6 +294,7 @@ def _is_plain_paper_room(core, parent_bbox, top_gray, base_gray):
 
 
 def _expand_plain_room(core, parent, parent_bbox, base_gray, top_gray, r):
+    """从纯白内芯出发在闭合气泡墙内泛洪扩充白纸区，并吸纳紧邻的新增中文字与待擦除日文墨迹。"""
     h, w = base_gray.shape[:2]
     sl = _bbox_slices(parent_bbox, r + 6, h, w)
     if sl is None:
@@ -337,6 +357,7 @@ def _find_owner_room(region, reg_bbox, room_parents):
 
 
 def _context_agrees_with_shift(bbox, dx, dy, base_gray, top_gray, ring=36):
+    """验证候选平移是否与外环纹理上下文一致，防止将局部真实改字误判为整体轻微平移。"""
     y0, y1, x0, x1 = bbox
     h, w = base_gray.shape[:2]
     by0, by1 = max(max(0, y0 - ring), -dy), min(min(h, y1 + ring), h - dy)
@@ -360,6 +381,7 @@ def _context_agrees_with_shift(bbox, dx, dy, base_gray, top_gray, ring=36):
 
 
 def _is_shifted_unchanged_art(mask_sub, bbox, base_gray, top_gray, strong_zero, pad=12):
+    """检测因局部几何残差平移造成的伪差异（未改动线稿防误杀）：NCC 高且平移后误差与强墨迹显著下降。"""
     y0, y1, x0, x1 = bbox
     bh, bw = y1 - y0, x1 - x0
     h, w = base_gray.shape[:2]
@@ -388,6 +410,7 @@ def _is_shifted_unchanged_art(mask_sub, bbox, base_gray, top_gray, strong_zero, 
 
 
 def _is_contrast_only_unchanged(bbox, base_gray, top_gray, pad=3):
+    """检测仅亮度/对比度变化导致的伪差异（未改动线稿防误杀）：NCC 与梯度余弦同时高企。"""
     y0, y1, x0, x1 = bbox
     bh, bw = y1 - y0, x1 - x0
     h, w = base_gray.shape[:2]
@@ -412,6 +435,7 @@ def _is_contrast_only_unchanged(bbox, base_gray, top_gray, pad=3):
 
 
 def _rescue_changed_prior_subclusters(sub_comp, comp_bbox, strong, base_gray, top_gray, r):
+    """大面积先验块被判为未改动或仅对比度变化时，切分内部强墨迹子簇逐个挽救真实改字区。"""
     y0, y1, x0, x1 = comp_bbox
     strong_sub = strong[y0:y1, x0:x1]
     cand = sub_comp & grow(strong_sub, r + 2)
@@ -460,6 +484,7 @@ def _eval_prior_component(sub_comp, comp_bbox, area, room_parents, strong, base_
 
 
 def _collect_changed_prior(prior, room_parents, active_bubble_union, strong, base_gray, top_gray, active_room_indices, r, unchanged_wall=None):
+    """评估气泡外的上游先验连通域：落入房间则激活对应房间，气泡外经防误杀校验后按墙体裁剪膨胀。"""
     h, w = strong.shape[:2]
     prior_bin = (prior >= 128) & (~active_bubble_union)
     recovered_out = np.zeros((h, w), dtype=bool)
@@ -555,6 +580,7 @@ def _prune_zero_strong_fragments(active_mask, plain_cover, strong):
 
 
 def _absorb_white_box_on_black(non_plain_cover, plain_cover, b3, t3, valid_top, box_r):
+    """吸收紧邻变更区的黑底白框（如反白旁白框），按面积上限防止误吞整张白纸区域。"""
     h, w = b3.shape[:2]
     box_ring = grow(non_plain_cover, box_r) & (~plain_cover) & valid_top
     if not box_ring.any():
@@ -582,6 +608,7 @@ def _absorb_ring_cc(cover, ring, cand, diff, min_diff):
 
 
 def _absorb_white_halo_rim(non_plain_cover, plain_cover, base_gray, top_gray, valid_top, diff, halo_r=3, box_r=24, b3=None, t3=None):
+    """沿变更覆盖区外环吸收文字白晕/黑晕残边，并衔接黑底白框吸收逻辑。"""
     if not non_plain_cover.any():
         return non_plain_cover
     if b3 is None:
@@ -643,6 +670,7 @@ def _filter_recovered_components(cand, base_gray, top_gray):
 
 
 def _trace_local_changed_ink(non_plain_cover, plain_cover, base_gray, top_gray, valid_top, unchanged_wall, r):
+    """从现有非纯白覆盖区出发在受限走廊内追踪漏检的局部变更墨迹，并过滤平移未改动线稿。"""
     seed = non_plain_cover & (~plain_cover) & valid_top
     if not seed.any():
         return non_plain_cover, 0
@@ -677,6 +705,7 @@ def _trace_local_changed_ink(non_plain_cover, plain_cover, base_gray, top_gray, 
 
 
 def _extend_oob_plain_bubbles(active_plain_cores, rooms, room_parents, base_gray, valid_top, r, mask_coverage=MASK_COVERAGE_TEXT_ONLY):
+    """越界白气泡延拓：当激活的白气泡延伸出译图边界时，沿底图气泡墙内侧延拓以配合后续涂白擦除。"""
     h, w = base_gray.shape[:2]
     oob = ~valid_top
     oob_ext = np.zeros((h, w), dtype=bool)
@@ -704,6 +733,7 @@ def _extend_oob_plain_bubbles(active_plain_cores, rooms, room_parents, base_gray
 
 
 def _apply_active_rooms(ws, rooms, room_parents, ev, prior, r, mask_coverage=MASK_COVERAGE_TEXT_ONLY):
+    """按 PlainBubble / TextOnly 双模式处理激活房间：纯白气泡可整室替换或仅提取文字变更区。"""
     h, w = ev.base_gray.shape[:2]
     for idx in ws.active_room_indices:
         core = rooms[idx]
@@ -716,6 +746,7 @@ def _apply_active_rooms(ws, rooms, room_parents, ev, prior, r, mask_coverage=MAS
                 ws.active_plain_cores |= core
             if exp_roi is None:
                 continue
+            # PlainBubble 整块覆盖白纸气泡；TextOnly 仅覆盖气泡内发生变更的文字笔画区
             if mask_coverage == MASK_COVERAGE_PLAIN_BUBBLE:
                 _write_roi_or(ws.plain_cover, exp_roi[0], exp_roi[1])
                 _write_roi_or(ws.text, exp_roi[0], exp_roi[1])
@@ -849,6 +880,7 @@ def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_g
 
 
 def _protect_external_lineart(cover, active_plain_cores, base_gray, top_gray, glyph_shield=None):
+    """保护与覆盖区外相连的双图共享暗线（未改动网点/框线），但豁免纯白气泡内芯与活跃字形盾牌。"""
     di = MASK_THRESH['dark_ink']
     diff = cv2.absdiff(base_gray, top_gray)
     shared = (base_gray < di) & (top_gray < di) & (diff < MASK_THRESH['shared_dark_diff'])
@@ -861,6 +893,14 @@ def _protect_external_lineart(cover, active_plain_cores, base_gray, top_gray, gl
 
 
 def compose(base, top, raw, translated, prior, valid_bounds=None, mask_expand=MASK_STANDARD, mask_coverage=MASK_COVERAGE_TEXT_ONLY):
+    """蒙版合成总流水线：
+
+    1. 按分辨率与 `mask_expand` 计算膨胀半径，并确定有效区 `valid_top`（或自动探测白边）。
+    2. 双图气泡填孔合并与粘连分室，提取气泡房间及父掩膜。
+    3. 收集变更区域（字形 -> 上游先验 -> 激活房间双模式分支 -> 局部墨迹追踪/闭运算/晕边与白框吸收）。
+    4. 对跨出 `valid_top` 的激活白气泡做越界延拓，供后续 `_clean_oob_pixels` 涂纸白擦除残留日文。
+    5. 扣除外部共享未改动线稿并剪除零强墨迹碎片，输出 `(mask, text)`。
+    """
     h, w = base.shape[:2]
     base_r = max(2, min(9, round(min(h, w) / 430)))
     r = max(2, base_r - 2) if mask_expand == MASK_COMPACT else (min(12, base_r + 2) if mask_expand == MASK_WIDE else base_r)

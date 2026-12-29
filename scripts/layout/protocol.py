@@ -1,17 +1,28 @@
+"""KHL1 二进制 IPC 协议编解码、枚举常量与结构化 stderr 日志。
+
+位于 `scripts/layout` 最底层（仅依赖标准库与 numpy），供 `geometry`/`runtime`/`enhance`/
+`align`/`mask` 及入口 `scripts/koharu_layout.py` 共用。上游为 Rust `layout_worker.rs`
+通过 stdin 发送的请求帧，下游为解析后的图像/选项元组及写入 stderr 的 `@KHL_LOG` 事件。
+"""
+
 import json
 import struct
 import sys
 import numpy as np
 
+# RF-DETR 输入正方形边长（左上角 letterbox，保证与训练/权重 positional_encoding_size=160 一致）
 SIDE = 1920
+# 4 类检测标签编号，必须与模型输出及下游分组索引保持一致
 TEXT, EFFECT, BUBBLE, PANEL = range(4)
 
+# 请求头 flags 位域：必须与 Rust `crates/manga-core/src/config.rs` 及 `layout_worker.rs` 逐字节对齐
 FLAG_ROMA = 1
 FLAG_ALIGN_ONLY = 2
 FLAG_NATIVE_TOP = 4
 FLAG_ALIGN_OPTIONS = 8
 FLAG_NATIVE_TOP_PRIOR = 1 << 4
 
+# 对齐/增强/蒙版选项枚举 wire 编号：同样必须与 Rust 端逐字节对齐，禁止随意调整顺序
 WARP_AUTO, WARP_GLOBAL_H, WARP_PANEL_AFFINE, WARP_SMOOTH_NONRIGID = range(4)
 RESAMPLE_LANCZOS4, RESAMPLE_CUBIC = 0, 1
 TONE_OFF, TONE_AUTO, TONE_GENTLE, TONE_STRONG = range(4)
@@ -29,12 +40,14 @@ _DEFAULT_ALIGN_OPTS = {
     'mask_coverage': MASK_COVERAGE_TEXT_ONLY,
 }
 
+# 平滑非刚性残差场强度预设：(fine_sigma, max_strain, max_res_frac)
 _NONRIGID_PRESETS = {
     0: (2.4, 0.05, 0.025),
     1: (1.8, 0.08, 0.035),
     2: (1.2, 0.10, 0.050),
 }
 
+# 边缘门控锐化预设：(amount, sigma, threshold)
 _SHARPEN_PRESETS = {
     SHARPEN_LIGHT: (0.35, 1.0, 14),
     SHARPEN_MEDIUM: (0.65, 1.1, 12),
@@ -43,6 +56,7 @@ _SHARPEN_PRESETS = {
 
 
 def _log(level, event, **fields):
+    """向 stderr 输出 `@KHL_LOG` JSON 行；严禁写 stdout，避免污染 KHL1 二进制响应流。"""
     payload = {'level': str(level).lower(), 'event': str(event)}
     for k, v in fields.items():
         if v is not None:
@@ -55,6 +69,7 @@ def _log(level, event, **fields):
 
 
 def read_bytes(stream, n):
+    """严格读取 n 字节，提前结束则抛出 EOFError 以中止半截帧。"""
     data = stream.read(n)
     if len(data) != n:
         raise EOFError()
@@ -62,6 +77,7 @@ def read_bytes(stream, n):
 
 
 def _parse_align_options(raw_bytes):
+    """解析 `<BBBBBBBB` 8 字节对齐选项（第 8 字节保留），非法/越界枚举回退默认值。"""
     wm, ns, rf, tm, sh, me, mc, _r7 = struct.unpack('<BBBBBBBB', raw_bytes)
     return {
         'warp_mode': wm if wm in (0, 1, 2, 3) else 0,
@@ -75,12 +91,19 @@ def _parse_align_options(raw_bytes):
 
 
 def _read_khl_request(reader):
+    """读取单帧 KHL1 请求；正常 EOF 返回 None，半截帧抛 EOFError。
+
+    帧格式：12 字节头 `<III (w, h, flags)` + 可选 `<II (tw, th)`（`FLAG_NATIVE_TOP`）
+    + 可选 8 字节选项（`FLAG_ALIGN_OPTIONS`）+ base(RGB) + top(RGB) + prior(L)
+    + 可选 top_prior(L)（`FLAG_NATIVE_TOP_PRIOR`）。
+    """
     header = reader.read(12)
     if not header:
         return None
     if len(header) != 12:
         raise EOFError()
     w, h, flags = struct.unpack('<III', header)
+    # 1 亿像素硬上限：防止异常帧头或损坏流触发巨量内存分配导致 OOM
     if min(w, h) < 1 or w * h > 100_000_000:
         raise ValueError('invalid geometry')
     tw, th = w, h

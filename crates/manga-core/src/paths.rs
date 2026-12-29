@@ -6,7 +6,11 @@
 
 use std::path::{Path, PathBuf};
 
-/// Returns true when `exe_dir` is the `Contents/MacOS` directory inside a macOS `.app` bundle.
+/// 判断 `exe_dir` 是否位于 macOS `.app` 应用包内。
+///
+/// 依赖标准 `.app` 目录层级假设：`<containing_dir>/<Name>.app/Contents/MacOS`。
+/// 当且仅当末尾三级目录依次满足扩展名为 `.app`、目录名为 `Contents`、子目录名为 `MacOS` 时返回 `true`，
+/// 供 [`app_root_dir_from_exe`] 向上回溯 3 层定位包外便携根目录，避免写入破坏签名。
 pub fn is_inside_macos_app_bundle(exe_dir: &Path) -> bool {
     exe_dir.file_name().is_some_and(|n| n == "MacOS")
         && exe_dir

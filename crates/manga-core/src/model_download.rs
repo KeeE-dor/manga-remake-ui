@@ -1,3 +1,8 @@
+//! 模型权重镜像下载、断点续传、原子替换与 SHA-256 校验模块。
+//!
+//! 所有下载均通过 `curl` 写入按镜像 URL 摘要隔离的 `.part` 临时文件，
+//! 仅在完整校验预期 SHA-256 通过后才原子替换正式目标文件，避免半成品污染 `models/` 目录。
+
 use crate::adapters::onnx::{
     expected_model_sha256, expected_model_size, resolve_model_path, sha256_file,
 };
@@ -48,6 +53,10 @@ fn is_valid_http_url(url: &str) -> bool {
         && !trimmed.chars().any(char::is_whitespace)
 }
 
+/// 按优先级拼装模型下载候选 URL 列表：
+/// 1. 若提供合法的 `base_url`（如 `MANGA_MODEL_BASE_URL`），始终排在首位；
+/// 2. `koharu.safetensors` 依次尝试 `hf-mirror.com` 与 `huggingface.co`；
+/// 3. 其余 GitHub Release 模型先依次尝试 [`GH_MIRRORS`] 代理前缀，最后直连官方 Release URL。
 fn candidate_urls_for_model_with_base(filename: &str, base_url: Option<&str>) -> Vec<String> {
     let mut urls = Vec::new();
     if let Some(base) = base_url {
@@ -133,6 +142,10 @@ pub fn part_path_for_url(dest_dir: &Path, filename: &str, url: &str) -> PathBuf 
     dest_dir.join(format!("{filename}.{}.part", &digest[..12]))
 }
 
+/// 判断 `curl` 失败后是否应当删除对应的 `.part` 断点续传文件：
+/// - 退出码 `33`（Range 不支持/越界）或 `22`（HTTP 错误，如 404/416）时立即删除；
+/// - 现有 `.part` 长度已达到或超过预期大小时，认为文件已损坏或越界，删除重下；
+/// - 其余网络超时/中断且体积小于预期大小时保留 `.part`，供下次运行断点续传。
 fn should_remove_part_on_curl_failure(
     exit_code: Option<i32>,
     part_len: Option<u64>,
@@ -149,6 +162,9 @@ fn should_remove_part_on_curl_failure(
     false
 }
 
+/// 通过“备份旧文件 -> 重命名新文件 -> 失败回滚 -> 删除备份”流程安全替换目标模型文件。
+///
+/// 目标文件不存在时直接 `rename`；若替换失败会尽量恢复旧备份并清理 `src`，避免丢失可用权重。
 fn replace_file_atomically(src: &Path, dest: &Path) -> Result<(), String> {
     if !dest.exists() {
         return std::fs::rename(src, dest).map_err(|e| {
@@ -211,6 +227,11 @@ fn run_curl_download(part_path: &Path, url: &str) -> std::io::Result<std::proces
     .status()
 }
 
+/// 遍历候选镜像下载指定模型并校验 SHA-256，校验通过后原子落盘并返回目标路径。
+///
+/// 流程：校验文件名安全性与已登记的预期哈希 -> 过滤非法 URL -> 逐镜像使用独立 `.part` 文件
+/// 断点续传 -> 成功下载后校验 SHA-256（不匹配或读哈希失败立即删除该 `.part`）->
+/// 原子替换正式文件并清理本次尝试产生的其他过期 `.part`。
 pub fn download_model_verified(filename: &str, dest_dir: &Path) -> Result<PathBuf, String> {
     if !is_safe_model_filename(filename) {
         return Err(format!("非法的模型文件名: {filename}"));

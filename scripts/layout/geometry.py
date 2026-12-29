@@ -1,3 +1,10 @@
+"""紧凑 ROI 掩膜几何原语与检测掩膜上采样/去重工具。
+
+位于 `scripts/layout` 基础层（仅依赖 `protocol`），被 `runtime`、`align`、`mask` 复用。
+整条流水线统一采用 `(sub_mask, bbox)`（`bbox=(y0, y1, x0, x1)` 左闭右开）紧凑表达，
+避免为每页数十个气泡/文字/分格各自分配整页大小的 bool 数组，显著降低内存占用与遍历耗时。
+"""
+
 import cv2
 import numpy as np
 
@@ -101,6 +108,7 @@ def _fill_holes(mask):
 
 
 def _upsample_mask_roi(m, h, w):
+    """按预测掩膜非零 bbox 做局部仿射上采样，仅映射原图可见区域并返回紧凑 `(sub, bbox)`。"""
     mb = _mask_bbox(m > 0)
     if mb is None:
         return None
@@ -134,6 +142,7 @@ def _upsample_mask_roi(m, h, w):
 
 
 def _is_duplicate_roi(sub, bbox, area, existing, areas):
+    """按 ROI 交集面积判断 IoU > 0.72，抑制同类别重复检测（高置信度优先保留）。"""
     for (old_sub, old_bbox), old_area in zip(existing, areas):
         inter = _roi_overlap_count(sub, bbox, old_sub, old_bbox)
         if inter > 0 and inter > 0.72 * (area + old_area - inter):
@@ -142,6 +151,7 @@ def _is_duplicate_roi(sub, bbox, area, existing, areas):
 
 
 def _postprocess_kept_masks(kept_masks, h, w):
+    """将检测掩膜上采样并按 4 类（TEXT/EFFECT/BUBBLE/PANEL）分组；仅气泡与分格做重叠去重。"""
     groups = [[] for _ in range(4)]
     group_areas = [[] for _ in range(4)]
     for k, m in kept_masks:
@@ -160,6 +170,7 @@ def _postprocess_kept_masks(kept_masks, h, w):
 
 
 def select_connected(mask, seed, connectivity=8):
+    """从 `mask` 中仅保留与 `seed` 相交（至少 1 像素）的连通域。"""
     if not (mask.any() and seed.any()):
         return np.zeros_like(mask, dtype=bool)
     n_lbl, lbl = cv2.connectedComponents(mask.astype(np.uint8), connectivity=connectivity)

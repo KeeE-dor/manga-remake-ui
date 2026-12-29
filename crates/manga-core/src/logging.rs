@@ -1,3 +1,8 @@
+//! 异步双通道日志子系统（纯文本 `app.log` + 结构化 `events.jsonl`）。
+//!
+//! 业务线程仅通过有界通道以非阻塞 `try_send` 投递 [`LogRecord`]，所有磁盘写入与按大小轮转
+//! 均在后台线程 `manga-log-writer` 中批量执行并 flush，避免 IO 抖动阻塞 UI 或推理流水线。
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -326,6 +331,10 @@ fn utc_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 按文件大小触发滚动轮转的写入器，最多保留 `max_rotated` 个历史分片（`.1` 至 `.N`）。
+///
+/// 轮转时必须先 `take()` 并 `flush()` 丢弃当前文件句柄，再执行重命名，
+/// 以满足 Windows 下打开中的文件无法重命名的限制。
 struct RotatingFile {
     path: PathBuf,
     writer: Option<BufWriter<File>>,
@@ -553,6 +562,11 @@ impl AppLogSubscriber {
         }
     }
 
+    /// 通过有界通道非阻塞投递日志记录。
+    ///
+    /// - 队列满时使用 `try_send` 直接丢弃并原子累加 `dropped` 计数，绝不阻塞调用线程；
+    /// - 队列恢复后，在下一次投递前会先尝试补发一条包含 `dropped` 数量的 `log_queue_dropped` 告警；
+    ///   若补发再次遇满，则把计数值重新加回，避免丢失统计。
     fn try_emit_record(&self, rec: LogRecord) {
         let prev_dropped = self.swap_dropped(0);
         if prev_dropped > 0 {
@@ -627,6 +641,10 @@ impl Subscriber for AppLogSubscriber {
     fn exit(&self, _span: &Id) {}
 }
 
+/// 日志系统生命周期守卫。
+///
+/// 析构时（`Drop`）若标记为全局实例，会先清空全局发送端 `LOG_TX`，
+/// 随后向后台写入线程发送 [`LogCommand::Shutdown`] 并 `join()` 等待其完成最后一次 flush 退出。
 pub struct LogGuard {
     tx: Option<SyncSender<LogCommand>>,
     handle: Option<JoinHandle<()>>,
@@ -704,6 +722,10 @@ pub fn flush_now() {
     }
 }
 
+/// 初始化全局日志订阅器与后台写入线程。
+///
+/// 环境变量 `MANGA_LOG_LEVEL` 可覆盖配置中的默认日志等级。
+/// 若全局 `tracing` 订阅器注册失败，会立即关闭并回收已启动的后台线程后返回错误。
 pub fn init(cfg: LogConfig) -> Result<LogGuard, String> {
     let effective_level = env_log_level_override().unwrap_or(cfg.level);
     set_level(effective_level);
@@ -732,6 +754,8 @@ pub fn init(cfg: LogConfig) -> Result<LogGuard, String> {
     })
 }
 
+/// 安装 panic 钩子：在原有 hook 之前捕获线程名、源码位置、载荷与回溯，
+/// 以 `target: "manga_panic"` 写入错误日志并调用 [`flush_now`] 尽力落盘后再转交旧钩子。
 pub fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

@@ -1,3 +1,10 @@
+"""RoMa 稠密配准与分层几何对齐流水线（全局单应性 -> 平滑非刚性残差场 -> 分格仿射细化）。
+
+位于 `scripts/layout` 算法编排层（依赖 `protocol`、`geometry`、`runtime`），由入口
+`scripts/koharu_layout.py` 调用。下游输出对齐后的译图、有效像素边界 `in_bounds`、
+同步变换后的 `warped_top_prior` 与梯度余弦对齐指标。
+"""
+
 import contextlib
 import time
 
@@ -24,6 +31,7 @@ from layout.protocol import (
 
 
 def _build_atomic_text_regions(raw, h, w):
+    """合并气泡/文字/拟声词为不可撕裂原子区，防止噪声分格掩膜切穿字符。"""
     # Bubbles and text blocks must move as indivisible units during per-panel
     # refinement so noisy RF-DETR panel masks never slice through glyphs.
     union = np.zeros((h, w), dtype=np.uint8)
@@ -54,6 +62,7 @@ def _build_atomic_text_regions(raw, h, w):
 
 
 def _solidify_panel_mask(panel, atomic_regions, h=None, w=None):
+    """闭运算填充 RF-DETR 分格掩膜内部孔洞，再按 55% 重叠阈值对原子文字区做整块吸纳或排除。"""
     # Fill noisy internal holes in RF-DETR panel masks, then align boundaries to
     # indivisible bubble/text regions so glyphs are never torn in half.
     if isinstance(panel, tuple):
@@ -96,6 +105,7 @@ def _interp_flag(resample_filter):
 
 
 def _precompute_grad_half(gray):
+    """将参考图降采样至长边 <= 1024 并计算平滑 Sobel 梯度，作为对齐验收门控基准。"""
     h, w = gray.shape[:2]
     max_side = max(h, w)
     if max_side > 1024:
@@ -108,6 +118,7 @@ def _precompute_grad_half(gray):
 
 
 def _grad_cosine_score_half(ax, ay, cand_gray, mask_half):
+    """计算有效区域内的梯度方向余弦相似度，对亮度/对比度差异不敏感，适合跨版本漫画对齐验收。"""
     if int(np.count_nonzero(mask_half)) < 32:
         return 0.0
     sh, sw = ax.shape[:2]
@@ -170,6 +181,7 @@ def _sample_roma_correspondences(sel, warp, h, w, max_pts, th=None, tw=None):
 
 
 def _build_roma_valid_mask(raw, warp, confidence, h, w, th, tw):
+    """筛选 RoMa 置信度 > 0.65 且映射在图内的对应点，并剔除文字/拟声词区以避免译文差异污染几何拟合。"""
     ph, pw = confidence.shape
     rtx = (warp[:, :, 0] + 1.0) * 0.5 * tw - 0.5
     rty = (warp[:, :, 1] + 1.0) * 0.5 * th - 0.5
@@ -198,6 +210,7 @@ def _build_roma_valid_mask(raw, warp, confidence, h, w, th, tw):
 
 
 def _is_valid_homography_for_dims(H, tw, th, w, h):
+    """单应性几何合法性校验：映射后四角须保持凸多边形、正向面积比在 [0.45, 2.20] 且与画幅重叠 >= 45%。"""
     if H is None or not np.isfinite(H).all():
         return False
     corners = np.float32([[[0.0, 0.0]], [[tw, 0.0]], [[tw, th]], [[0.0, th]]])
@@ -227,6 +240,7 @@ def _is_valid_homography(H, w, h):
 
 
 def _refine_homography(H, inl_mask, p_top, p_base, tw, th, w, h, ransac_th):
+    """在粗 RANSAC 单应性基础上做收紧内点重拟合，仅在几何合法时采纳精化结果。"""
     proj = cv2.perspectiveTransform(p_top.reshape(-1, 1, 2), H).reshape(-1, 2)
     err = np.hypot(proj[:, 0] - p_base[:, 0], proj[:, 1] - p_base[:, 1])
     if inl_mask.all() and float(err.max()) <= 0.5:
@@ -244,6 +258,7 @@ def _refine_homography(H, inl_mask, p_top, p_base, tw, th, w, h, ransac_th):
 
 
 def _fit_global_homography(p_top, p_base, tw, th, w, h):
+    """拟合全局单应性矩阵；要求至少 128 个采样点与 64 个 RANSAC 内点并通过几何校验。"""
     if p_base is None or len(p_base) < 128:
         return None
     ransac_th = float(np.clip(min(w, h) * 0.010, 3.0, 20.0))
@@ -270,6 +285,7 @@ def _warp_perspective_with_bounds(top, H, w, h, interp, top_prior=None):
 
 
 def _norm_conv_2d(w_map, wx_map, wy_map, sigma):
+    """置信度加权归一化卷积，防止低置信度/空白区域将残差位移向量拉向 0。"""
     sw = cv2.GaussianBlur(w_map, (0, 0), sigma, borderType=cv2.BORDER_REPLICATE)
     sx = cv2.GaussianBlur(wx_map, (0, 0), sigma, borderType=cv2.BORDER_REPLICATE)
     sy = cv2.GaussianBlur(wy_map, (0, 0), sigma, borderType=cv2.BORDER_REPLICATE)
@@ -301,6 +317,7 @@ def _build_nonrigid_maps(H_inv, rx_s, ry_s, w, h):
 
 
 def _fit_smooth_residual_field(rtx, rty, H_inv, valid, confidence, h, w, tw, th, warp_mode, nonrigid_strength):
+    """在逆单应性坐标上拟合平滑非刚性残差场（MAD 限幅 + 粗网格归一化卷积 + 最大应变限幅）。"""
     ph, pw = confidence.shape
     fine_sigma, max_strain, max_res_frac = _NONRIGID_PRESETS.get(nonrigid_strength, _NONRIGID_PRESETS[1])
     yy, xx = np.mgrid[:ph, :pw]
@@ -348,6 +365,7 @@ def _fit_smooth_residual_field(rtx, rty, H_inv, valid, confidence, h, w, tw, th,
 def _try_smooth_residual_warp(
     top, H, rtx, rty, valid, confidence, ax, ay, valid_half, w, h, warp_mode, nonrigid_strength, interp, top_prior=None
 ):
+    """构建非刚性重映射并计算梯度余弦得分，供上层门控决定是否替代全局单应性。"""
     th, tw = top.shape[:2]
     H_inv = np.linalg.inv(H)
     rx_s, ry_s, p90_res = _fit_smooth_residual_field(
@@ -369,6 +387,7 @@ def _try_smooth_residual_warp(
 
 
 def _fit_panel_affine_native(sel, paste_mask, warp, h, w, th, tw, scale_tb):
+    """对单个分格从原生译图坐标直接拟合 2D 仿射变换，校验点跨度与奇异值缩放比例以防病态扭曲。"""
     p_base, p_top = _sample_roma_correspondences(sel, warp, h, w, 4000, th=th, tw=tw)
     p_bbox = _mask_bbox(paste_mask)
     if p_base is None or len(p_base) < 128 or p_bbox is None:
@@ -391,6 +410,7 @@ def _fit_panel_affine_native(sel, paste_mask, warp, h, w, th, tw, scale_tb):
 def _apply_panel_affine_roi(
     a_gray, top, ones_top, M, p_bbox, paste_mask, valid_full, interp, result, in_bounds, cur_gray, top_prior, warped_prior
 ):
+    """局部 ROI 应用分格仿射变换；仅当梯度余弦得分净提升 > 0.015 时才覆盖画布与先验。"""
     py0, py1, px0, px1 = p_bbox
     pm_roi = paste_mask[py0:py1, px0:px1]
     M_roi = M.copy()
@@ -425,6 +445,7 @@ def _apply_panel_affine_roi(
 def _refine_panels_from_native(
     a_gray, top, result, in_bounds, raw, warp, valid, valid_full, interp, top_prior=None, warped_prior=None
 ):
+    """按检测分格逐格尝试原生仿射细化，弥补全局/平滑变换无法处理的跨分格排版位移。"""
     h, w = a_gray.shape[:2]
     th, tw = top.shape[:2]
     ph, pw = valid.shape[:2]
@@ -455,6 +476,7 @@ def _refine_panels_from_native(
 def _try_global_homography_warp(
     top, valid, warp, ax, ay, valid_half, base_cand, grad_before, same_shape, w, h, interp, top_prior=None
 ):
+    """拟合全局单应性并按梯度余弦验收门控决定是否采纳（同尺寸要求更严格的正增益）。"""
     th, tw = top.shape[:2]
     p_base, p_top = _sample_roma_correspondences(valid, warp, h, w, 8000, th=th, tw=tw)
     H = _fit_global_homography(p_top, p_base, tw, th, w, h)
@@ -562,6 +584,7 @@ def _offload_roma_to_cpu(model):
 
 
 def _run_roma_match(base, top, root, detector, target_device, keep_both):
+    """执行 RoMa 推理并协作管理双模型显存：CUDA OOM 时永久降级并卸载 Detector；MPS 异常时回退 CPU。"""
     use_gpu = target_device in ('cuda', 'mps')
     model = None
     try:
@@ -598,6 +621,7 @@ def _run_roma_match(base, top, root, detector, target_device, keep_both):
 
 @torch.inference_mode()
 def refine(base, top, raw, root, detector=None, options=None, return_bounds=False, top_prior=None):
+    """对外配准入口：调度 Detector/RoMa 显存卸载策略，完成稠密匹配、分层几何变形与指标日志上报。"""
     t_roma = time.perf_counter()
     opts = _DEFAULT_ALIGN_OPTS if options is None else options
     target_device = runtime._resolve_device()

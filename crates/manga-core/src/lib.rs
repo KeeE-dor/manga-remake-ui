@@ -1,3 +1,17 @@
+//! `manga-core` 核心库，封装漫画重嵌（Remake）流水线的领域模型、端口抽象、应用编排与基础设施适配器。
+//!
+//! 顶层采用渐进式六边形架构与既有功能模块并存的边界划分：
+//! - 六边形核心层：
+//!   - [`domain`]：纯领域实体、错误码、算法 ID 与阶段枚举，不依赖 IO 或推理框架；
+//!   - [`ports`]：特征提取、对齐、分割与导出等抽象端口 trait；
+//!   - [`application`]：可断点续跑的批处理编排、有界流水线、指纹计算与渲染引擎；
+//!   - [`adapters`]：ONNX 会话管理、特征缓存与导出器等外部基础设施实现。
+//! - 既有/支撑模块：`align`、`blend`、`config`、`matcher`、`ort_session`、`psd_writer`、`rename`、
+//!   `segment`、`split` 以及运行时支撑 `bootstrap`、`layout_worker`、`logging`、`model_download`、
+//!   `paths`、`project`、`registration`。
+//!
+//! 根模块通过 `pub use` 重新导出常用类型与函数，便于上层 CLI / GUI 统一引用。
+
 pub mod adapters;
 pub mod align;
 pub mod application;

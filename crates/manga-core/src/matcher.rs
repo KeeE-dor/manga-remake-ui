@@ -1,3 +1,11 @@
+//! 页面特征提取、余弦相似度诊断与全局匹配分配模块。
+//!
+//! 采用四层管线设计：
+//! 1. **特征提取层**：将页面等比缩放并按 ImageNet 归一化后送入 ResNet50 / DINOv2 提取 L2 归一化向量；
+//! 2. **相似度层**：安全计算余弦相似度矩阵，过滤空向量、零范数、非有限值与维度不匹配项并收集诊断信息；
+//! 3. **分配层**：支持人工锁定约束与两级权重匈牙利算法（优先最大化达标配对数量，再最大化总相似度）；
+//! 4. **策略层**：计算 Top-K 候选、次优差距（margin）与复核状态，或按规范化文件名 / 页序配对。
+
 use crate::adapters::onnx::ManagedSession;
 use crate::domain::{
     ids, EngineError, ErrorCode, MatchCandidate, MatchDecision, MatchStatus, PageId, PipelineStage,
@@ -214,8 +222,8 @@ fn page_id_from_ref(page: &PageRef) -> PageId {
     }
 }
 
-/// Aspect-ratio-preserving resize with black padding to `target_size x target_size`,
-/// normalized with ImageNet mean/std in CHW layout.
+/// ResNet50 / DINOv2 通用图像预处理：等比缩放并居中填充 ImageNet 归一化后的黑色背景至
+/// `target_size x target_size`，输出 CHW 布局的连续 `f32` 缓冲。
 pub fn preprocess_image_for_matcher(img: &RgbImage, target_size: u32) -> Result<Vec<f32>, CoreError> {
     let (src_w, src_h) = img.dimensions();
     if src_w == 0 || src_h == 0 || target_size == 0 {
@@ -388,6 +396,10 @@ impl FeatureExtractor for ResNet50FeatureExtractor {
     }
 }
 
+/// 可取消的批量特征提取。
+///
+/// 每批开始与单页并行预处理前均检查取消令牌；对 DINOv2（存在 `last_hidden_state` 输出且形状为
+/// `[B, 257, 384]`）仅取第 0 个 CLS token 作为整页特征，其余模型按展平维度提取并做 L2 归一化。
 fn extract_features_batched_with_cancel(
     pages: &[PageRef],
     session: &mut Session,
@@ -491,6 +503,10 @@ pub fn compute_similarity_matrix(raw: &[Embedding], cand: &[Embedding]) -> Vec<V
     compute_similarity_matrix_with_diagnostics(raw, cand).0
 }
 
+/// 第二层：计算余弦相似度矩阵并返回人类可读的异常诊断列表。
+///
+/// 对空向量、维度不匹配、零范数或包含 NaN/Inf 的向量直接填入 `None` 并记录诊断条目，
+/// 确保异常页面不会污染后续分配求解器。
 pub fn compute_similarity_matrix_with_diagnostics(
     raw: &[Embedding],
     cand: &[Embedding],
@@ -646,13 +662,13 @@ pub fn greedy_match(sim_matrix: &[Vec<f32>]) -> Vec<(usize, Option<usize>, f32)>
         .collect()
 }
 
-/// Two-level Kuhn-Munkres assignment over unlocked rows and unlocked candidate columns:
-/// 1. Edges below `threshold` or `None` are masked with weight `-1`.
-/// 2. Each unlocked row has an unmatched virtual slot with weight `0`.
-/// 3. Each valid edge (`score >= threshold`) receives `MATCH_BONUS + scaled_score + tie_break`,
-///    where `MATCH_BONUS` is strictly greater than the maximum possible total score term of all rows.
-///    Therefore, the solver strictly maximizes the number of valid pairs first, and then maximizes
-///    total similarity deterministically.
+/// 面向未锁定行列的两级权重 Kuhn-Munkres（匈牙利）最优分配：
+/// 1. 低于 `threshold` 或为 `None` 的边赋权重 `-1`，严格劣于虚拟“未匹配”槽位（权重 `0`）；
+/// 2. 每个未锁定行对应一个权重为 `0` 的虚拟“未匹配”槽位；
+/// 3. 达标边（`score >= threshold`）赋权重 `MATCH_BONUS + scaled_score + tie_break`，
+///    其中 `MATCH_BONUS` 严格大于所有行分数项之和的上界；
+///    因此求解器**首先严格最大化达标配对数量**，再在同数量解中确定性最大化总相似度；
+///    在 `r_len * c_len <= 10_000` 时启用不可分离平局打破项，偏好对角线顺序。
 fn solve_unlocked_hungarian(
     sim_matrix: &[Vec<Option<f32>>],
     unlocked_rows: &[usize],
@@ -837,6 +853,8 @@ pub fn assign_matches(
     decisions
 }
 
+/// 分配核心实现：先抽取并扣除人工锁定约束（`locked_assignments`）占用的行与候选列，
+/// 再将剩余未锁定子问题交给匈牙利或贪心求解器，最后为每行填充 Top-K 候选、次优差距与复核原因。
 fn assign_matches_inner(
     raw_pages: &[PageRef],
     candidate_pages: &[PageRef],
@@ -993,8 +1011,8 @@ pub fn decisions_to_match_items(
         .collect()
 }
 
-/// Normalizes macOS APFS/HFS+ NFD Japanese kana combining marks (`\u{3099}`, `\u{309A}`)
-/// to NFC precomposed characters, then applies ASCII lowercase folding.
+/// 规范化文件名匹配键：将 macOS APFS/HFS+ 常见的 NFD 分解日文假名浊音/半浊音组合符（`\u{3099}`、`\u{309A}`）
+/// 预合成为 NFC 单字符，再执行 ASCII 小写折叠，避免跨平台同名失配。
 pub fn normalize_filename_key(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {

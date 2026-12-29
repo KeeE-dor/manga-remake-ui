@@ -1,3 +1,10 @@
+"""译图色阶匹配、边缘门控锐化、扫描白边裁切与越界像素清理。
+
+位于 `scripts/layout` 增强层（仅依赖 `protocol`），由入口 `scripts/koharu_layout.py`
+在 RoMa 几何对齐之后调用：先做色阶匹配与扫描白边裁切（为 `mask.compose` 提供更干净的
+`valid_bounds`），合成结束后再做锐化与越界区像素清理。
+"""
+
 import cv2
 import numpy as np
 
@@ -5,6 +12,7 @@ from layout.protocol import SHARPEN_STRONG, TONE_AUTO, TONE_GENTLE, TONE_OFF, _S
 
 
 def _build_tone_lut(b_lo, b_hi, t_lo, t_hi, strength, gamma):
+    """构造分段连续 gamma 色阶 LUT：暗部/亮部线性锚定端点防止断层，中间调按 gamma 曲线映射。"""
     x = np.arange(256, dtype=np.float32)
     mapped = np.empty(256, dtype=np.float32)
     lo_mask = x <= t_lo
@@ -19,6 +27,7 @@ def _build_tone_lut(b_lo, b_hi, t_lo, t_hi, strength, gamma):
 
 
 def _apply_top_tone_match(base, top, in_bounds, mode):
+    """将黑白译图的墨迹黑位与纸白亮位对齐到底图；彩图、暗像素不足或反差过平场景直接跳过。"""
     if mode == TONE_OFF:
         return top, 'off'
     step = 4 if (base.shape[0] * base.shape[1]) >= 400_000 else 1
@@ -30,11 +39,13 @@ def _apply_top_tone_match(base, top, in_bounds, mode):
     bs, ts = b_sub[ib_s], t_sub[ib_s]
     sat_b = bs.max(axis=1) - bs.min(axis=1)
     sat_t = ts.max(axis=1) - ts.min(axis=1)
+    # 彩图保护：95 分位通道差 >= 18 视为彩色画面，避免灰度统计 LUT 破坏色彩平衡
     if float(np.percentile(sat_b, 95)) >= 18.0 or float(np.percentile(sat_t, 95)) >= 18.0:
         return top, 'skip_color'
     bg = cv2.cvtColor(b_sub, cv2.COLOR_RGB2GRAY)[ib_s]
     tg = cv2.cvtColor(t_sub, cv2.COLOR_RGB2GRAY)[ib_s]
     bg_dark, tg_dark = bg[bg < 140], tg[tg < 160]
+    # 暗像素不足（如大面积纯白页）会导致黑位分位数失稳，直接跳过
     if bg_dark.size < 200 or tg_dark.size < 200:
         return top, 'skip_few_dark'
     b_lo, t_lo = float(np.percentile(bg_dark, 15)), float(np.percentile(tg_dark, 15))
@@ -55,6 +66,7 @@ def _apply_top_tone_match(base, top, in_bounds, mode):
     lut_top = cv2.LUT(top, lut)
     c0, c1, c2 = cv2.split(top)
     sat = cv2.subtract(cv2.max(cv2.max(c0, c1), c2), cv2.min(cv2.min(c0, c1), c2))
+    # 即使整页判定为黑白图，仍保留局部高饱和像素（如彩标/印章）的原色
     cmask = cv2.threshold(sat, 24, 255, cv2.THRESH_BINARY)[1]
     if cv2.countNonZero(cmask):
         cv2.copyTo(top, cmask, lut_top)
@@ -62,6 +74,7 @@ def _apply_top_tone_match(base, top, in_bounds, mode):
 
 
 def _apply_top_sharpen(top, level):
+    """边缘门控非锐化掩蔽：仅在梯度超过阈值处分级增强，避免放大平坦纸面的扫描噪点。"""
     preset = _SHARPEN_PRESETS.get(level)
     if preset is None:
         return top
@@ -81,6 +94,7 @@ def _apply_top_sharpen(top, level):
 
 
 def _trim_residual_white_slit(ib_m, bg_m, tg_m, rows, start_cols, max_extra=8):
+    """主白边裁切后再按行向内逐像素吞掉残留的细白缝，防止底图暗线处透出白边。"""
     axis = ib_m.shape[1]
     slit = (tg_m >= 230) & (bg_m < 200)
     active = rows.copy()
@@ -145,6 +159,7 @@ def _trim_white_scan_side(ib_m, bg_m, tg_m, max_rim):
 
 
 def _trim_white_scan_rim(base_gray, top_gray, in_bounds):
+    """通过视图旋转/转置复用单边扫描逻辑，裁掉译图四边疑似扫描白边并收缩 `in_bounds`。"""
     h, w = base_gray.shape[:2]
     max_rim = max(28, min(48, int(round(min(h, w) * 0.025))))
     ib = in_bounds.copy()
@@ -160,6 +175,7 @@ def _trim_white_scan_rim(base_gray, top_gray, in_bounds):
 
 
 def _clean_oob_pixels(base, top, in_bounds, mask):
+    """清理几何越界区像素：蒙版外回填底图保持连续，蒙版内涂纸白中位色以擦除残留日文。"""
     if in_bounds.all():
         return top
     top = top.copy()

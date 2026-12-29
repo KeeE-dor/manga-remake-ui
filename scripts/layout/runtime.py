@@ -1,3 +1,9 @@
+"""模型完整性校验、设备选型、显存水位策略及 RF-DETR / RoMa 运行时封装。
+
+位于 `scripts/layout` 运行时层（依赖 `protocol` 与 `geometry`），被 `align`（调用全局单例
+`load_roma` 及显存卸载辅助函数）和入口 `scripts/koharu_layout.py`（持有 `Detector` 实例）使用。
+"""
+
 import contextlib
 import hashlib
 import json
@@ -29,6 +35,7 @@ _DEFAULT_MODEL_SPECS = {
 
 
 def _load_model_spec(name):
+    """优先从 `scripts/models_manifest.json` 读取模型预期大小与 SHA-256，缺失时回退内置默认值。"""
     default_size, default_sha = _DEFAULT_MODEL_SPECS[name]
     manifest_path = Path(__file__).resolve().parents[1] / 'models_manifest.json'
     try:
@@ -45,6 +52,7 @@ ROMA_WEIGHT_SIZE, ROMA_WEIGHT_SHA = _load_model_spec('roma.pt')
 
 
 def verify_file_integrity(path, expected_size, expected_sha256):
+    """加载权重前先比对字节大小再分块计算 SHA-256，拦截损坏或不完整下载。"""
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"{p.name} 缺失或不存在: {p}")
@@ -76,6 +84,7 @@ def _mps_available():
 
 
 def _resolve_device():
+    """推理设备选型优先级：强制 CPU 环境变量 > CUDA > MPS > CPU。"""
     if os.environ.get('MANGA_LAYOUT_FORCE_CPU') == '1':
         return 'cpu'
     if torch.cuda.is_available():
@@ -113,7 +122,9 @@ def _trim_cuda_cache(detector):
         _release_cuda()
 
 
+# 一旦双模型常驻 CUDA 发生 OOM，进程内永久降级为串行卸载模式，避免后续每页反复 OOM 重试
 _KEEP_BOTH_OOM_DISABLED = False
+# 未显式指定 MANGA_LAYOUT_KEEP_BOTH_ON_CUDA 时，仅当可用显存（含缓存）不低于该水位（GB）才双模型常驻
 _DEFAULT_KEEP_BOTH_MIN_FREE_GB = 4.0
 
 
@@ -131,6 +142,7 @@ def _parse_min_free_gb():
 
 
 def _should_keep_both_on_cuda():
+    """决定是否让 RF-DETR 与 RoMa 同时驻留 CUDA，降低单卡低显存 OOM 风险。"""
     if _KEEP_BOTH_OOM_DISABLED or os.environ.get('MANGA_LAYOUT_FORCE_CPU') == '1':
         return False
     raw = os.environ.get('MANGA_LAYOUT_KEEP_BOTH_ON_CUDA')
@@ -146,6 +158,7 @@ def _should_keep_both_on_cuda():
     try:
         free_bytes, _total_bytes = torch.cuda.mem_get_info()
         try:
+            # 计入 PyTorch 分配器已保留但未分配的空闲缓存，避免高估显存紧张程度
             cached_free = max(0, int(torch.cuda.memory_reserved()) - int(torch.cuda.memory_allocated()))
             free_bytes += cached_free
         except Exception:
@@ -156,6 +169,7 @@ def _should_keep_both_on_cuda():
 
 
 def _load_koharu_weights(net, weights):
+    """严格校对 koharu 权重键；仅允许缺失新版 rfdetr 新增的 `_kp_active_mask` 缓冲。"""
     missing, unexpected = net.load_state_dict(load_file(str(weights)), strict=False)
     allowed_missing = {k for k in missing if k == '_kp_active_mask' or k.endswith('._kp_active_mask')}
     blocking = [k for k in missing if k not in allowed_missing]
@@ -164,6 +178,7 @@ def _load_koharu_weights(net, weights):
 
 
 class Detector:
+    """RF-DETR 分割检测器封装，支持按需在 GPU/CPU 间迁移以配合 RoMa 共享显存。"""
     def __init__(self, weights):
         t0 = time.perf_counter()
         verify_file_integrity(weights, WEIGHT_SIZE, WEIGHT_SHA)
@@ -185,6 +200,7 @@ class Detector:
         )
 
     def move_to(self, target):
+        """仅在目标设备变化时搬运权重；回退 CPU 时立即清空 GPU 缓存以腾出显存给 RoMa。"""
         if self._on_device != target:
             self.net.to(target)
             self._on_device = target
@@ -234,11 +250,13 @@ class Detector:
         return _postprocess_kept_masks(kept_masks, h, w)
 
 
+# 进程级 RoMa 单例与其当前所在设备，避免每页重复从磁盘加载约 1.1 GB 权重
 _ROMA = None
 _ROMA_DEVICE = 'cpu'
 
 
 def _set_roma_device(target_device):
+    """同步 romav2 子模块中的全局 `device` 引用，确保设备迁移后张量分配位置一致。"""
     dev = torch.device(target_device)
     for name, mod in list(sys.modules.items()):
         if (name == 'romav2' or name.startswith('romav2.')) and isinstance(getattr(mod, 'device', None), torch.device):
@@ -246,6 +264,7 @@ def _set_roma_device(target_device):
 
 
 def load_roma(root):
+    """懒加载全局单例 RoMaV2；劫持 torch.hub 以完全离线地从本地仓库加载 DINOv3 与权重。"""
     global _ROMA, _ROMA_DEVICE
     if _ROMA is None:
         t0 = time.perf_counter()

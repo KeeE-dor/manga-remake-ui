@@ -1,10 +1,17 @@
+//! 图像融合原语模块。
+//!
+//! 提供无第三方依赖的逐像素精确整数 SoftAlpha 混合实现，用于在底图上按蒙版叠加重嵌图层。
+
 use image::{GrayImage, Rgb, RgbImage};
 
-/// Exact integer SoftAlpha compositing per Section 3.2:
-/// `round((base * (255 - mask) + top * mask) / 255)` computed independently per channel.
+/// 按逐通道精确整数公式执行 SoftAlpha 合成：
+/// `round((base * (255 - mask) + top * mask) / 255)`，整数实现通过 `+ 127` 实现四舍五入。
 ///
-/// - When `mask` is `None`, `top` is composited as fully opaque (`m = 255`) wherever it lies in bounds.
-/// - When `mask` is `Some(m)`, pixels outside either `top` or `m` keep `base`.
+/// 边界与尺寸不匹配回退语义：
+/// - `top` 超出 `(x, y)` 边界的像素保留 `base` 原值，不截断或 panic；
+/// - `mask` 为 `None` 时，`top` 在其有效范围内按完全不透明（`m = 255`）直接覆盖；
+/// - `mask` 为 `Some(m)` 时，超出 `m` 边界的像素同样安全回退保留 `base` 原值；
+/// - `m == 0` 直接跳过，`m == 255` 直接拷贝 `top`，避免无意义的乘除运算。
 pub fn blend_soft_alpha_opt(base: &RgbImage, top: &RgbImage, mask: Option<&GrayImage>) -> RgbImage {
     let (w, h) = base.dimensions();
     let mut out = base.clone();
