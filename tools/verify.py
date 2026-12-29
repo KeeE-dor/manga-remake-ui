@@ -373,7 +373,47 @@ def _run_p2_full_onnx_smoke(models_dir: Path) -> dict[str, Any]:
     return {"passed": all_ok, "models": details, "diagnostics": diag}
 
 
-def _locate_required_pair(raw_imgs: list[Path], top_imgs: list[Path], target_id: str) -> tuple[Path, Path] | None:
+def _load_baseline_pair_fingerprints(baseline_path: Path) -> dict[str, tuple[str, str]]:
+    """Map target_id -> (raw_sha256, top_sha256) from baseline.json if present."""
+    if not baseline_path.is_file():
+        return {}
+    try:
+        data = json.loads(baseline_path.read_text(encoding="utf-8"))
+        real = data.get("real_dual_mode", {})
+        files = real.get("target_availability", {}).get("files", [])
+        pages = real.get("rust_reference", {}).get("pages", [])
+        by_anon = {p.get("anon_id"): p for p in pages if isinstance(p, dict)}
+        out: dict[str, tuple[str, str]] = {}
+        for f in files:
+            tid = f.get("target_id")
+            page = by_anon.get(f.get("anon_id"))
+            if tid and page and page.get("raw_sha256") and page.get("top_sha256"):
+                out[str(tid)] = (str(page["raw_sha256"]), str(page["top_sha256"]))
+        return out
+    except Exception:
+        return {}
+
+
+def _locate_required_pair(
+    raw_imgs: list[Path],
+    top_imgs: list[Path],
+    target_id: str,
+    expected_fingerprints: dict[str, tuple[str, str]] | None = None,
+) -> tuple[Path, Path] | dict[str, Any] | None:
+    from tools.reference.khl_capture import _sha256_file_hex
+
+    fp = (expected_fingerprints or {}).get(target_id)
+    if fp is not None:
+        exp_raw, exp_top = fp
+        raw_fp = next((p for p in raw_imgs if _sha256_file_hex(p) == exp_raw), None)
+        top_fp = next((p for p in top_imgs if _sha256_file_hex(p) == exp_top), None)
+        if raw_fp is not None and top_fp is not None:
+            return {"status": "matched", "pair": (raw_fp, top_fp), "fingerprint_verified": True}
+        stem_raw = next((p for p in raw_imgs if p.stem == target_id), None)
+        stem_top = next((p for p in top_imgs if p.stem == target_id), None)
+        if stem_raw is not None or stem_top is not None:
+            return {"status": "fingerprint_mismatch", "target_id": target_id, "pair": None, "fingerprint_verified": False}
+        return None
     raw_match = next((p for p in raw_imgs if p.stem == target_id), None)
     top_match = next((p for p in top_imgs if p.stem == target_id), None)
     if raw_match is None or top_match is None:
@@ -388,7 +428,7 @@ def _run_p2_real_dual_prior_diff(
     opts_text: bytes,
     opts_plain: bytes,
 ) -> dict[str, Any]:
-    from tools.reference.khl_capture import _ctd_predict_prob, _read_rgb_in_memory
+    from tools.reference.khl_capture import _ctd_predict_prob_rust_exact, _git_head_sha, _read_rgb_in_memory
     from tools.reference.p2_khl_diff import run_khl1_vs_direct_diff
     from manga_remake.inference.layout_service import LayoutInferenceService
     from manga_remake.inference.onnx_service import OnnxSessionManager
@@ -397,21 +437,31 @@ def _run_p2_real_dual_prior_diff(
     svc = LayoutInferenceService(models_dir=models_dir)
     results: dict[str, Any] = {}
     all_ok = True
+    ctd_device = "unknown"
+    ctd_providers: list[str] = []
     try:
-        ctd_sess = mgr.get_session("ctd.onnx").session
+        ctd_cached = mgr.get_session("ctd.onnx")
+        ctd_sess = ctd_cached.session
+        ctd_device = str(ctd_cached.actual_device)
+        ctd_providers = list(ctd_cached.active_providers)
         for tid in ("005", "006"):
             raw_path, top_path = pairs[tid]
             base_rgb = _read_rgb_in_memory(raw_path)
             top_rgb = _read_rgb_in_memory(top_path)
-            base_prior = _ctd_predict_prob(ctd_sess, base_rgb)
-            top_prior = _ctd_predict_prob(ctd_sess, top_rgb)
+            base_prior = _ctd_predict_prob_rust_exact(
+                ctd_sess, base_rgb, tiled_inference=True, tile_size=1024, tile_overlap=192
+            )
+            top_prior = _ctd_predict_prob_rust_exact(
+                ctd_sess, top_rgb, tiled_inference=True, tile_size=1024, tile_overlap=192
+            )
             for mode_name, opts in (("TextOnly", opts_text), ("PlainBubble", opts_plain)):
                 res = run_khl1_vs_direct_diff(
                     rs_root, models_dir, base_rgb, top_rgb, base_prior, top_prior, opts,
                     use_roma=True, service=svc,
                 )
                 ok = (
-                    res.get("top_diff_px") == 0
+                    res.get("passed") is True
+                    and res.get("top_diff_px") == 0
                     and res.get("mask_diff_px") == 0
                     and res.get("text_diff_px") == 0
                     and int(res.get("changed_px", 0)) > 0
@@ -427,6 +477,9 @@ def _run_p2_real_dual_prior_diff(
     return {
         "available": True,
         "passed": all_ok and cache_ok,
+        "ctd_device": ctd_device,
+        "ctd_providers": ctd_providers,
+        "rs_git_head": _git_head_sha(rs_root),
         "detector_load_count": det_loads,
         "roma_load_count": roma_loads,
         "cases": results,
@@ -462,13 +515,30 @@ def _run_p2_full(rs_root: Path, run_dir: Path, raw_dir: Path, top_dir: Path) -> 
 
     raw_imgs = _scan_dir_images(raw_dir)
     top_imgs = _scan_dir_images(top_dir)
-    p005 = _locate_required_pair(raw_imgs, top_imgs, "005")
-    p006 = _locate_required_pair(raw_imgs, top_imgs, "006")
+    expected_fps = _load_baseline_pair_fingerprints(PROJECT_ROOT / "docs" / "migration" / "baseline.json")
+    p005 = _locate_required_pair(raw_imgs, top_imgs, "005", expected_fingerprints=expected_fps)
+    p006 = _locate_required_pair(raw_imgs, top_imgs, "006", expected_fingerprints=expected_fps)
+    mismatches = [
+        tid for tid, item in (("005", p005), ("006", p006))
+        if isinstance(item, dict) and item.get("status") == "fingerprint_mismatch"
+    ]
+    if mismatches:
+        report["khl1_diff_real_in_memory"] = {"available": True, "passed": False, "reason": "fingerprint_mismatch", "targets": mismatches}
+        report["exit_code"] = EXIT_FAIL
+        _write_outputs(run_dir, report)
+        return EXIT_FAIL, report
     if not raw_imgs or not top_imgs or p005 is None or p006 is None:
         report["khl1_diff_real_in_memory"] = {"available": False, "reason": "missing_required_real_pairs_005_006"}
         report["exit_code"] = EXIT_ENV_MISSING
         _write_outputs(run_dir, report)
         return EXIT_ENV_MISSING, report
+
+    pair_005 = p005["pair"] if isinstance(p005, dict) else p005
+    pair_006 = p006["pair"] if isinstance(p006, dict) else p006
+    fp_verified = bool(
+        isinstance(p005, dict) and p005.get("fingerprint_verified")
+        and isinstance(p006, dict) and p006.get("fingerprint_verified")
+    )
 
     onnx_smoke = _run_p2_full_onnx_smoke(models_dir)
     synth = build_synthetic_scenarios()["text_shift"]
@@ -481,8 +551,10 @@ def _run_p2_full(rs_root: Path, run_dir: Path, raw_dir: Path, top_dir: Path) -> 
         rs_root, models_dir, synth.base, synth.top, synth.prior, None, opts_plain, use_roma=False
     )
     real_diff = _run_p2_real_dual_prior_diff(
-        rs_root, models_dir, {"005": p005, "006": p006}, opts_text, opts_plain
+        rs_root, models_dir, {"005": pair_005, "006": pair_006}, opts_text, opts_plain
     )
+    if fp_verified:
+        real_diff["fingerprint_verified"] = True
 
     report["onnx_smoke"] = onnx_smoke
     report["khl1_diff_synthetic"] = {"text_only": diff_synth_text, "plain_bubble": diff_synth_plain}

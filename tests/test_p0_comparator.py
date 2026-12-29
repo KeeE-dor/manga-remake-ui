@@ -15,6 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from tools.reference.comparator import (
+    ERROR_BUDGET_POLICIES,
     blend_soft_alpha_exact,
     compare_against_frozen_baseline,
     compare_stage_summaries,
@@ -23,6 +24,7 @@ from tools.reference.comparator import (
     run_fault_injection_calibration,
 )
 from tools.reference.khl_capture import (
+    _ctd_predict_prob_rust_exact,
     classify_sample_identities,
     evaluate_calibration_diffs,
     parse_khl_response_frames,
@@ -174,60 +176,237 @@ def test_calibration_diffs_fails_on_1px_error():
 def _make_sample_frozen_report() -> dict:
     row = {
         "anon_id": "real_01",
+        "gpu_flag": 1,
         "raw_objs": 3,
         "top_objs": 2,
         "route": "roma",
         "mask_nonzero_px": 100,
+        "text_nonzero_px": 40,
         "mask_sha16": "0123456789abcdef",
         "blended_sha16": "fedcba9876543210",
+        "error_code": None,
     }
+    decision = {
+        "raw_idx": 0,
+        "matched_idx": 0,
+        "status": "Confirmed",
+        "score": 0.92,
+        "second_best_gap": 0.15,
+    }
+    prior_entry = {"anon_id": "real_01", "hw": [16, 16], "sha256_u8": "a" * 64, "nonzero_px": 10}
+    align_entry = {"raw_idx": 0, "matched_idx": 0, "mode_used": "DirectResize", "aligned_sha16": "1" * 16}
     return {
+        "env": {"legacy_repo": {"commit_ref": "9329b39caad6aff336a9d1757b655ce232e84f52"}},
         "models_verified": {"models": {"ctd.onnx": {"sha256": "abc"}}},
         "checks": {
-            "grayscale_matrix": {"core_passed": 76, "boundary_results": []},
+            "grayscale_matrix": {"core_passed": 76, "boundary_results": [{"idx": i} for i in range(12)]},
             "synthetic_replay": {
                 "modes": {
-                    "TextOnly": {"mask_nonzero_px": 42, "max_mask_diff_px": 0},
-                    "PlainBubble": {"mask_nonzero_px": 50, "max_mask_diff_px": 0},
+                    "TextOnly": {"mask_nonzero_px": 42, "max_mask_diff_px": 0, "max_blend_diff_px": 0},
+                    "PlainBubble": {"mask_nonzero_px": 50, "max_mask_diff_px": 0, "max_blend_diff_px": 0},
                 }
             },
         },
         "real_dual_mode": {
+            "pair_count": 1,
+            "anon_pages": [{"anon_id": "real_01", "raw_sha12": "111111111111", "top_sha12": "222222222222"}],
+            "target_availability": {
+                "target_status": {"005": "exact_stem_unverified_fingerprint"},
+                "files": [{"anon_id": "real_01", "sha256_prefix": "111111111111", "status": "exact_stem_unverified_fingerprint", "target_id": "005"}],
+            },
             "cold_warm_calibration": {"passed": True, "text_only_mask_diff_max_px": 0},
             "rust_reference": {
-                "suite1_dinov2": {"decisions": [{"raw_idx": 0, "matched_idx": 0, "status": "Confirmed"}]},
-                "suite2_resnet50": {"decisions": [{"raw_idx": 0, "matched_idx": 0, "status": "Confirmed"}]},
+                "rs_git_head": "deadbeef1234",
+                "runtime_devices": {"requested_use_gpu": False, "matcher": {"provider": "cpu", "device": "cpu"}},
+                "pages": [{
+                    "anon_id": "real_01",
+                    "raw_sha256": "1" * 64,
+                    "top_sha256": "2" * 64,
+                    "raw_hw": [16, 16],
+                    "top_hw": [16, 16],
+                }],
+                "synthetic_preprocess": {
+                    "shape": [1, 3, 224, 224],
+                    "sha256_f32_le": "f" * 64,
+                    "pad_top_left_rgb": [0.0, 0.0, 0.0],
+                },
+                "suite1_dinov2": {
+                    "model_id": "dinov2_vits14.onnx",
+                    "threshold": 0.70,
+                    "raw_embedding_sha16s": ["a" * 16],
+                    "top_embedding_sha16s": ["b" * 16],
+                    "sim_matrix": [[0.92]],
+                    "decisions": [dict(decision)],
+                },
+                "suite2_resnet50": {
+                    "model_id": "matcher_resnet50.onnx",
+                    "threshold": 0.75,
+                    "raw_embedding_sha16s": ["c" * 16],
+                    "top_embedding_sha16s": ["d" * 16],
+                    "sim_matrix": [[0.93]],
+                    "decisions": [dict(decision, score=0.93)],
+                },
+                "coarse_align_suite1_xfeat": [dict(align_entry)],
+                "coarse_align_suite2_direct": [dict(align_entry)],
+                "ctd_priors": {
+                    "suite1_raw": [dict(prior_entry)],
+                    "suite1_top": [dict(prior_entry)],
+                    "suite2_raw": [dict(prior_entry)],
+                    "suite2_top": [dict(prior_entry)],
+                },
             },
-            "suite1_rows": [dict(row)],
+            "python_vs_rust_matcher": {
+                "passed": True,
+                "tensor_mae": 0.002,
+                "pad_exact_match": True,
+                "dinov2_sim_max_abs_diff": 0.01,
+                "dinov2_top1_exact_match": True,
+                "dinov2_threshold_crossings": 0,
+                "dinov2_review_gap_crossings": 0,
+                "resnet50_sim_max_abs_diff": 0.01,
+                "resnet50_top1_exact_match": True,
+                "resnet50_threshold_crossings": 0,
+                "resnet50_review_gap_crossings": 0,
+            },
+            "python_vs_rust_ctd": {"passed": True, "max_mae_u8": 0.5, "min_iou_128": 0.99},
+            "suite1_text_rows": [dict(row)],
+            "suite1_plain_rows": [dict(row)],
             "suite2_text_rows": [dict(row)],
             "suite2_plain_rows": [dict(row)],
         },
     }
 
 
-def test_frozen_baseline_comparator_rejects_1px_and_pair_drift():
+def _mutate_case(kind: str, r: dict) -> None:
+    real = r["real_dual_mode"]
+    rust = real["rust_reference"]
+    if kind == "mask_plus_1px":
+        real["suite1_text_rows"][0]["mask_nonzero_px"] = 101
+    elif kind == "mask_sha_tamper":
+        real["suite2_plain_rows"][0]["mask_sha16"] = "ffffffffffffffff"
+    elif kind == "dino_top1_false":
+        real["python_vs_rust_matcher"]["dinov2_top1_exact_match"] = False
+    elif kind == "r50_top1_false":
+        real["python_vs_rust_matcher"]["resnet50_top1_exact_match"] = False
+    elif kind == "pad_exact_false":
+        real["python_vs_rust_matcher"]["pad_exact_match"] = False
+    elif kind == "dino_sim_diff_1":
+        real["python_vs_rust_matcher"]["dinov2_sim_max_abs_diff"] = 1.0
+    elif kind == "dino_th_crossing_1":
+        real["python_vs_rust_matcher"]["dinov2_threshold_crossings"] = 1
+    elif kind == "sim_matrix_zero":
+        rust["suite1_dinov2"]["sim_matrix"] = [[0]]
+    elif kind == "raw_emb_sha_tamper":
+        rust["suite1_dinov2"]["raw_embedding_sha16s"] = ["z" * 16]
+    elif kind == "text_nonzero_neg1":
+        real["suite1_text_rows"][0]["text_nonzero_px"] = -1
+    elif kind == "anon_pages_tamper":
+        real["anon_pages"][0]["raw_sha12"] = "000000000000"
+    elif kind == "rust_pages_tamper":
+        rust["pages"][0]["top_sha256"] = "9" * 64
+    elif kind == "target_avail_tamper":
+        real["target_availability"]["files"][0]["target_id"] = "006"
+    elif kind == "coarse_align_sha":
+        rust["coarse_align_suite1_xfeat"][0]["aligned_sha16"] = "0" * 16
+    elif kind == "ctd_priors_sha":
+        rust["ctd_priors"]["suite1_raw"][0]["sha256_u8"] = "0" * 64
+    elif kind == "py_vs_rs_ctd_fail":
+        real["python_vs_rust_ctd"]["passed"] = False
+    elif kind == "rs_git_head_tamper":
+        rust["rs_git_head"] = "cafebabe"
+    elif kind == "runtime_devices_tamper":
+        rust["runtime_devices"]["requested_use_gpu"] = True
+    elif kind == "missing_suite1_plain":
+        del real["suite1_plain_rows"]
+    elif kind == "calib_1px_fail":
+        real["cold_warm_calibration"]["text_only_mask_diff_max_px"] = 1
+    elif kind == "model_sha_tamper":
+        r["models_verified"]["models"]["ctd.onnx"]["sha256"] = "tampered"
+
+
+def test_frozen_baseline_comparator_self_match_and_error_budget_policies():
+    import copy
+
+    assert set(ERROR_BUDGET_POLICIES.keys()) == {
+        "same_input_algorithm_replay",
+        "same_device_worker_vs_direct",
+        "cross_library_preprocess_and_ctd",
+        "cross_device_matching_invariance",
+    }
+    base = _make_sample_frozen_report()
+    res = compare_against_frozen_baseline(base, copy.deepcopy(base), max_mask_diff_px=0)
+    assert res["passed"] is True
+    assert res["first_diff"] is None
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "mask_plus_1px",
+        "mask_sha_tamper",
+        "dino_top1_false",
+        "r50_top1_false",
+        "pad_exact_false",
+        "dino_sim_diff_1",
+        "dino_th_crossing_1",
+        "sim_matrix_zero",
+        "raw_emb_sha_tamper",
+        "text_nonzero_neg1",
+        "anon_pages_tamper",
+        "rust_pages_tamper",
+        "target_avail_tamper",
+        "coarse_align_sha",
+        "ctd_priors_sha",
+        "py_vs_rs_ctd_fail",
+        "rs_git_head_tamper",
+        "runtime_devices_tamper",
+        "missing_suite1_plain",
+        "calib_1px_fail",
+        "model_sha_tamper",
+    ],
+)
+def test_frozen_baseline_comparator_rejects_every_fault(kind: str):
     import copy
 
     base = _make_sample_frozen_report()
-    assert compare_against_frozen_baseline(base, copy.deepcopy(base), max_mask_diff_px=0)["passed"] is True
+    cand = copy.deepcopy(base)
+    _mutate_case(kind, cand)
+    res = compare_against_frozen_baseline(base, cand, max_mask_diff_px=0)
+    assert res["passed"] is False, f"expected failure for {kind}"
+    assert res["first_diff"] is not None
 
-    px_drift = copy.deepcopy(base)
-    px_drift["real_dual_mode"]["suite1_rows"][0]["mask_nonzero_px"] = 101
-    res_px = compare_against_frozen_baseline(base, px_drift, max_mask_diff_px=0)
-    assert res_px["passed"] is False
-    assert res_px["first_diff"]["section"] == "real_dual_mode.suite1_rows"
 
-    sha_drift = copy.deepcopy(base)
-    sha_drift["real_dual_mode"]["suite2_plain_rows"][0]["mask_sha16"] = "ffffffffffffffff"
-    res_sha = compare_against_frozen_baseline(base, sha_drift, max_mask_diff_px=0)
-    assert res_sha["passed"] is False
-    assert res_sha["first_diff"]["section"] == "real_dual_mode.suite2_plain_rows"
+def test_ctd_predict_prob_rust_exact_global_plus_tiled_and_small_global():
+    class _DummyInp:
+        name = "input"
 
-    pair_drift = copy.deepcopy(base)
-    pair_drift["real_dual_mode"]["rust_reference"]["suite2_resnet50"]["decisions"][0]["matched_idx"] = 1
-    res_pair = compare_against_frozen_baseline(base, pair_drift, max_mask_diff_px=0)
-    assert res_pair["passed"] is False
-    assert res_pair["first_diff"]["section"] == "real_dual_mode.rust_reference.suite2_resnet50"
+    class _MockCtdSession:
+        def __init__(self, fill_global: float, fill_tile: float) -> None:
+            self.fill_global = fill_global
+            self.fill_tile = fill_tile
+            self.calls = 0
+
+        def get_inputs(self):
+            return [_DummyInp()]
+
+        def run(self, _names, _feed):
+            self.calls += 1
+            val = self.fill_global if self.calls == 1 else self.fill_tile
+            return [np.full((1, 1, 1024, 1024), val, dtype=np.float32)]
+
+    big = np.zeros((1200, 1100, 3), dtype=np.uint8)
+    sess_big = _MockCtdSession(fill_global=0.2, fill_tile=0.8)
+    out_big = _ctd_predict_prob_rust_exact(sess_big, big, tiled_inference=True, tile_size=1024, tile_overlap=192)
+    assert sess_big.calls == 5  # 1 global + 4 tiles (2x2)
+    assert out_big.shape == (1200, 1100)
+    assert int(out_big.min()) == 204  # max(51, 204)
+
+    small = np.zeros((800, 600, 3), dtype=np.uint8)
+    sess_small = _MockCtdSession(fill_global=0.5, fill_tile=0.9)
+    out_small = _ctd_predict_prob_rust_exact(sess_small, small, tiled_inference=False)
+    assert sess_small.calls == 1
+    assert out_small.shape == (800, 600)
+    assert int(out_small.max()) == 128
 
 
 def test_sample_identity_rejects_ambiguous_substring_025(tmp_path: Path):

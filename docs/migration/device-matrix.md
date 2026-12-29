@@ -44,5 +44,7 @@ Policy:
 
 - All inference diagnostics emit structured JSON lines (`@INFER_LOG ...`) strictly to `sys.stderr`, never `sys.stdout`.
 - `requested_device` (`auto | cuda | mps | cpu`) is tracked separately from `actual_device`.
-- GPU initialization failure triggers a visible warning and CPU fallback only when `allow_cpu_fallback=True`.
-- Simulated OOM fault drills (`tests/test_inference_faults.py`) are strictly separated from real GPU runs in reports.
+- `MANGA_LAYOUT_FORCE_CPU=1` takes highest priority over explicit `cuda`/`mps` requests in `layout/runtime.py::_resolve_device` (verified in P2.2).
+- GPU initialization or MPS runtime failure triggers a visible warning and CPU fallback only when `allow_cpu_fallback=True`; when `allow_cpu_fallback=False`, both ONNX (`OnnxSessionManager`) and PyTorch (`Detector` / RoMa) raise immediately without silent CPU fallback.
+- Cross-device numerical parity budgets are tracked separately from same-device `0 px` deterministic replay (`tools/reference/comparator.py::ERROR_BUDGET_POLICIES`): e.g. CTD CPU vs CUDA produces minor floating-point mask shifts (`1–9 px` on `005`/`006`), whereas same-input/same-device KHL1 vs Direct Python remains strictly `0 px`.
+- Simulated OOM fault drills (`tests/test_inference_faults.py`) are strictly separated from real GPU runs in reports; `LayoutInferenceService` isolates OOM downgrade and RoMa device state per instance via `LayoutRuntimeState`.

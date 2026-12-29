@@ -6,8 +6,10 @@ from contextlib import contextmanager
 import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -319,53 +321,142 @@ def _run_khl_worker_once(
     }
 
 
+def _rust_round_half_away(x: float) -> int:
+    """Match Rust f32::round() for non-negative values."""
+    return int(math.floor(x + 0.5))
+
+
 def _ctd_predict_prob(session: Any, img_rgb: np.ndarray) -> np.ndarray:
-    """ComicTextDetector ONNX preprocessing matching Rust segment.rs."""
+    """ComicTextDetector ONNX preprocessing matching Rust segment.rs (anti-aliased bilinear)."""
+    from PIL import Image
+
     h, w = img_rgb.shape[:2]
     side = 1024
     scale = side / float(max(w, h))
-    rw = max(1, min(side, int(round(w * scale))))
-    rh = max(1, min(side, int(round(h * scale))))
-    resized = img_rgb if (rw == w and rh == h) else cv2.resize(img_rgb, (rw, rh), interpolation=cv2.INTER_LINEAR)
+    rw = max(1, min(side, _rust_round_half_away(w * scale)))
+    rh = max(1, min(side, _rust_round_half_away(h * scale)))
+    if rw == w and rh == h:
+        resized = img_rgb
+    else:
+        resized = np.asarray(
+            Image.fromarray(img_rgb).resize((rw, rh), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
     buf = np.zeros((1, 3, side, side), dtype=np.float32)
     buf[0, :, :rh, :rw] = np.transpose(resized.astype(np.float32) / 255.0, (2, 0, 1))
     inp_name = session.get_inputs()[0].name
     seg = session.run(["seg"], {inp_name: buf})[0]
     prob = np.clip(seg[0, 0, :rh, :rw], 0.0, 1.0)
-    mask = np.rint(prob * 255.0).astype(np.uint8)
+    mask = np.clip(np.floor(prob * 255.0 + 0.5), 0.0, 255.0).astype(np.uint8)
     if rw == w and rh == h:
         return mask
-    return cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
+    return np.asarray(
+        Image.fromarray(mask, mode="L").resize((w, h), Image.Resampling.BILINEAR),
+        dtype=np.uint8,
+    )
+
+
+def _ctd_tiled_inference_prob(
+    session: Any,
+    img_rgb: np.ndarray,
+    tile_size: int = 1024,
+    tile_overlap: int = 192,
+) -> np.ndarray:
+    """Tiled CTD inference strictly matching Rust segment.rs:211-333."""
+    h, w = img_rgb.shape[:2]
+    if w == 0 or h == 0:
+        return np.zeros((h, w), dtype=np.uint8)
+    tile_w = min(max(tile_size, 64), w)
+    tile_h = min(max(tile_size, 64), h)
+    overlap = min(tile_overlap, tile_w // 2, tile_h // 2)
+    stride_x = max(1, tile_w - overlap)
+    stride_y = max(1, tile_h - overlap)
+
+    xs: list[int] = []
+    x = 0
+    while True:
+        start = max(0, w - tile_w) if x + tile_w >= w else x
+        if not xs or xs[-1] != start:
+            xs.append(start)
+        if start + tile_w >= w:
+            break
+        x += stride_x
+
+    ys: list[int] = []
+    y = 0
+    while True:
+        start = max(0, h - tile_h) if y + tile_h >= h else y
+        if not ys or ys[-1] != start:
+            ys.append(start)
+        if start + tile_h >= h:
+            break
+        y += stride_y
+
+    accum_val = np.zeros((h, w), dtype=np.float32)
+    accum_weight = np.zeros((h, w), dtype=np.float32)
+    for ty in ys:
+        for tx in xs:
+            cw = min(tile_w, w - tx)
+            ch = min(tile_h, h - ty)
+            tile = img_rgb[ty:ty + ch, tx:tx + cw]
+            pred = _ctd_predict_prob(session, tile).astype(np.float32)
+            has_left = tx > 0
+            has_right = tx + cw < w
+            has_top = ty > 0
+            has_bottom = ty + ch < h
+            if cw > 1 and overlap > 0:
+                px = np.arange(cw, dtype=np.float32)
+                left_w = np.minimum((px + 1.0) / float(overlap), 1.0) if has_left else np.ones(cw, dtype=np.float32)
+                right_w = np.minimum((float(cw - 1) - px + 1.0) / float(overlap), 1.0) if has_right else np.ones(cw, dtype=np.float32)
+                wx_lut = np.minimum(left_w, right_w)
+            else:
+                wx_lut = np.ones(cw, dtype=np.float32)
+            if ch > 1 and overlap > 0:
+                py = np.arange(ch, dtype=np.float32)
+                top_w = np.minimum((py + 1.0) / float(overlap), 1.0) if has_top else np.ones(ch, dtype=np.float32)
+                bot_w = np.minimum((float(ch - 1) - py + 1.0) / float(overlap), 1.0) if has_bottom else np.ones(ch, dtype=np.float32)
+                wy_lut = np.minimum(top_w, bot_w)
+            else:
+                wy_lut = np.ones(ch, dtype=np.float32)
+            weight = np.maximum(wy_lut[:, None] * wx_lut[None, :], 1e-3).astype(np.float32)
+            accum_val[ty:ty + ch, tx:tx + cw] += pred * weight
+            accum_weight[ty:ty + ch, tx:tx + cw] += weight
+
+    out = np.zeros((h, w), dtype=np.uint8)
+    valid = accum_weight > 0.0
+    out[valid] = np.clip(np.floor(accum_val[valid] / accum_weight[valid] + 0.5), 0.0, 255.0).astype(np.uint8)
+    return out
+
+
+def _ctd_predict_prob_rust_exact(
+    session: Any,
+    img_rgb: np.ndarray,
+    *,
+    tiled_inference: bool = True,
+    tile_size: int = 1024,
+    tile_overlap: int = 192,
+) -> np.ndarray:
+    """Faithfully replicate Rust ComicTextDetectorOnnx::predict_prob_map."""
+    h, w = img_rgb.shape[:2]
+    if max(h, w) > 1024:
+        global_map = _ctd_predict_prob(session, img_rgb)
+        local_map = _ctd_tiled_inference_prob(session, img_rgb, tile_size=1024, tile_overlap=192)
+        return np.maximum(global_map, local_map)
+    if tiled_inference:
+        return _ctd_tiled_inference_prob(session, img_rgb, tile_size=tile_size, tile_overlap=tile_overlap)
+    return _ctd_predict_prob(session, img_rgb)
 
 
 def _ctd_predict_prob_tiled(
     session: Any,
     img_rgb: np.ndarray,
     tile_size: int = 1024,
-    tile_overlap: int = 128,
+    tile_overlap: int = 192,
 ) -> np.ndarray:
-    """Tiled CTD inference for Suite 1 (tiled_inference=True)."""
-    h, w = img_rgb.shape[:2]
-    if h <= tile_size and w <= tile_size:
-        return _ctd_predict_prob(session, img_rgb)
-    stride = max(1, tile_size - tile_overlap)
-    prob_sum = np.zeros((h, w), dtype=np.float32)
-    weight = np.zeros((h, w), dtype=np.float32)
-    ys = list(range(0, max(1, h - tile_size + 1), stride))
-    if ys[-1] != h - tile_size:
-        ys.append(max(0, h - tile_size))
-    xs = list(range(0, max(1, w - tile_size + 1), stride))
-    if xs[-1] != w - tile_size:
-        xs.append(max(0, w - tile_size))
-    for y0 in ys:
-        for x0 in xs:
-            tile = img_rgb[y0:y0 + tile_size, x0:x0 + tile_size]
-            tile_mask = _ctd_predict_prob(session, tile).astype(np.float32) / 255.0
-            th, tw = tile_mask.shape[:2]
-            prob_sum[y0:y0 + th, x0:x0 + tw] += tile_mask
-            weight[y0:y0 + th, x0:x0 + tw] += 1.0
-    blended = np.clip(prob_sum / np.maximum(weight, 1.0), 0.0, 1.0)
-    return np.rint(blended * 255.0).astype(np.uint8)
+    """Backward-compatible wrapper around exact Rust CTD predictor."""
+    return _ctd_predict_prob_rust_exact(
+        session, img_rgb, tiled_inference=True, tile_size=tile_size, tile_overlap=tile_overlap
+    )
 
 
 def _sha256_file_hex(path: Path) -> str:
@@ -402,6 +493,49 @@ def _build_synthetic_matcher_rgb() -> np.ndarray:
     return np.stack([r, g, b], axis=-1)
 
 
+def _git_head_sha(repo_root: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        sha = proc.stdout.strip()
+        return sha if proc.returncode == 0 and sha else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _write_temp_probe_manifest(tmp_dir: Path, rs_root: Path, main_rs: Path) -> Path:
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    manga_core_dir = (rs_root / "crates" / "manga-core").resolve().as_posix()
+    xattr_dir = (rs_root / "vendor" / "xattr").resolve().as_posix()
+    main_rs_posix = main_rs.resolve().as_posix()
+    cargo_toml = (
+        '[package]\n'
+        'name = "rust_ref_probe"\n'
+        'version = "0.1.0"\n'
+        'edition = "2021"\n\n'
+        '[[bin]]\n'
+        'name = "rust_ref_probe"\n'
+        f'path = "{main_rs_posix}"\n\n'
+        '[dependencies]\n'
+        f'manga-core = {{ path = "{manga_core_dir}" }}\n'
+        'serde = { version = "1", features = ["derive"] }\n'
+        'serde_json = "1"\n'
+        'image = "0.25"\n'
+        'sha2 = "0.10.9"\n\n'
+        '[patch.crates-io]\n'
+        f'xattr = {{ path = "{xattr_dir}" }}\n'
+    )
+    manifest_path = tmp_dir / "Cargo.toml"
+    manifest_path.write_text(cargo_toml, encoding="utf-8")
+    return manifest_path
+
+
 def run_rust_reference_probe(
     rs_root: Path,
     models_dir: Path,
@@ -410,38 +544,56 @@ def run_rust_reference_probe(
     run_dir: Path,
     *,
     use_gpu: bool = False,
+    ctd_priors_dir: Path | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Invoke standalone read-only Rust reference probe and return (json_dict, tensor_bin_path)."""
-    del rs_root
     py_root = Path(__file__).resolve().parents[2]
-    manifest_path = py_root / "tools" / "reference" / "rust_ref_probe" / "Cargo.toml"
+    probe_dir = py_root / "tools" / "reference" / "rust_ref_probe"
+    default_manifest = probe_dir / "Cargo.toml"
+    default_core_dir = (probe_dir / "../../../../manga-remake-rs/crates/manga-core").resolve()
+    target_core_dir = (rs_root.resolve() / "crates" / "manga-core").resolve()
     target_dir = py_root / ".local" / "rust_ref_target"
     run_dir.mkdir(parents=True, exist_ok=True)
     tensor_bin = run_dir / "rust_synthetic_tensor.bin"
-    cmd = [
-        "cargo",
-        "run",
-        "--release",
-        "--manifest-path",
-        str(manifest_path),
-        "--",
-        "--models-dir",
-        str(models_dir),
-        "--raw-dir",
-        str(raw_dir),
-        "--top-dir",
-        str(top_dir),
-        "--out-tensor-bin",
-        str(tensor_bin),
-    ]
-    if use_gpu:
-        cmd.append("--use-gpu")
-    env = dict(os.environ)
-    env["CARGO_TARGET_DIR"] = str(target_dir)
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=300)
-    if proc.returncode != 0:
-        raise RuntimeError(f"rust_ref_probe failed rc={proc.returncode}: {proc.stderr[-800:]}")
-    return json.loads(proc.stdout), tensor_bin
+    rs_git_head = _git_head_sha(rs_root)
+    tmp_manifest_dir: Path | None = None
+    try:
+        if target_core_dir != default_core_dir:
+            tmp_manifest_dir = run_dir / "rust_ref_probe_manifest"
+            manifest_path = _write_temp_probe_manifest(tmp_manifest_dir, rs_root, probe_dir / "src" / "main.rs")
+        else:
+            manifest_path = default_manifest
+        cmd = [
+            "cargo",
+            "run",
+            "--release",
+            "--manifest-path",
+            str(manifest_path),
+            "--",
+            "--models-dir",
+            str(models_dir),
+            "--raw-dir",
+            str(raw_dir),
+            "--top-dir",
+            str(top_dir),
+            "--out-tensor-bin",
+            str(tensor_bin),
+            "--rs-git-head",
+            rs_git_head,
+        ]
+        if ctd_priors_dir is not None:
+            cmd.extend(["--out-ctd-priors-dir", str(ctd_priors_dir)])
+        if use_gpu:
+            cmd.append("--use-gpu")
+        env = dict(os.environ)
+        env["CARGO_TARGET_DIR"] = str(target_dir)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=600)
+        if proc.returncode != 0:
+            raise RuntimeError(f"rust_ref_probe failed rc={proc.returncode}: {proc.stderr[-800:]}")
+        return json.loads(proc.stdout), tensor_bin
+    finally:
+        if tmp_manifest_dir is not None and tmp_manifest_dir.exists():
+            shutil.rmtree(tmp_manifest_dir, ignore_errors=True)
 
 
 def _compute_py_sim_matrix(
@@ -471,6 +623,31 @@ def _compare_sim_matrices(py_sim: np.ndarray, rs_matrix: list[list[float | None]
     py_top1 = np.argmax(py_sim, axis=1).tolist() if py_sim.size else []
     rs_top1 = np.argmax(rs_arr, axis=1).tolist() if rs_arr.size else []
     return round(max_diff, 6), py_top1 == rs_top1
+
+
+def _count_threshold_and_review_crossings(
+    py_sim: np.ndarray,
+    rs_matrix: list[list[float | None]],
+    threshold: float,
+    review_gap: float = 0.05,
+) -> tuple[int, int]:
+    rs_arr = np.array([[0.0 if v is None else float(v) for v in row] for row in rs_matrix], dtype=np.float32)
+    if py_sim.size == 0 or rs_arr.size == 0 or py_sim.shape != rs_arr.shape:
+        return 0, 0
+    th_cross = 0
+    gap_cross = 0
+    n_cols = py_sim.shape[1]
+    for i in range(py_sim.shape[0]):
+        py_sorted = np.sort(py_sim[i])[::-1]
+        rs_sorted = np.sort(rs_arr[i])[::-1]
+        if (float(py_sorted[0]) >= threshold) != (float(rs_sorted[0]) >= threshold):
+            th_cross += 1
+        if n_cols >= 2:
+            py_gap = float(py_sorted[0] - py_sorted[1])
+            rs_gap = float(rs_sorted[0] - rs_sorted[1])
+            if (py_gap < review_gap) != (rs_gap < review_gap):
+                gap_cross += 1
+    return th_cross, gap_cross
 
 
 def compare_python_vs_rust_matcher(
@@ -508,19 +685,47 @@ def compare_python_vs_rust_matcher(
             mgr, "matcher_resnet50.onnx", raw_rgbs, top_rgbs,
             preprocess_imagenet_letterbox_rgb, extract_dinov2_cls_embedding, l2_normalize_embeddings,
         )
+        dino_cached = mgr.get_session("dinov2_vits14.onnx")
+        matcher_providers = list(dino_cached.active_providers)
+        matcher_device = str(dino_cached.actual_device)
     finally:
         mgr.release_all()
 
-    dino_diff, dino_top1 = _compare_sim_matrices(py_dino, rust_probe["suite1_dinov2"]["sim_matrix"])
-    r50_diff, r50_top1 = _compare_sim_matrices(py_r50, rust_probe["suite2_resnet50"]["sim_matrix"])
+    rs_dino_mat = rust_probe["suite1_dinov2"]["sim_matrix"]
+    rs_r50_mat = rust_probe["suite2_resnet50"]["sim_matrix"]
+    dino_diff, dino_top1 = _compare_sim_matrices(py_dino, rs_dino_mat)
+    r50_diff, r50_top1 = _compare_sim_matrices(py_r50, rs_r50_mat)
+    dino_th_cross, dino_gap_cross = _count_threshold_and_review_crossings(py_dino, rs_dino_mat, threshold=0.70)
+    r50_th_cross, r50_gap_cross = _count_threshold_and_review_crossings(py_r50, rs_r50_mat, threshold=0.75)
+    tensor_max = round(float(np.max(tensor_diff)), 6)
+    tensor_mae = round(float(np.mean(tensor_diff)), 6)
+    matcher_passed = bool(
+        pad_exact
+        and dino_top1
+        and r50_top1
+        and tensor_mae <= 0.01
+        and dino_diff <= 0.02
+        and r50_diff <= 0.02
+        and dino_th_cross == 0
+        and r50_th_cross == 0
+        and dino_gap_cross == 0
+        and r50_gap_cross == 0
+    )
     return {
-        "tensor_max_abs_diff": round(float(np.max(tensor_diff)), 6),
-        "tensor_mae": round(float(np.mean(tensor_diff)), 6),
+        "passed": matcher_passed,
+        "matcher_device": matcher_device,
+        "matcher_providers": matcher_providers,
+        "tensor_max_abs_diff": tensor_max,
+        "tensor_mae": tensor_mae,
         "pad_exact_match": pad_exact,
         "dinov2_sim_max_abs_diff": dino_diff,
         "dinov2_top1_exact_match": dino_top1,
+        "dinov2_threshold_crossings": dino_th_cross,
+        "dinov2_review_gap_crossings": dino_gap_cross,
         "resnet50_sim_max_abs_diff": r50_diff,
         "resnet50_top1_exact_match": r50_top1,
+        "resnet50_threshold_crossings": r50_th_cross,
+        "resnet50_review_gap_crossings": r50_gap_cross,
     }
 
 
@@ -694,6 +899,102 @@ def _attach_coarse_align(rows: list[dict[str, Any]], aligns: list[dict[str, Any]
     return rows
 
 
+def _load_and_verify_rust_ctd_priors(
+    ctd_priors_dir: Path,
+    ctd_meta: dict[str, Any],
+) -> dict[str, list[np.ndarray]]:
+    loaded: dict[str, list[np.ndarray]] = {}
+    for key, suite, side in (
+        ("suite1_raw", "suite1", "raw"),
+        ("suite1_top", "suite1", "top"),
+        ("suite2_raw", "suite2", "raw"),
+        ("suite2_top", "suite2", "top"),
+    ):
+        entries = ctd_meta.get(key, [])
+        arrs: list[np.ndarray] = []
+        for entry in entries:
+            anon_id = entry["anon_id"]
+            h, w = int(entry["hw"][0]), int(entry["hw"][1])
+            bin_path = ctd_priors_dir / f"{suite}_{side}_{anon_id}.bin"
+            raw_bytes = bin_path.read_bytes()
+            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if actual_sha != entry["sha256_u8"]:
+                raise ValueError(f"rust_ctd_sha_mismatch:{key}:{anon_id}")
+            if len(raw_bytes) != h * w:
+                raise ValueError(f"rust_ctd_size_mismatch:{key}:{anon_id}")
+            arrs.append(np.frombuffer(raw_bytes, dtype=np.uint8).reshape(h, w).copy())
+        loaded[key] = arrs
+    return loaded
+
+
+def _ctd_iou_128(a: np.ndarray, b: np.ndarray) -> float:
+    ma = a >= 128
+    mb = b >= 128
+    union = int(np.count_nonzero(ma | mb))
+    if union == 0:
+        return 1.0
+    return float(np.count_nonzero(ma & mb)) / float(union)
+
+
+def _compare_python_vs_rust_ctd(
+    ctd_sess: Any,
+    ctd_providers: list[str],
+    base_rgbs: list[np.ndarray],
+    top_rgbs: list[np.ndarray],
+    rust_priors: dict[str, list[np.ndarray]],
+    anon_map: list[dict[str, str]],
+) -> dict[str, Any]:
+    ctd_device = "cuda" if any("CUDA" in p for p in ctd_providers) else "cpu"
+    per_page: list[dict[str, Any]] = []
+    maes: list[float] = []
+    ious: list[float] = []
+    max_abs_all = 0
+    for idx, meta in enumerate(anon_map):
+        page_rec: dict[str, Any] = {"anon_id": meta["anon_id"]}
+        cache: dict[tuple[str, bool], np.ndarray] = {}
+        for key, side, img, tiled in (
+            ("suite1_raw", "raw", base_rgbs[idx], True),
+            ("suite1_top", "top", top_rgbs[idx], True),
+            ("suite2_raw", "raw", base_rgbs[idx], False),
+            ("suite2_top", "top", top_rgbs[idx], False),
+        ):
+            h, w = img.shape[:2]
+            cache_key = (side, True if max(h, w) > 1024 else tiled)
+            if cache_key not in cache:
+                cache[cache_key] = _ctd_predict_prob_rust_exact(
+                    ctd_sess, img, tiled_inference=tiled, tile_size=1024, tile_overlap=192
+                )
+            py_map = cache[cache_key]
+            rs_map = rust_priors[key][idx]
+            diff = np.abs(py_map.astype(np.int16) - rs_map.astype(np.int16))
+            mae = float(np.mean(diff))
+            max_abs = int(np.max(diff)) if diff.size else 0
+            iou = _ctd_iou_128(py_map, rs_map)
+            maes.append(mae)
+            ious.append(iou)
+            max_abs_all = max(max_abs_all, max_abs)
+            page_rec[key] = {
+                "mae_u8": round(mae, 6),
+                "max_abs_diff_u8": max_abs,
+                "iou_128": round(iou, 6),
+            }
+        per_page.append(page_rec)
+    max_mae = round(max(maes), 6) if maes else 0.0
+    mean_mae = round(float(np.mean(maes)), 6) if maes else 0.0
+    min_iou = round(min(ious), 6) if ious else 1.0
+    passed = bool(max_mae <= 2.0 and min_iou >= 0.95)
+    return {
+        "ctd_device": ctd_device,
+        "ctd_providers": ctd_providers,
+        "max_mae_u8": max_mae,
+        "mean_mae_u8": mean_mae,
+        "min_iou_128": min_iou,
+        "max_abs_diff_u8": max_abs_all,
+        "per_page": per_page,
+        "passed": passed,
+    }
+
+
 def run_real_dual_mode_capture(
     rs_root: Path,
     models_dir: Path,
@@ -727,72 +1028,110 @@ def run_real_dual_mode_capture(
     interpreter = py_exe or sys.executable
     base_rgbs = [_read_rgb_in_memory(raw_files[i]) for i in range(pair_count)]
     top_rgbs = [_read_rgb_in_memory(top_files[i]) for i in range(pair_count)]
-    rust_probe, tensor_bin = run_rust_reference_probe(rs_root, models_dir, raw_dir, top_dir, private_out_dir)
-    rust_pages = rust_probe.get("pages", [])
-    raw_by_sha = {_sha256_file_hex(p): p for p in raw_files}
-    top_by_sha = {_sha256_file_hex(p): p for p in top_files}
-    if len(rust_pages) == pair_count and all(
-        rp["raw_sha256"] in raw_by_sha and rp["top_sha256"] in top_by_sha for rp in rust_pages
-    ):
-        raw_files = [raw_by_sha[rp["raw_sha256"]] for rp in rust_pages]
-        top_files = [top_by_sha[rp["top_sha256"]] for rp in rust_pages]
-        base_rgbs = [_read_rgb_in_memory(p) for p in raw_files]
-        top_rgbs = [_read_rgb_in_memory(p) for p in top_files]
-        anon_map = [
-            {"anon_id": rp["anon_id"], "raw_sha12": rp["raw_sha256"][:12], "top_sha12": rp["top_sha256"][:12]}
-            for rp in rust_pages
-        ]
-    py_vs_rs = compare_python_vs_rust_matcher(models_dir, base_rgbs, top_rgbs, rust_probe, tensor_bin)
+    ctd_priors_dir = private_out_dir / "ctd_priors_tmp"
+    tensor_bin: Path | None = None
+    try:
+        rust_probe, tensor_bin = run_rust_reference_probe(
+            rs_root, models_dir, raw_dir, top_dir, private_out_dir, ctd_priors_dir=ctd_priors_dir
+        )
+        rust_pages = rust_probe.get("pages", [])
+        raw_by_sha = {_sha256_file_hex(p): p for p in raw_files}
+        top_by_sha = {_sha256_file_hex(p): p for p in top_files}
+        if len(rust_pages) == pair_count and all(
+            rp["raw_sha256"] in raw_by_sha and rp["top_sha256"] in top_by_sha for rp in rust_pages
+        ):
+            raw_files = [raw_by_sha[rp["raw_sha256"]] for rp in rust_pages]
+            top_files = [top_by_sha[rp["top_sha256"]] for rp in rust_pages]
+            base_rgbs = [_read_rgb_in_memory(p) for p in raw_files]
+            top_rgbs = [_read_rgb_in_memory(p) for p in top_files]
+            anon_map = [
+                {"anon_id": rp["anon_id"], "raw_sha12": rp["raw_sha256"][:12], "top_sha12": rp["top_sha256"][:12]}
+                for rp in rust_pages
+            ]
+            private_manifest = {
+                "entries": [
+                    {**anon_map[i], "raw_name": raw_files[i].name, "top_name": top_files[i].name}
+                    for i in range(pair_count)
+                ]
+            }
+            (private_out_dir / "private_manifest.json").write_text(
+                json.dumps(private_manifest, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        rust_ctd_priors = _load_and_verify_rust_ctd_priors(ctd_priors_dir, rust_probe["ctd_priors"])
+        py_vs_rs = compare_python_vs_rust_matcher(models_dir, base_rgbs, top_rgbs, rust_probe, tensor_bin)
+    finally:
+        if ctd_priors_dir.exists():
+            shutil.rmtree(ctd_priors_dir, ignore_errors=True)
+        if tensor_bin is not None and tensor_bin.exists():
+            tensor_bin.unlink(missing_ok=True)
 
     ort = importlib.import_module("onnxruntime")
     avail_eps = list(ort.get_available_providers())
     ctd_eps = [ep for ep in ("CUDAExecutionProvider", "CPUExecutionProvider") if ep in avail_eps] or avail_eps
     ctd_sess = ort.InferenceSession(str(models_dir / "ctd.onnx"), providers=ctd_eps)
-    base_priors_tiled = [_ctd_predict_prob_tiled(ctd_sess, b) for b in base_rgbs]
-    top_priors_tiled = [_ctd_predict_prob_tiled(ctd_sess, t) for t in top_rgbs]
-    base_priors_full = [_ctd_predict_prob(ctd_sess, b) for b in base_rgbs]
-    top_priors_full = [_ctd_predict_prob(ctd_sess, t) for t in top_rgbs]
-    del ctd_sess
-    import gc
-    gc.collect()
-    if "torch" in sys.modules and sys.modules["torch"].cuda.is_available():
-        sys.modules["torch"].cuda.empty_cache()
+    try:
+        py_vs_rs_ctd = _compare_python_vs_rust_ctd(
+            ctd_sess, list(ctd_sess.get_providers()), base_rgbs, top_rgbs, rust_ctd_priors, anon_map
+        )
+    finally:
+        del ctd_sess
+        import gc
+        gc.collect()
+        if "torch" in sys.modules and sys.modules["torch"].cuda.is_available():
+            sys.modules["torch"].cuda.empty_cache()
+
+    rs_s1_raw = rust_ctd_priors["suite1_raw"]
+    rs_s1_top = rust_ctd_priors["suite1_top"]
+    rs_s2_raw = rust_ctd_priors["suite2_raw"]
+    rs_s2_top = rust_ctd_priors["suite2_top"]
 
     opts_text = struct.pack("<BBBBBBBB", 0, 1, 0, 0, 0, 1, 0, 0)
     opts_plain = struct.pack("<BBBBBBBB", 0, 1, 0, 0, 0, 1, 1, 0)
 
-    s1_anon, s1_bases, s1_tops, run_suite1_text = _run_suite_worker(
+    s1t_anon, s1t_bases, s1t_tops, run_suite1_text = _run_suite_worker(
         rs_root, models_dir, interpreter, rust_probe["suite1_dinov2"]["decisions"],
-        base_rgbs, top_rgbs, base_priors_tiled, top_priors_tiled, opts_text,
+        base_rgbs, top_rgbs, rs_s1_raw, rs_s1_top, opts_text,
+    )
+    s1p_anon, s1p_bases, s1p_tops, run_suite1_plain = _run_suite_worker(
+        rs_root, models_dir, interpreter, rust_probe["suite1_dinov2"]["decisions"],
+        base_rgbs, top_rgbs, rs_s1_raw, rs_s1_top, opts_plain,
     )
     s2t_anon, s2t_bases, s2t_tops, run_suite2_text = _run_suite_worker(
         rs_root, models_dir, interpreter, rust_probe["suite2_resnet50"]["decisions"],
-        base_rgbs, top_rgbs, base_priors_full, top_priors_full, opts_text,
+        base_rgbs, top_rgbs, rs_s2_raw, rs_s2_top, opts_text,
     )
     s2p_anon, s2p_bases, s2p_tops, run_suite2_plain = _run_suite_worker(
         rs_root, models_dir, interpreter, rust_probe["suite2_resnet50"]["decisions"],
-        base_rgbs, top_rgbs, base_priors_full, top_priors_full, opts_plain,
+        base_rgbs, top_rgbs, rs_s2_raw, rs_s2_top, opts_plain,
     )
     calib = _run_cold_warm_calibration(
-        rs_root, models_dir, interpreter, base_rgbs[0], top_rgbs[0], base_priors_full[0], top_priors_full[0]
+        rs_root, models_dir, interpreter, base_rgbs[0], top_rgbs[0], rs_s2_raw[0], rs_s2_top[0]
     )
-    s1_rows = _attach_coarse_align(
-        _build_page_rows(s1_anon, s1_bases, s1_tops, run_suite1_text, "TextOnly", "rust_dinov2_0.70_tiled"),
+    s1t_rows = _attach_coarse_align(
+        _build_page_rows(s1t_anon, s1t_bases, s1t_tops, run_suite1_text, "TextOnly", "rust_dinov2_0.70_ctd_s1_xfeat"),
+        rust_probe["coarse_align_suite1_xfeat"],
+    )
+    s1p_rows = _attach_coarse_align(
+        _build_page_rows(s1p_anon, s1p_bases, s1p_tops, run_suite1_plain, "PlainBubble", "rust_dinov2_0.70_ctd_s1_xfeat"),
         rust_probe["coarse_align_suite1_xfeat"],
     )
     s2t_rows = _attach_coarse_align(
-        _build_page_rows(s2t_anon, s2t_bases, s2t_tops, run_suite2_text, "TextOnly", "rust_resnet50_0.75_full"),
+        _build_page_rows(s2t_anon, s2t_bases, s2t_tops, run_suite2_text, "TextOnly", "rust_resnet50_0.75_ctd_s2_direct"),
         rust_probe["coarse_align_suite2_direct"],
     )
     s2p_rows = _attach_coarse_align(
-        _build_page_rows(s2p_anon, s2p_bases, s2p_tops, run_suite2_plain, "PlainBubble", "rust_resnet50_0.75_full"),
+        _build_page_rows(s2p_anon, s2p_bases, s2p_tops, run_suite2_plain, "PlainBubble", "rust_resnet50_0.75_ctd_s2_direct"),
         rust_probe["coarse_align_suite2_direct"],
     )
     all_passed = bool(
         run_suite1_text["passed"]
+        and run_suite1_plain["passed"]
         and run_suite2_text["passed"]
         and run_suite2_plain["passed"]
         and calib["passed"]
+        and py_vs_rs["passed"]
+        and py_vs_rs_ctd["passed"]
     )
     return {
         "available": True,
@@ -802,7 +1141,9 @@ def run_real_dual_mode_capture(
         "target_availability": classify_sample_identities(raw_files),
         "rust_reference": rust_probe,
         "python_vs_rust_matcher": py_vs_rs,
-        "suite1_rows": s1_rows,
+        "python_vs_rust_ctd": py_vs_rs_ctd,
+        "suite1_text_rows": s1t_rows,
+        "suite1_plain_rows": s1p_rows,
         "suite2_text_rows": s2t_rows,
         "suite2_plain_rows": s2p_rows,
         "cold_warm_calibration": calib,

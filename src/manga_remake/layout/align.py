@@ -563,29 +563,40 @@ def _resize_prior_fallback(top_prior, w, h):
     return cv2.resize(top_prior, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
-def _invoke_roma_on_device(model, base, top, root, dev, roma_loader=None):
+def _invoke_roma_on_device(model, base, top, root, dev, roma_loader=None, *, runtime_state=None):
     if model is None:
         model = roma_loader(root) if roma_loader is not None else runtime.load_roma(root)
-    if roma_loader is not None and hasattr(model, 'to'):
+    if runtime_state is not None:
+        changed = runtime_state.roma_device != dev
+        if changed or (roma_loader is not None and hasattr(model, 'to')):
+            model.to(dev)
+        if changed:
+            runtime_state.roma_device = dev
+            runtime._set_roma_device(dev)
+    elif roma_loader is not None and hasattr(model, 'to'):
         model.to(dev)
-    elif runtime._ROMA_DEVICE != dev:
+    elif runtime_state is None and runtime._ROMA_DEVICE != dev:
         model.to(dev)
         runtime._ROMA_DEVICE = dev
-    runtime._set_roma_device(dev)
+    if runtime_state is None:
+        runtime._set_roma_device(dev)
     ctx = torch.autocast('cuda', dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()) if dev == 'cuda' else contextlib.nullcontext()
     with ctx:
         return model, model.match(base.copy(), top.copy())
 
 
-def _offload_roma_to_cpu(model):
+def _offload_roma_to_cpu(model, *, runtime_state=None):
     if model is not None:
         model.to('cpu')
     runtime._set_roma_device('cpu')
-    runtime._ROMA_DEVICE = 'cpu'
+    if runtime_state is not None:
+        runtime_state.roma_device = 'cpu'
+    else:
+        runtime._ROMA_DEVICE = 'cpu'
     runtime._release_cuda()
 
 
-def _run_roma_match(base, top, root, detector, target_device, keep_both, roma_loader=None):
+def _run_roma_match(base, top, root, detector, target_device, keep_both, roma_loader=None, *, allow_cpu_fallback=True, runtime_state=None):
     """执行 RoMa 推理并协作管理双模型显存：CUDA OOM 时永久降级并卸载 Detector；MPS 异常时回退 CPU。"""
     use_gpu = target_device in ('cuda', 'mps')
     model = None
@@ -593,44 +604,47 @@ def _run_roma_match(base, top, root, detector, target_device, keep_both, roma_lo
         if hasattr(torch, 'set_float32_matmul_precision'):
             torch.set_float32_matmul_precision("highest")
         try:
-            model, pred = _invoke_roma_on_device(model, base, top, root, target_device, roma_loader=roma_loader)
+            model, pred = _invoke_roma_on_device(model, base, top, root, target_device, roma_loader=roma_loader, runtime_state=runtime_state)
         except torch.cuda.OutOfMemoryError:
             if not keep_both:
                 raise
             _log('warn', 'roma_oom_downgrade', device='cuda', reason='cuda_oom_offload_detector')
-            runtime._KEEP_BOTH_OOM_DISABLED = True
+            if runtime_state is not None:
+                runtime_state.keep_both_oom_disabled = True
+            else:
+                runtime._KEEP_BOTH_OOM_DISABLED = True
             keep_both = False
             if detector is not None and detector.device == 'cuda':
                 detector.move_to('cpu')
             runtime._release_cuda()
-            model, pred = _invoke_roma_on_device(model, base, top, root, target_device, roma_loader=roma_loader)
+            model, pred = _invoke_roma_on_device(model, base, top, root, target_device, roma_loader=roma_loader, runtime_state=runtime_state)
         except (RuntimeError, TypeError, NotImplementedError) as _exc:
-            if target_device != 'mps':
+            if target_device != 'mps' or not allow_cpu_fallback:
                 raise
             _log('warn', 'roma_oom_downgrade', device='mps', reason=str(_exc)[:200])
             if detector is not None and getattr(detector, '_on_device', detector.device) == 'mps':
                 detector.move_to('cpu')
-            _offload_roma_to_cpu(model)
-            model, pred = _invoke_roma_on_device(model, base, top, root, 'cpu', roma_loader=roma_loader)
+            _offload_roma_to_cpu(model, runtime_state=runtime_state)
+            model, pred = _invoke_roma_on_device(model, base, top, root, 'cpu', roma_loader=roma_loader, runtime_state=runtime_state)
         warp = pred['warp_AB'].float().cpu().numpy().squeeze()
         confidence = pred['overlap_AB'].float().cpu().numpy().squeeze()
         del pred
     finally:
         if use_gpu and not keep_both:
-            _offload_roma_to_cpu(model)
+            _offload_roma_to_cpu(model, runtime_state=runtime_state)
     return warp, confidence, keep_both
 
 
 @torch.inference_mode()
-def refine(base, top, raw, root, detector=None, options=None, return_bounds=False, top_prior=None, *, device_override=None, allow_cpu_fallback=True, roma_loader=None):
+def refine(base, top, raw, root, detector=None, options=None, return_bounds=False, top_prior=None, *, device_override=None, allow_cpu_fallback=True, roma_loader=None, runtime_state=None):
     """对外配准入口：调度 Detector/RoMa 显存卸载策略，完成稠密匹配、分层几何变形与指标日志上报。"""
     t_roma = time.perf_counter()
     opts = _DEFAULT_ALIGN_OPTS if options is None else options
     target_device = runtime._resolve_device(device_override, allow_cpu_fallback=allow_cpu_fallback)
-    keep_both = (target_device == 'cuda') and runtime._should_keep_both_on_cuda()
+    keep_both = (target_device == 'cuda') and runtime._should_keep_both_on_cuda(state=runtime_state)
     if not keep_both and detector is not None and detector.device in ('cuda', 'mps'):
         detector.move_to('cpu')
-    warp, confidence, keep_both = _run_roma_match(base, top, root, detector, target_device, keep_both, roma_loader=roma_loader)
+    warp, confidence, keep_both = _run_roma_match(base, top, root, detector, target_device, keep_both, roma_loader=roma_loader, allow_cpu_fallback=allow_cpu_fallback, runtime_state=runtime_state)
     if warp.ndim != 3 or warp.shape[-1] != 2 or confidence.shape != warp.shape[:2]:
         raise ValueError('unexpected RoMa shape')
     roma_ms = round((time.perf_counter() - t_roma) * 1000)

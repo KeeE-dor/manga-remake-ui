@@ -48,6 +48,18 @@ def test_layout_resolve_device_priority(monkeypatch: pytest.MonkeyPatch) -> None
         assert runtime._resolve_device() == "cpu"
 
 
+def test_layout_force_cpu_overrides_explicit_cuda_and_mps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MANGA_LAYOUT_FORCE_CPU", "1")
+    with (
+        patch.object(runtime.torch.cuda, "is_available", return_value=True),
+        patch.object(runtime, "_mps_available", return_value=True),
+    ):
+        assert runtime._resolve_device("cuda", allow_cpu_fallback=False) == "cpu"
+        assert runtime._resolve_device("mps", allow_cpu_fallback=False) == "cpu"
+        assert runtime._resolve_device("cuda", allow_cpu_fallback=True) == "cpu"
+        assert runtime._resolve_device("mps", allow_cpu_fallback=True) == "cpu"
+
+
 def test_layout_keep_both_vram_and_oom_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MANGA_LAYOUT_FORCE_CPU", raising=False)
     monkeypatch.delenv("MANGA_LAYOUT_KEEP_BOTH_ON_CUDA", raising=False)

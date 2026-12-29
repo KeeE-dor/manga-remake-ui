@@ -262,3 +262,178 @@ def test_onnx_disallow_cpu_fallback_rejects_missing_or_silent_drop(tmp_path: Pat
     with pytest.raises(EngineError) as exc_b:
         mgr_silent.get_session("matcher_resnet50.onnx")
     assert exc_b.value.code == ErrorCode.EXTERNAL_TOOL_FAILED
+
+
+def test_detector_mps_disallow_fallback_raises() -> None:
+    class _FailMpsNet:
+        def __call__(self, _x):
+            raise RuntimeError("mps op unsupported")
+
+    det = runtime.Detector.__new__(runtime.Detector)
+    det._allow_cpu_fallback = False
+    det.device = "mps"
+    det._on_device = "mps"
+    det.net = _FailMpsNet()
+    det._prepare_canvas = lambda rgb: (np.zeros((16, 16, 3), dtype=np.uint8), 16, 16)
+    with patch.object(torch.Tensor, "to", return_value=torch.zeros((16, 16, 3))):
+        with pytest.raises(RuntimeError, match="mps op unsupported"):
+            det.detect(np.zeros((16, 16, 3), dtype=np.uint8))
+
+
+def test_roma_mps_disallow_fallback_raises() -> None:
+    class FakeDetector:
+        device = "mps"
+
+        def move_to(self, target: str) -> None:
+            self.device = target
+
+    class FailMpsRoma:
+        def to(self, _dev: str) -> FailMpsRoma:
+            return self
+
+        def match(self, _base: np.ndarray, _top: np.ndarray) -> dict[str, torch.Tensor]:
+            raise RuntimeError("mps roma boom")
+
+    with (
+        patch.object(runtime, "_set_roma_device"),
+        patch.object(runtime, "_release_cuda"),
+    ):
+        with pytest.raises(RuntimeError, match="mps roma boom"):
+            align._run_roma_match(
+                np.zeros((4, 4, 3), dtype=np.uint8),
+                np.zeros((4, 4, 3), dtype=np.uint8),
+                Path("."),
+                FakeDetector(),
+                "mps",
+                False,
+                roma_loader=lambda _r: FailMpsRoma(),
+                allow_cpu_fallback=False,
+            )
+
+
+def test_dual_layout_service_oom_state_isolation() -> None:
+    calls = {"n": 0}
+
+    class FakeDetector:
+        device = "cuda"
+
+        def move_to(self, target: str) -> None:
+            self.device = target
+
+    class OomOnceRoma:
+        def to(self, _dev: str) -> OomOnceRoma:
+            return self
+
+        def match(self, _base: np.ndarray, _top: np.ndarray) -> dict[str, torch.Tensor]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise torch.cuda.OutOfMemoryError("svc1 single oom")
+            return {
+                "warp_AB": torch.zeros((4, 4, 2), dtype=torch.float32),
+                "overlap_AB": torch.ones((4, 4), dtype=torch.float32),
+            }
+
+    svc1 = LayoutInferenceService(requested_device="cuda")
+    svc2 = LayoutInferenceService(requested_device="cuda")
+    runtime._KEEP_BOTH_OOM_DISABLED = False
+    try:
+        with (
+            patch.object(runtime, "_set_roma_device"),
+            patch.object(runtime, "_release_cuda"),
+            patch.object(torch.cuda, "is_bf16_supported", return_value=False),
+        ):
+            align._run_roma_match(
+                np.zeros((4, 4, 3), dtype=np.uint8),
+                np.zeros((4, 4, 3), dtype=np.uint8),
+                Path("."),
+                FakeDetector(),
+                "cuda",
+                True,
+                roma_loader=lambda _r: OomOnceRoma(),
+                runtime_state=svc1._runtime_state,
+            )
+        assert svc1.keep_both_oom_disabled is True
+        assert svc2.keep_both_oom_disabled is False
+        assert runtime._KEEP_BOTH_OOM_DISABLED is False
+    finally:
+        runtime._KEEP_BOTH_OOM_DISABLED = False
+
+
+def test_verify_p2_real_dual_prior_diff_respects_case_passed_false(tmp_path: Path) -> None:
+    import sys
+
+    py_root = Path(__file__).resolve().parents[1]
+    if str(py_root) not in sys.path:
+        sys.path.insert(0, str(py_root))
+    from tools import verify
+
+    dummy = tmp_path / "dummy.png"
+    dummy.write_bytes(b"img")
+
+    class _FakeCached:
+        session = object()
+        actual_device = "cpu"
+        active_providers = ("CPUExecutionProvider",)
+
+    class _FakeMgr:
+        def __init__(self, **_kw):
+            pass
+
+        def get_session(self, _name):
+            return _FakeCached()
+
+        def release_all(self):
+            pass
+
+    class _FakeSvc:
+        detector_load_count = 1
+        roma_load_count = 1
+
+        def __init__(self, **_kw):
+            pass
+
+        def release_all(self):
+            pass
+
+    with (
+        patch("manga_remake.inference.onnx_service.OnnxSessionManager", _FakeMgr),
+        patch("manga_remake.inference.layout_service.LayoutInferenceService", _FakeSvc),
+        patch("tools.reference.khl_capture._read_rgb_in_memory", return_value=np.zeros((8, 8, 3), dtype=np.uint8)),
+        patch("tools.reference.khl_capture._ctd_predict_prob_rust_exact", return_value=np.zeros((8, 8), dtype=np.uint8)),
+        patch(
+            "tools.reference.p2_khl_diff.run_khl1_vs_direct_diff",
+            return_value={
+                "passed": False,
+                "raw_objs": {"khl1": 22, "direct": 99},
+                "top_diff_px": 0,
+                "mask_diff_px": 0,
+                "text_diff_px": 0,
+                "changed_px": 100,
+            },
+        ),
+    ):
+        res = verify._run_p2_real_dual_prior_diff(
+            py_root, tmp_path, {"005": (dummy, dummy), "006": (dummy, dummy)}, bytes(8), bytes(8)
+        )
+    assert res["passed"] is False
+
+
+def test_verify_locate_required_pair_rejects_fingerprint_mismatch(tmp_path: Path) -> None:
+    import sys
+
+    py_root = Path(__file__).resolve().parents[1]
+    if str(py_root) not in sys.path:
+        sys.path.insert(0, str(py_root))
+    from tools import verify
+
+    f005 = tmp_path / "005.jpg"
+    f005.write_bytes(b"tampered-image-bytes")
+    res = verify._locate_required_pair(
+        [f005],
+        [f005],
+        "005",
+        expected_fingerprints={"005": ("a" * 64, "b" * 64)},
+    )
+    assert isinstance(res, dict)
+    assert res["status"] == "fingerprint_mismatch"
+    assert res["fingerprint_verified"] is False

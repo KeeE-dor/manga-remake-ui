@@ -102,6 +102,7 @@ def _align_page_top(
     device_override: str | None = None,
     allow_cpu_fallback: bool = True,
     roma_loader: Callable[[Path], Any] | None = None,
+    runtime_state: Any = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any], int, np.ndarray | None]:
     if not run_roma:
         interp = align_mod._interp_flag(opts["resample_filter"])
@@ -130,6 +131,7 @@ def _align_page_top(
         "device_override": device_override,
         "allow_cpu_fallback": allow_cpu_fallback,
         "roma_loader": roma_loader,
+        "runtime_state": runtime_state,
     }
     if top_prior is not None:
         refine_kwargs["top_prior"] = top_prior
@@ -196,9 +198,17 @@ class LayoutInferenceService:
         self._detector: Any | None = None
         self._roma: Any | None = None
         self._roma_device = "cpu"
+        from ..layout.runtime import LayoutRuntimeState
+
+        self._runtime_state = LayoutRuntimeState()
+        self._roma_device = self._runtime_state.roma_device
         self.detector_load_count = 0
         self.roma_load_count = 0
         self._actual_device = "cpu"
+
+    @property
+    def keep_both_oom_disabled(self) -> bool:
+        return self._runtime_state.keep_both_oom_disabled
 
     @property
     def requested_device(self) -> str:
@@ -269,7 +279,8 @@ class LayoutInferenceService:
         if self._roma_loader is not None:
             resolved_dev = self._resolve_service_device(PipelineStage.ALIGN)
             self._roma = self._roma_loader(root)
-            self._roma_device = resolved_dev
+            self._runtime_state.roma_device = resolved_dev
+            self._roma_device = self._runtime_state.roma_device
         else:
             from ..layout import runtime
 
@@ -284,17 +295,19 @@ class LayoutInferenceService:
                     PipelineStage.ALIGN, ErrorCode.EXTERNAL_TOOL_FAILED, str(exc)
                 ) from exc
             param = next(self._roma.parameters(), None) if hasattr(self._roma, "parameters") else None
-            self._roma_device = (
+            self._runtime_state.roma_device = (
                 param.device.type
                 if param is not None
                 else self._resolve_service_device(PipelineStage.ALIGN)
             )
+        self._roma_device = self._runtime_state.roma_device
         self.roma_load_count += 1
         return self._roma
 
     def unload(self) -> None:
         self._detector = None
         self._roma = None
+        self._runtime_state.roma_device = "cpu"
         self._roma_device = "cpu"
 
     def release_all(self) -> None:
@@ -341,12 +354,13 @@ class LayoutInferenceService:
             self._root_for_layout(),
             dev,
             roma_loader=lambda _root: self.get_roma(),
+            runtime_state=self._runtime_state,
         )
         warp = pred["warp_AB"].float().cpu().numpy().squeeze()
         confidence = pred["overlap_AB"].float().cpu().numpy().squeeze()
         del pred
         _validate_roma_outputs(warp, confidence)
-        self._roma_device = str(dev)
+        self._roma_device = self._runtime_state.roma_device
         self._actual_device = str(dev)
         if cancel_token is not None:
             cancel_token.check_cancelled(PipelineStage.ALIGN)
@@ -396,9 +410,11 @@ class LayoutInferenceService:
             device_override=self._requested_device,
             allow_cpu_fallback=self._allow_cpu_fallback,
             roma_loader=lambda _root: self.get_roma(),
+            runtime_state=self._runtime_state,
         )
         if cancel_token is not None:
             cancel_token.check_cancelled(PipelineStage.SEGMENT)
+        self._roma_device = self._runtime_state.roma_device
         aligned, in_bounds, tone_status, merged_prior = _post_align_top(
             enhance, base, aligned, in_bounds, metrics, opts, prior_copy, warped_top_prior
         )

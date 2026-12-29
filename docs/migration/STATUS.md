@@ -5,10 +5,11 @@
 
 | 阶段 | 名称 | 状态 | 验收命令映射 | 交接单 | 备注 |
 |---|---|---|---|---|---|
-| P0 | 基线冻结与回归样本 | ☑ PASS | `python tools/verify.py --phase P0 --profile fast\|full` | `docs/migration/handoff/P0.md` | 初冻 `5dc0e11`，P2.1 重冻（102 项）：真实 Rust 探针 DINOv2 9/9、ResNet50 8+1、独立 Suite 1/2、0 px 基线比较器门禁、指纹样本识别 |
-| P1 | Python 工程与流水线契约 | ☑ PASS | `python tools/verify.py --phase P1 --profile fast\|full` | `docs/migration/handoff/P1.md` | 提交 `73a6899`；领域契约、ConfigV2/v1 严格映射、Stage DAG、分阶段缓存与版本守卫、合成模拟流水线全通（`full` 112 项） |
-| P2 | 推理服务与现有 Python 算法接入 | ☑ PASS | `python tools/verify.py --phase P2 --profile fast\|full` | `docs/migration/handoff/P2.md` | 初版 `dc24fa6`，P2.1 补强（147 项）：`layout/` + `vendor_vision/`（算法零改动）、4 ONNX 复用、6 故障演练、110 组 compose 差分、真实双先验 `005`/`006` 4 组 `0 px` |
-| P2.1 | P0/P2 验收漏洞修复与基线重冻 | ☑ PASS | `python tools/verify.py --phase P0\|P2 --profile full` | `docs/migration/handoff/P2.1.md` | 9 项审查缺陷全部闭环：Rust 真实匹配/粗对齐基线、独立双套、1 px 失败门禁、指纹识别、黑边+Lanczos3+CLS、强制 CPU 与严格禁回落、统一 RoMa 生命周期、88 组灰度全覆盖、缺项退出码 2 |
+| P0 | 基线冻结与回归样本 | ☑ PASS | `python tools/verify.py --phase P0 --profile fast\|full` | `docs/migration/handoff/P0.md` | 初冻 `5dc0e11`，P2.2 重冻并通过独立非冻结回归（124 项，19 区段 `first_diff=null`）：Rust 真实 CTD + 匹配 + 粗对齐 + 4 组独立 KHL1 |
+| P1 | Python 工程与流水线契约 | ☑ PASS | `python tools/verify.py --phase P1 --profile fast\|full` | `docs/migration/handoff/P1.md` | 提交 `73a6899`；领域契约、ConfigV2/v1 严格映射、Stage DAG、分阶段缓存与版本守卫、合成模拟流水线全通（`full` 138 项） |
+| P2 | 推理服务与现有 Python 算法接入 | ☑ PASS | `python tools/verify.py --phase P2 --profile fast\|full` | `docs/migration/handoff/P2.md` | 初版 `dc24fa6`，P2.2 补强（153 项）：指纹核验 `005`/`006` + Rust 等价 CTD 4 组 `0 px`、严格子测试 `passed` 汇总、实例级 OOM/设备隔离 |
+| P2.1 | P0/P2 首轮复审修复与基线重冻 | ☑ PASS | `python tools/verify.py --phase P0\|P2 --profile full` | `docs/migration/handoff/P2.1.md` | 提交 `0785620`；Rust 匹配探针、黑边+Lanczos3+CLS、强制 CPU、统一 RoMa 生命周期、88 组灰度、缺项退出码 2 |
+| P2.2 | 二次复审全项收口（CTD 真先验与全指标门禁） | ☑ PASS | `python tools/verify.py --phase P0\|P1\|P2 --profile full` | `docs/migration/handoff/P2.2.md` | Rust 原版 CTD `global∪local(1024,192)`、`PIL.BILINEAR`（`max_mae=0.20`, `min_iou=0.9928`）、4 组完整套件、19 区段全门禁、79 项单测含全指标反向故障注入、独立非冻结 P0 全通 |
 | P3 | 匹配引擎与人工配对 | ☐ | `python tools/verify.py --phase P3 --profile fast\|full` | — | 待确认后启动 |
 | P4 | 对齐引擎与坐标系统 | ☐ | `python tools/verify.py --phase P4 --profile fast\|full` | — | 待注册 |
 | P5 | 蒙版、图像增强与合成 | ☐ | `python tools/verify.py --phase P5 --profile fast\|full` | — | 待注册 |

@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -86,6 +87,8 @@ def _mps_available():
 
 def _resolve_device(requested_device=None, *, allow_cpu_fallback=True):
     """推理设备选型优先级：强制 CPU 环境变量 > CUDA > MPS > CPU。"""
+    if os.environ.get('MANGA_LAYOUT_FORCE_CPU') == '1':
+        return 'cpu'
     req = (requested_device or 'auto').strip().lower()
     if req == 'cuda':
         if torch.cuda.is_available():
@@ -99,7 +102,7 @@ def _resolve_device(requested_device=None, *, allow_cpu_fallback=True):
         if not allow_cpu_fallback:
             raise RuntimeError('requested mps device unavailable and cpu fallback is disabled')
         return 'cpu'
-    if req == 'cpu' or os.environ.get('MANGA_LAYOUT_FORCE_CPU') == '1':
+    if req == 'cpu':
         return 'cpu'
     if torch.cuda.is_available():
         return 'cuda'
@@ -137,6 +140,14 @@ def _trim_cuda_cache(detector):
 
 
 # 一旦双模型常驻 CUDA 发生 OOM，进程内永久降级为串行卸载模式，避免后续每页反复 OOM 重试
+@dataclass
+class LayoutRuntimeState:
+    """Per-instance layout/RoMa runtime state for isolated service execution."""
+
+    keep_both_oom_disabled: bool = False
+    roma_device: str = 'cpu'
+
+
 _KEEP_BOTH_OOM_DISABLED = False
 # 未显式指定 MANGA_LAYOUT_KEEP_BOTH_ON_CUDA 时，仅当可用显存（含缓存）不低于该水位（GB）才双模型常驻
 _DEFAULT_KEEP_BOTH_MIN_FREE_GB = 4.0
@@ -155,9 +166,10 @@ def _parse_min_free_gb():
     return _DEFAULT_KEEP_BOTH_MIN_FREE_GB
 
 
-def _should_keep_both_on_cuda():
+def _should_keep_both_on_cuda(state=None):
     """决定是否让 RF-DETR 与 RoMa 同时驻留 CUDA，降低单卡低显存 OOM 风险。"""
-    if _KEEP_BOTH_OOM_DISABLED or os.environ.get('MANGA_LAYOUT_FORCE_CPU') == '1':
+    oom_disabled = state.keep_both_oom_disabled if state is not None else _KEEP_BOTH_OOM_DISABLED
+    if oom_disabled or os.environ.get('MANGA_LAYOUT_FORCE_CPU') == '1':
         return False
     raw = os.environ.get('MANGA_LAYOUT_KEEP_BOTH_ON_CUDA')
     if raw is not None:
@@ -197,7 +209,8 @@ class Detector:
         t0 = time.perf_counter()
         verify_file_integrity(weights, WEIGHT_SIZE, WEIGHT_SHA)
 
-        self.device = _resolve_device(device, allow_cpu_fallback=allow_cpu_fallback)
+        self._allow_cpu_fallback = bool(allow_cpu_fallback)
+        self.device = _resolve_device(device, allow_cpu_fallback=self._allow_cpu_fallback)
         self._on_device = self.device
         cfg = RFDETRSeg2XLargeConfig(
             resolution=SIDE, positional_encoding_size=160, num_classes=4, pretrain_weights=None
@@ -249,7 +262,7 @@ class Detector:
             with (torch.autocast('cuda', dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()) if self.device == 'cuda' else contextlib.nullcontext()):
                 out = self.net(x)
         except (RuntimeError, TypeError, NotImplementedError) as _exc:
-            if self.device != 'mps':
+            if self.device != 'mps' or not self._allow_cpu_fallback:
                 raise
             _log('warn', 'detector_mps_fallback_cpu', reason=str(_exc)[:200])
             self.device = 'cpu'
