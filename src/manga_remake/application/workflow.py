@@ -1,0 +1,144 @@
+"""Application services shared by the CLI and Qt."""
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from ..domain.errors import EngineError, ErrorCode, PipelineStage
+from ..domain.types import CropRegion, MatchStatus, PairDecision, PageRef, VersionGuard
+from ..engines.match import MatchEngine, load_rgb, scan_pages
+from ..inference.manifest import resolve_models_dir
+from ..pipeline import CancelToken, SerialPipelineRunner
+from ..storage.files import atomic, digest, json_bytes, read_json, log
+
+REGIONS = {CropRegion.FULL: "Full", CropRegion.RIGHT_HALF: "RightHalf", CropRegion.LEFT_HALF: "LeftHalf"}
+
+
+@dataclass(frozen=True)
+class Pair:
+    raw: PageRef
+    top: PageRef | None
+    decision: PairDecision
+
+
+def match_state(pairs, raw_dir, top_dir, previous=None):
+    state = dict(previous or {})
+    items, excluded = [], []
+    old = {(r["raw_relative_path"], r["raw_region"]): r for r in state.get("items", [])}
+    for pair in pairs:
+        a, b, d = pair.raw, pair.top, pair.decision
+        row = dict(old.get((a.relative_path, REGIONS[a.region]), {}))
+        row.update(raw_relative_path=a.relative_path, raw_region=REGIONS[a.region],
+                   matched_relative_path=b.relative_path if b else None,
+                   matched_region=REGIONS[b.region] if b else None,
+                   source=d.source.name.title().replace("_", ""), similarity=d.score,
+                   locked=d.locked, status=d.status.value, raw_sha=a.content_fingerprint,
+                   top_sha=b.content_fingerprint if b else None)
+        items.append(row)
+        if d.excluded:
+            excluded.append(dict(relative_path=a.relative_path, region=REGIONS[a.region]))
+    state.update(version=1, raw_dir=str(Path(raw_dir).resolve()), candidate_dir=str(Path(top_dir).resolve()),
+                 items=items, excluded=excluded)
+    return state
+
+
+def _lookup(pages, path, region, fingerprint):
+    if not path:
+        return None
+    key = (Path(path).as_posix(), region or "Full")
+    page = pages.get(key)
+    if not page or fingerprint and fingerprint != page.content_fingerprint:
+        raise EngineError(PipelineStage.SCAN, ErrorCode.INPUT_CHANGED, f"输入已变化 {path}")
+    return page
+
+
+def read_plan(path):
+    path = Path(path).resolve()
+    state = read_json(path)
+    raw = Path(state.get("raw_dir", path.parent.parent))
+    tops = Path(state["candidate_dir"])
+    def index(root, side):
+        pages = scan_pages(root, side, recursive=True, split_spreads=False)
+        from ..engines.match import regions
+        rows = {}
+        for p in pages:
+            rows[p.relative_path, "Full"] = p
+            for half in regions(p):
+                rows[p.relative_path, REGIONS[half.region]] = half
+        return rows
+    raws, candidates = index(raw, "raw"), index(tops, "top")
+    excluded = {(Path(e["relative_path"]).as_posix(), e["region"]) for e in state.get("excluded", [])}
+    pairs = []
+    for row in state["items"]:
+        a = _lookup(raws, row["raw_relative_path"], row["raw_region"], row.get("raw_sha"))
+        b = _lookup(candidates, row.get("matched_relative_path"), row.get("matched_region"), row.get("top_sha"))
+        if a is None:
+            raise ValueError("Missing raw page")
+        target = b.page_id if b else None
+        status = MatchStatus(row["status"]) if row.get("status") else (MatchStatus.CONFIRMED if b else MatchStatus.UNMATCHED)
+        if row.get("locked") or row.get("source") == "Manual":
+            decision = PairDecision.manual(a.page_id, target, status)
+        elif row.get("source") == "ByOrder":
+            decision = replace(PairDecision.by_order(a.page_id, target), status=status)
+        else:
+            decision = PairDecision.auto(a.page_id, target, row.get("similarity"), status=status)
+        skip = (a.relative_path, REGIONS[a.region]) in excluded
+        pairs.append(Pair(a, b, replace(decision, excluded=skip)))
+    if not pairs:
+        raise ValueError("Empty match plan")
+    return pairs
+
+
+def save_state(path, obj, overwrite=False):
+    path = Path(path)
+    atomic(path, json_bytes(obj), digest(path) if overwrite and path.exists() else None)
+
+
+class Workspace:
+    def __init__(self, config, models=None):
+        self.models = resolve_models_dir(models)
+        self.runner = SerialPipelineRunner(config)
+        self.manager = self.layout = self.graph = None
+        self.options = dict(requested_device="auto" if config.resource.use_gpu_directml else "cpu",
+                            allow_cpu_fallback=config.resource.allow_cpu_fallback)
+
+    def sessions(self):
+        if not self.manager:
+            from ..inference.onnx_service import OnnxSessionManager
+            self.manager = OnnxSessionManager(self.models, **self.options)
+        return self.manager
+
+    def close(self):
+        if self.layout:
+            self.layout.release_all()
+        if self.manager:
+            self.manager.release_all()
+        self.manager = self.layout = self.graph = None
+
+    def match(self, raw, top, strategy, split=False, manual=None, token=None, outputs=()):
+        m = self.runner.config.matching
+        opts = dict(split_spreads=split, output_dirs=outputs, cancel_token=token)
+        pages = scan_pages(raw, "raw", recursive=m.raw_recursive, **opts)
+        candidates = scan_pages(top, "top", recursive=m.top_recursive, **opts)
+        if not pages or not candidates:
+            raise ValueError("目录中未找到可用图像")
+        engine = MatchEngine(self.sessions() if strategy == "model" else None, strategy=strategy, manual=manual)
+        decisions, _ = self.runner.run_batch_match(pages, candidates, engine, token)
+        lookup = {p.page_id: p for p in candidates}
+        return [Pair(a, lookup.get(d.matched_page), d) for a, d in zip(pages, decisions, strict=True)], candidates
+
+    def render(self, pair, token=None):
+        token = token or CancelToken()
+        token.check_cancelled(PipelineStage.ALIGN)
+        if self.graph is None:
+            from ..engines.mask import build_page_graph
+            from ..inference.layout_service import LayoutInferenceService
+            self.layout = LayoutInferenceService(self.models, **self.options)
+            self.graph = build_page_graph(self.sessions(), self.layout)
+        inputs = dict(base_rgb=load_rgb(pair.raw), top_rgb=load_rgb(pair.top))
+        out = self.runner.run_page(self.graph, pair.raw, pair.decision, inputs,
+                                   VersionGuard("render", 1, 0), token, matched_ref=pair.top)
+        if out.error:
+            raise out.error
+        if out.layers is None:
+            raise ValueError("No renderable layers")
+        log("info", "page_rendered", status=out.status.value)
+        return out

@@ -1,0 +1,166 @@
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from manga_remake.__main__ import configured
+from manga_remake.application import batch
+from manga_remake.application.workflow import Workspace, match_state, read_plan, save_state
+from manga_remake.domain.errors import EngineError
+from manga_remake.domain.types import PageLayers
+from manga_remake.storage import files
+
+
+@pytest.fixture
+def setup(tmp_path):
+    raw, top = tmp_path/"原件", tmp_path/"翻訳"
+    for folder, value in ((raw, 20), (top, 100)):
+        folder.mkdir()
+        Image.new("RGB", (21, 15), (value,)*3).save(folder/"一.png")
+    work = Workspace(files.settings(tmp_path/"settings.json")[0], tmp_path)
+    pairs, _ = work.match(raw, top, "name")
+    base = np.full((15, 21, 3), 20, np.uint8)
+    mask = np.full((15, 21), 255, np.uint8)
+    layers = PageLayers(base, base*5, mask, None, base*5)
+    work.render = Mock(return_value=SimpleNamespace(layers=layers, status=SimpleNamespace(value="completed"),
+                                                  reports=(), warnings=()))
+    return work, pairs, tmp_path/"输出"
+
+
+@pytest.mark.parametrize("fmt", ["png", "jpg", "webp", "psd", "layers"])
+def test_real_encoders_and_reuse(setup, fmt):
+    work, pairs, root = setup
+    work.runner.config = configured(work.runner.config, "text", fmt)
+    jobs = batch.preflight(work, pairs, root)
+    assert batch.execute(work, jobs, dry=True)["counts"] == {"ready": 1}
+    assert batch.execute(work, jobs)["ok"]
+    paths = jobs[0].paths
+    meta, layers = files.open_project(paths["project"])
+    np.testing.assert_array_equal(layers.flattened, work.render.return_value.layers.flattened)
+    if fmt == "layers":
+        assert files.read_json(paths["manifest.json"])["files"] == ["base.png","top.png","preview.png","mask.png"]
+    else:
+        with Image.open(paths.get("image", paths.get("psd"))) as img:
+            img.load()
+            assert img.size == (21, 15)
+    assert batch.preflight(work, pairs, root)[0].status == "reused"
+    work.runner.config = configured(work.runner.config, "bubble", fmt)
+    assert batch.preflight(work, pairs, root)[0].status == "conflict"
+    work.render.assert_called_once()
+
+
+def test_142_existing_outputs_no_inference(setup):
+    work, pairs, root = setup
+    pages = [replace(pairs[0], raw=replace(pairs[0].raw, display_name=str(i))) for i in range(142)]
+    for j in batch.preflight(work, pages, root):
+        j.paths["image"].write_bytes(b"old")
+    jobs = batch.preflight(work, pages, root)
+    result = batch.execute(work, jobs)
+    assert not result["ok"] and result["counts"] == {"conflict":142}
+    assert batch.execute(work, jobs, policy="skip")["ok"]
+    assert all(j.paths["image"].read_bytes() == b"old" for j in jobs)
+    work.render.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [PermissionError, OSError, InterruptedError])
+def test_partial_recovery(setup, failure, monkeypatch):
+    work, pairs, root = setup
+    jobs = batch.preflight(work, pairs, root)
+    def fault(path, *args):
+        if path.suffix == ".mrp":
+            raise failure("disk")
+        files.atomic(path, *args)
+    monkeypatch.setattr(batch, "atomic", fault)
+    assert not batch.execute(work, jobs)["ok"]
+    image = jobs[0].paths["image"]
+    stamp = image.stat().st_mtime_ns
+    assert not files.read_json(jobs[0].paths["receipt"])["complete"]
+    monkeypatch.setattr(batch, "atomic", files.atomic)
+    jobs = batch.preflight(work, pairs, root)
+    assert jobs[0].status == "resume" and batch.execute(work, jobs)["ok"]
+    assert image.stat().st_mtime_ns == stamp
+
+
+def test_cancel_after_png(setup, monkeypatch):
+    work, pairs, root = setup
+    token = batch.CancelToken()
+    def cancel(path, *args):
+        files.atomic(path, *args)
+        if path.suffix == ".png":
+            token.cancel()
+    monkeypatch.setattr(batch, "atomic", cancel)
+    jobs = batch.preflight(work, pairs, root)
+    assert batch.execute(work, jobs, token=token)["counts"] == {"cancelled":1}
+    assert batch.preflight(work, pairs, root)[0].status == "resume"
+
+
+@pytest.mark.parametrize("action", ["copy", "reverse"])
+def test_copy_race(setup, action):
+    work, pairs, root = setup
+    jobs = batch.preflight(work, pairs, root, action)
+    target = jobs[0].paths["copy"]
+    target.write_bytes(b"racer")
+    assert not batch.execute(work, jobs, action)["ok"]
+    assert target.read_bytes() == b"racer"
+    version = batch.preflight(work, pairs, root, action, "version")
+    assert version[0].paths["copy"].stem.endswith("_v2")
+    jobs = batch.preflight(work, pairs, root, action, "overwrite")
+    assert batch.execute(work, jobs, action, policy="overwrite")["ok"]
+    assert target.read_bytes() == (pairs[0].raw if action == "reverse" else pairs[0].top).path.read_bytes()
+    work.render.assert_not_called()
+
+
+def test_invalid_paths(setup):
+    work, pairs, root = setup
+    with pytest.raises(ValueError):
+        batch.preflight(work, pairs*2, root)
+    with pytest.raises(ValueError):
+        batch.preflight(work, pairs, pairs[0].raw.path.parent, "copy", "overwrite")
+
+
+def test_settings_and_plan(setup):
+    work, pairs, root = setup
+    path = root/"settings.json"
+    save_state(path, dict(version=2, matching=dict(future=7), new_value=True))
+    cfg, obj = files.settings(path)
+    state = files.config_dict(cfg, obj)
+    assert state["new_value"] and state["matching"]["future"] == 7
+    assert state["version"] == 2
+    raw, top = pairs[0].raw.path.parent, pairs[0].top.path.parent
+    for directory in (raw,top):
+        (directory/"子").mkdir()
+        (directory/"子"/"一.png").write_bytes((directory/"一.png").read_bytes())
+    pages, _ = work.match(raw, top, "order", True)
+    plan = root/"remake"/"match_state.json"
+    save_state(plan, match_state(pages, raw, top))
+    loaded = read_plan(plan)
+    assert len(loaded) == 4
+    jobs = batch.preflight(work, loaded, root, "copy")
+    assert len({j.paths["copy"] for j in jobs}) == 4
+    assert batch.execute(work, jobs, "copy")["ok"]
+    pairs[0].raw.path.write_bytes(b"changed")
+    with pytest.raises(EngineError):
+        read_plan(plan)
+
+
+def test_legacy_and_corrupt(setup):
+    work, pairs, root = setup
+    page = pairs[0].raw
+    path = root/"remake_projects"/"一.mrp"
+    data = files.project_bytes(work.render.return_value.layers, page, metadata={"future":"a=b"})
+    files.atomic(path, data)
+    assert files.project_path(root, page) == path
+    assert files.open_project(path)[0]["future"] == "a=b"
+    for bad in (b"", data[:-1], data+b"x", b"MRP1"+bytes([255])*4):
+        path.write_bytes(bad)
+        with pytest.raises(ValueError):
+            files.open_project(path)
+    path.write_bytes(data)
+    page.path.unlink()
+    with pytest.raises(FileNotFoundError):
+        files.open_project(path)
+    with pytest.raises(FileNotFoundError):
+        files.project_bytes(work.render.return_value.layers, page)

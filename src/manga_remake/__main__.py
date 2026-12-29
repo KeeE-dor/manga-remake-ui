@@ -1,0 +1,95 @@
+"""Portable application entry point. Desktop dependencies load only for gui."""
+import argparse
+from contextlib import redirect_stdout
+from dataclasses import replace
+import json
+from pathlib import Path
+import sys
+
+from .application.batch import execute, preflight
+from .application.workflow import Workspace, match_state, read_plan, save_state
+from .domain.config import AlgorithmId as Id, MaskCoverageMode, OutputFormat
+from .domain.errors import EngineError
+from .inference.manifest import verify_all_models
+from .paths import portable_config_dir
+from .storage.files import open_project, settings
+
+EXPORTS = {"psd": Id.EXPORT_NATIVE_PSD, "layers": Id.EXPORT_LAYERED_DIR}
+
+
+def parser():
+    root = argparse.ArgumentParser(prog="manga_remake")
+    commands = root.add_subparsers(dest="cmd", required=True)
+    for name in ("doctor", "verify", "match", "render", "inspect-project"):
+        p = commands.add_parser(name)
+        p.add_argument("--models", type=Path)
+        p.add_argument("--settings", type=Path, default=portable_config_dir()/"settings.json")
+        if name == "inspect-project":
+            p.add_argument("path", type=Path)
+        if name == "match":
+            p.add_argument("--raw", required=True, type=Path)
+            p.add_argument("--top", required=True, type=Path)
+            p.add_argument("--strategy", choices=("name", "order", "model"), default="model")
+            p.add_argument("--split", action="store_true")
+            p.add_argument("--plan", type=Path, required=True)
+        if name == "render":
+            p.add_argument("--plan", type=Path, required=True)
+            p.add_argument("--out", type=Path, required=True)
+            p.add_argument("--mode", choices=("text", "bubble"))
+            p.add_argument("--format", choices=("png", "jpg", "webp", "psd", "layers"))
+            p.add_argument("--policy", choices=("fail", "skip", "overwrite", "version"), default="fail")
+            p.add_argument("--action", choices=("render", "copy", "reverse"), default="render")
+            p.add_argument("--dry-run", action="store_true")
+    return root
+
+
+def configured(cfg, mode, fmt):
+    if mode:
+        cfg = replace(cfg, mask=replace(cfg.mask, mask_coverage=MaskCoverageMode(int(mode == "bubble"))))
+    if fmt:
+        output = replace(cfg.output, exporter_id=EXPORTS.get(fmt, Id.EXPORT_IMAGE))
+        if fmt not in EXPORTS:
+            output = replace(output, output_format=OutputFormat(fmt.title()))
+        cfg = replace(cfg, output=output)
+    return cfg
+
+
+def run(args):
+    if args.cmd == "inspect-project":
+        meta, layers = open_project(args.path)
+        return dict(ok=True, metadata=meta, edited=bool(layers.edit_version), review=layers.review_text is not None)
+    if args.cmd in ("doctor", "verify"):
+        checks = verify_all_models(args.models)
+        return dict(ok=checks["all_ok"], python=sys.version.split()[0], models=checks)
+    cfg, _ = settings(args.settings)
+    if args.cmd == "render":
+        cfg = configured(cfg, args.mode, args.format)
+    work = Workspace(cfg, args.models)
+    try:
+        if args.cmd == "match":
+            if args.plan.exists():
+                raise FileExistsError(args.plan.name)
+            pairs, _ = work.match(args.raw, args.top, args.strategy, args.split)
+            plan = match_state(pairs, args.raw, args.top)
+            save_state(args.plan, plan)
+            return dict(ok=True, pages=len(pairs), paired=sum(p.top is not None for p in pairs))
+        jobs = preflight(work, read_plan(args.plan), args.out, args.action, args.policy)
+        return execute(work, jobs, args.action, args.dry_run, args.policy)
+    finally:
+        work.close()
+
+
+def main():
+    args = parser().parse_args()
+    try:
+        with redirect_stdout(sys.stderr):
+            result = run(args)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, EngineError) as exc:
+        result = dict(ok=False, error=str(exc), code=exc.code.value if isinstance(exc, EngineError)
+                      else type(exc).__name__, stage=exc.stage.value if isinstance(exc, EngineError) else args.cmd)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,182 @@
+"""Portable settings, verified atomic writes and legacy MRP1 projects."""
+from dataclasses import asdict
+from hashlib import file_digest, sha256
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+from struct import pack
+from uuid import uuid4
+
+import numpy as np
+from PIL import Image
+
+from ..domain.config import load_config_dict
+from ..domain.types import CropRegion, PageLayers, PageRef
+from ..engines.blend import blend_soft_alpha
+from ..engines.match import load_rgb
+from ..inference.device import emit_inference_log as log
+
+LIMIT = 256 * 1024 * 1024
+REGION = {CropRegion.FULL: "full", CropRegion.LEFT_HALF: "left", CropRegion.RIGHT_HALF: "right"}
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def atomic(path, data, previous=None):
+    """Install with no-clobber semantics unless replacing a verified prior version."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{uuid4().hex}.tmp")
+    try:
+        with tmp.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if digest(tmp) != sha256(data).hexdigest():
+            raise OSError("Write verification failed")
+        if previous is None:
+            if os.name == "nt":
+                tmp.rename(path)
+            else:
+                os.link(tmp, path)
+        else:
+            if path.is_symlink() or digest(path) != previous:
+                raise FileExistsError(path.name)
+            os.replace(tmp, path)
+        log("info", "file_committed", suffix=path.suffix, size=len(data))
+    except OSError as exc:
+        log("error", "commit_failed", reason=type(exc).__name__, suffix=path.suffix)
+        raise
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def read_json(path):
+    obj = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if not isinstance(obj, dict):
+        raise ValueError("Expected a JSON object")
+    return obj
+
+
+def json_bytes(obj):
+    return json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False).encode()
+
+
+def config_dict(config, original=None):
+    obj = dict(original or {})
+    fields = asdict(config)
+    obj.update(fields.pop("unknown_fields"))
+    fields.pop("warnings")
+    for key, value in fields.items():
+        if isinstance(value, dict) and isinstance(obj.get(key), dict):
+            value = {**obj[key], **value}
+        obj[key] = value
+    return obj
+
+
+def settings(path):
+    obj = read_json(path) if path.exists() else {}
+    config = load_config_dict(obj or {"version": 2})
+    known = config_dict(config)
+    for key in ("matching", "align", "mask", "output", "resource"):
+        extra = set(obj.get(key, {})) - set(known[key])
+        if extra:
+            log("warning", "unknown_settings", section=key, fields=sorted(extra))
+    for warning in config.warnings:
+        log("warning", "config_migration", reason=warning)
+    return config, obj
+
+
+def image_bytes(array, fmt="PNG", **kwargs):
+    stream = BytesIO()
+    Image.fromarray(array).save(stream, format=fmt, **kwargs)
+    data = stream.getvalue()
+    with Image.open(BytesIO(data)) as check:
+        check.load()
+        if check.size != array.shape[1::-1]:
+            raise ValueError("Invalid encoded image")
+    return data
+
+
+def opaque_mask(layers):
+    return layers.mask if layers.mask is not None else np.full(layers.base.shape[:2], 255, np.uint8)
+
+
+def project_bytes(layers, raw, top=None, saved=None, metadata=None):
+    if not raw.path.is_file():
+        raise FileNotFoundError(raw.path.name)
+    if digest(raw.path) != raw.content_fingerprint:
+        raise ValueError("Original file changed")
+    h, w = layers.base.shape[:2]
+    meta = dict(metadata or {})
+    meta.update(version=1, raw_path=raw.path.resolve(), raw_region=REGION[raw.region],
+                width=w, height=h, edited=int(bool(layers.edit_version)))
+    if top:
+        meta["top_path"] = top.path
+    if saved:
+        meta["saved_png_path"] = saved
+    if any(set("\r\n") & set(str(v)) or set("\r\n=") & set(k) for k, v in meta.items()):
+        raise ValueError("Invalid MRP metadata")
+    header = "".join(f"{k}={v}\n" for k, v in meta.items()).encode()
+    review = image_bytes(layers.review_text) if layers.review_text is not None else b""
+    chunks = (header, image_bytes(opaque_mask(layers)), review, image_bytes(layers.top))
+    if max(map(len, chunks)) > LIMIT:
+        raise ValueError("MRP chunk exceeds 256 MiB")
+    return b"MRP1" + b"".join(pack("<I", len(c)) + c for c in chunks)
+
+
+def _chunk(stream):
+    prefix = stream.read(4)
+    size = int.from_bytes(prefix, "little")
+    if len(prefix) != 4 or size > LIMIT or size > os.fstat(stream.fileno()).st_size - stream.tell():
+        raise ValueError("Invalid MRP chunk size")
+    block = stream.read(size)
+    if len(block) != size:
+        raise ValueError("Truncated MRP")
+    return block
+
+
+def _plane(data, mode, size):
+    with Image.open(BytesIO(data), formats=["PNG"]) as img:
+        if img.size != size:
+            raise ValueError("MRP layer dimensions changed")
+        return np.asarray(img.convert(mode))
+
+
+def open_project(path):
+    path = Path(path)
+    with path.open("rb") as stream:
+        if stream.read(4) != b"MRP1":
+            raise ValueError("Not an MRP1 project")
+        header, mask, review, top = (_chunk(stream) for _ in range(4))
+        if stream.read(1):
+            raise ValueError("Trailing MRP bytes")
+    meta = dict(line.split("=", 1) for line in header.decode().splitlines() if "=" in line)
+    raw = Path(meta.get("raw_path", ""))
+    if not raw.is_absolute():
+        raw = path.parent / raw
+    if not raw.is_file():
+        raise FileNotFoundError(f"缺少工程原图 {raw.name}")
+    region = {v: k for k, v in REGION.items()}.get(meta.get("raw_region", "full"))
+    if not region:
+        raise ValueError("Unknown crop region")
+    base = load_rgb(PageRef("raw", raw.name, raw.stem, digest(raw), region, raw))
+    size = base.shape[1::-1]
+    if size != (int(meta.get("width", 0)), int(meta.get("height", 0))):
+        raise ValueError("Original dimensions changed")
+    a, b = _plane(mask, "L", size), _plane(top, "RGB", size)
+    text = _plane(review, "L", size) if review else None
+    edited = meta.get("edited") in ("true", "1")
+    log("info", "project_opened", edited=edited, width=size[0], height=size[1])
+    return meta, PageLayers(base, b, a, text, blend_soft_alpha(base, b, a), edit_version=int(edited))
+
+
+def project_path(root, page):
+    rel = Path(page.relative_path).parent / (page.display_name + ".mrp")
+    current = root / "remake" / "remake_projects" / rel
+    old = root / "remake_projects" / rel
+    return old if old.is_file() and not current.is_file() else current
