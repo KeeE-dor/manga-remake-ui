@@ -321,3 +321,401 @@ def test_force_cpu_reaches_onnx_and_layout_options(tmp_path, monkeypatch):
         assert work.sessions().requested_device == "cpu"
     finally:
         work.close()
+
+
+def test_live_theme_switch_and_palette(window, app):
+    from manga_remake.ui.theme import DARK_PALETTE, LIGHT_PALETTE, get_palette
+
+    assert window.palette.bg_app == DARK_PALETTE.bg_app
+    window.controls.desktop["theme"].setCurrentIndex(1)
+    window.controls.desktop["color"].setCurrentIndex(1)
+    expected = get_palette("light", "iris")
+    assert window.palette == expected
+    assert window.palette.bg_app == LIGHT_PALETTE.bg_app
+    assert window.sidebar._palette == expected
+    assert window.remake_view._palette == expected
+    assert window.controls._palette == expected
+
+    window.save()
+    wait(window)
+
+    reopened = Window(window.prefs.path, window.tasks.models)
+    try:
+        reopened.show()
+        assert reopened.palette == expected
+        assert reopened.controls.desktop["theme"].currentData() == "light"
+        assert reopened.controls.desktop["color"].currentData() == "iris"
+    finally:
+        reopened.close()
+        reopened.tasks.pool.shutdown(wait=True)
+        reopened.model.pool.shutdown(wait=True)
+        reopened.deleteLater()
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+def test_remake_five_cols_sort_modes_and_thumb_sizes(window):
+    from dataclasses import replace
+    from pathlib import Path
+    from manga_remake.ui.delegates import MatchRowDelegate
+
+    assert window.model.columnCount() == 5
+
+    raw_dir, top_dir = Path(window.paths[0].text()), Path(window.paths[1].text())
+    for folder in (raw_dir, top_dir):
+        Image.new("RGB", (90, 140), (180, 180, 180)).save(folder / "003.png")
+    Image.new("RGB", (90, 140), (120, 120, 120)).save(raw_dir / "004.png")
+    window.match()
+    wait(window)
+    assert len(window.pairs.rows) == 4
+
+    def proxy_rows():
+        return [window.proxy.mapToSource(window.proxy.index(r, 0)).row() for r in range(window.proxy.rowCount())]
+
+    window.pairs.choose(2, "lock")
+    for idx, score in ((0, 0.92), (1, 0.55)):
+        pid = window.pairs.rows[idx].raw.page_id
+        updated = replace(window.pairs.rows[idx], decision=replace(window.pairs.rows[idx].decision, score=score))
+        window.pairs.auto[pid] = updated
+        window.pairs.rows[idx] = updated
+    window.refresh(0)
+
+    sort_combo = window.remake_view.sort_combo
+    sort_combo.setCurrentIndex(sort_combo.findData("page"))
+    assert proxy_rows() == [0, 1, 2, 3]
+    window.remake_view.sort_dir_btn.click()
+    assert proxy_rows() == [3, 2, 1, 0]
+    window.remake_view.sort_dir_btn.click()
+    assert proxy_rows() == [0, 1, 2, 3]
+
+    sort_combo.setCurrentIndex(sort_combo.findData("anomaly"))
+    assert proxy_rows()[0] == 3
+
+    sort_combo.setCurrentIndex(sort_combo.findData("locked"))
+    assert proxy_rows()[0] == 2
+
+    sort_combo.setCurrentIndex(sort_combo.findData("score"))
+    assert proxy_rows() == [2, 3, 1, 0]
+    window.remake_view.sort_dir_btn.click()
+    assert proxy_rows()[:2] == [0, 1]
+
+    assert window.table.verticalHeader().defaultSectionSize() == MatchRowDelegate.ROW_STD
+    window.remake_view.thumb_size_btn.click()
+    assert window.table.verticalHeader().defaultSectionSize() == MatchRowDelegate.ROW_LARGE
+    window.remake_view.thumb_size_btn.click()
+    assert window.table.verticalHeader().defaultSectionSize() == MatchRowDelegate.ROW_STD
+
+
+def test_match_row_delegate_checkbox_and_actions(window):
+    from PyQt6.QtCore import Qt
+    from manga_remake.ui.delegates import MatchRowDelegate
+
+    window.table.clearSelection()
+    QTest.qWait(20)
+
+    for view_row in (0, 1):
+        cell_rect = window.table.visualRect(window.proxy.index(view_row, 0))
+        chk_pt = MatchRowDelegate.checkbox_rect(cell_rect).center()
+        QTest.mouseClick(window.table.viewport(), Qt.MouseButton.LeftButton, pos=chk_pt)
+    assert len(window.table.selectionModel().selectedRows()) == 2
+    assert window.remake_view.bulk_bar.isVisible()
+
+    def click_row_action(src_row: int, target_key: str):
+        p_idx = window.proxy.mapFromSource(window.model.index(src_row, 4))
+        cell_rect = window.table.visualRect(p_idx)
+        pair = window.pairs.rows[src_row]
+        actions = MatchRowDelegate.action_buttons(pair, window.trx)
+        btn_rect = next(rect for key, _label, rect in MatchRowDelegate.action_button_rects(cell_rect, actions) if key == target_key)
+        QTest.mouseClick(window.table.viewport(), Qt.MouseButton.LeftButton, pos=btn_rect.center())
+
+    click_row_action(0, "lock")
+    assert window.pairs.rows[0].decision.locked
+
+    click_row_action(0, "unlock")
+    assert not window.pairs.rows[0].decision.locked
+
+    click_row_action(0, "unpair")
+    assert window.pairs.rows[0].top is None and not window.pairs.rows[0].decision.excluded
+
+    click_row_action(0, "pair")
+    assert window.candidate.isVisible()
+    window.candidate.hide()
+
+    click_row_action(0, "exclude")
+    assert window.pairs.rows[0].decision.excluded
+
+    click_row_action(0, "restore")
+    assert not window.pairs.rows[0].decision.excluded and window.pairs.rows[0].top is not None
+
+
+def test_candidate_drawer_swap_and_transfer(window):
+    from PyQt6.QtCore import Qt
+
+    top0 = window.pairs.rows[0].top.page_id
+    top1 = window.pairs.rows[1].top.page_id
+
+    def click_candidate_for(target_id):
+        for row_idx in range(window.choices.rowCount()):
+            idx = window.choices.index(row_idx, 0)
+            if idx.data(Qt.ItemDataRole.UserRole) == target_id:
+                rect = window.listing.visualRect(idx)
+                QTest.mouseClick(window.listing.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
+                return
+        raise AssertionError(f"Candidate {target_id} not found")
+
+    window.table.selectRow(0)
+    window.show_choices()
+    QTest.qWait(20)
+    click_candidate_for(top1)
+    assert window.candidate._conflict_banner.isVisible()
+    assert window.candidate._swap_btn.isVisible()
+    window.candidate._swap_btn.click()
+
+    assert window.pairs.rows[0].top.page_id == top1
+    assert window.pairs.rows[1].top.page_id == top0
+    assert window.pairs.rows[0].decision.locked and window.pairs.rows[1].decision.locked
+    assert window.candidate.isHidden()
+
+    window.table.selectRow(0)
+    window.show_choices()
+    QTest.qWait(20)
+    click_candidate_for(top0)
+    assert window.candidate._conflict_banner.isVisible()
+    window.candidate._transfer_btn.click()
+
+    assert window.pairs.rows[0].top.page_id == top0
+    assert window.pairs.rows[1].top is None
+    assert window.candidate.isHidden()
+
+
+def test_editor_dual_canvas_overlay_hardness_and_queue(window):
+    from types import SimpleNamespace
+    import numpy as np
+    from PyQt6.QtCore import QPointF, Qt
+    from manga_remake.domain.types import PageLayers
+
+    def fake_render(pair, _token):
+        base = np.asarray(Image.open(pair.raw.path))
+        layers = PageLayers(base, 255 - base, np.zeros(base.shape[:2], np.uint8), None, base)
+        return SimpleNamespace(layers=layers, status=SimpleNamespace(value="completed"), reports=())
+
+    window.tasks.work.render = fake_render
+    window.table.selectRow(0)
+    window.preview()
+    wait(window)
+
+    assert window.ed_ref_pane.isVisible()
+    assert window.ed_dual_btn.property("active") != "true"
+    assert window.ed_brush_btn.property("active") != "true"
+
+    window.ed_dual_btn.click()
+    assert not window.ed_ref_pane.isVisible()
+    window.ed_dual_btn.click()
+    assert window.ed_ref_pane.isVisible()
+
+    assert window.ref_canvas.mode == "base"
+    window.ed_ref_toggle_btn.click()
+    assert window.ref_canvas.mode == "top"
+    window.ed_ref_toggle_btn.click()
+    assert window.ref_canvas.mode == "base"
+
+    center = QPointF(window.canvas.rect().center())
+    window.canvas.magnify(center, 1.5, low=0.25, high=16.0)
+    assert window.ref_canvas.zoom == pytest.approx(window.canvas.zoom)
+    assert window.ref_canvas.offset == window.canvas.offset
+
+    ref_start = window.ref_canvas.rect().center()
+    ref_end = ref_start + QPointF(18, -12).toPoint()
+    QTest.mousePress(window.ref_canvas, Qt.MouseButton.LeftButton, pos=ref_start)
+    QTest.mouseMove(window.ref_canvas, ref_end)
+    QTest.mouseRelease(window.ref_canvas, Qt.MouseButton.LeftButton, pos=ref_end)
+    assert window.canvas.offset == window.ref_canvas.offset
+
+    assert not window.canvas.mask_overlay
+    window.ed_mask_btn.click()
+    assert window.canvas.mask_overlay and window.ed_mask_btn.property("active") == "true"
+
+    window.ed_hardness_slider.setValue(50)
+    assert window.canvas.hardness == 50
+    doc = window.canvas.doc
+    doc.paint((45, 70), (45, 70), 12, 255, hardness=window.canvas.hardness)
+    doc.finish()
+    assert doc.mask[70, 45] == 255
+    assert np.any((doc.mask > 0) & (doc.mask < 255))
+
+    q_idx = window.editor_queue_model.index(1, 0)
+    q_rect = window.editor_queue_view.visualRect(q_idx)
+    QTest.mouseClick(window.editor_queue_view.viewport(), Qt.MouseButton.LeftButton, pos=q_rect.center())
+    wait(window)
+    assert window.identity == window.pairs.rows[1].raw.page_id
+    assert window.canvas.doc.raw.page_id == window.pairs.rows[1].raw.page_id
+
+    for task, _, _ in list(window.saves.pending.values()):
+        task.result(timeout=5)
+    window.saves.poll(window.say)
+
+
+def test_settings_four_tabs_and_controls_roundtrip(window):
+    window.stack.setCurrentIndex(2)
+    assert window.controls.stack.count() == 4
+    for idx in range(4):
+        window.controls.tab_bar._tabs[idx].click()
+        assert window.controls.tab_bar.current_index() == idx
+        assert window.controls.stack.currentIndex() == idx
+
+    tiled = window.controls.fields["mask", "tiled_inference"]
+    before_tiled = tiled.isChecked()
+    tiled.setChecked(not before_tiled)
+    assert window.values()[0].mask.tiled_inference is (not before_tiled)
+
+    window.split.setChecked(True)
+    assert window.values()[1]["split"] is True
+
+    jpeg_stepper = window.controls.fields["output", "jpeg_quality"]
+    jpeg_stepper.setValue(88)
+    assert window.values()[0].output.jpeg_quality == 88
+
+    window.remake_view.threshold_stepper.setValue(0.60)
+    assert window.controls.fields["matching", "similar_threshold"].value() == pytest.approx(0.60)
+    window.controls.fields["matching", "similar_threshold"].setValue(0.85)
+    assert window.remake_view.threshold_stepper.value() == pytest.approx(0.85)
+
+    window.resize(690, 540)
+    QTest.qWait(30)
+    assert window.width() <= 690
+
+
+
+def test_int_enum_labels_do_not_alias_each_other(window):
+    fields = window.controls.fields
+    assert fields["align", "top_tone_match"].itemText(0) == "关闭"
+    assert fields["align", "top_sharpen"].itemText(2) == "中度"
+    assert fields["align", "align_resample_filter"].itemText(0).startswith("Lanczos4")
+    assert fields["align", "roma_warp_mode"].itemText(0) == "自动选择"
+    assert fields["mask", "mask_coverage"].itemText(0) == "仅文字区域"
+    assert fields["mask", "mask_expand"].itemText(0) == "紧凑"
+
+
+def test_narrow_window_controls_stay_accessible(window):
+    from PyQt6.QtCore import QPoint, QRect
+
+    def visible(widget):
+        bounds = QRect(widget.mapTo(window, QPoint()), widget.size())
+        assert widget.isVisible() and window.rect().contains(bounds)
+        assert widget.visibleRegion().boundingRect() == widget.rect()
+
+    window.resize(690, 540)
+    window.show_choices()
+    QTest.qWait(30)
+    visible(window.candidate._close_btn)
+    window.candidate._close_btn.click()
+    assert window.table.isVisible()
+    window.stack.setCurrentIndex(1)
+    QTest.qWait(30)
+    for item in (window.ed_save_btn, window.ed_mask_btn, window.ed_layer_btn, window.ed_zoom_reset_btn,
+                 window.ed_queue_order_btn, window.ed_brush_btn, window.ed_brush_reset_btn):
+        visible(item)
+    for slider in window.ed_toolbar.sliders:
+        visible(slider.track)
+        assert slider.track.width() >= 28
+        assert not slider.track.geometry().intersects(slider._readout.geometry())
+    window.stack.setCurrentIndex(2)
+    for i in range(4):
+        window.controls.tab_bar.set_current_index(i)
+        QTest.qWait(30)
+        visible(window.controls.save_btn)
+        assert window.controls.stack.currentWidget().horizontalScrollBar().maximum() == 0
+
+
+def test_space_tap_and_drag_preserve_edited_preview(window):
+    from PyQt6.QtCore import Qt, QPoint
+    from PyQt6.QtWidgets import QMessageBox
+    from unittest.mock import patch
+
+    doc = _edited_preview(window)
+    c = window.canvas
+    c.setFocus()
+    QTest.keyClick(c, Qt.Key.Key_Space)
+    assert c.layer == 1 and c.doc is doc and not window.tasks.current
+    start = c.rect().center()
+    end = start + QPoint(17, 8)
+    QTest.keyPress(c, Qt.Key.Key_Space)
+    QTest.mousePress(c, Qt.MouseButton.LeftButton, pos=start)
+    QTest.mouseMove(c, end)
+    QTest.mouseRelease(c, Qt.MouseButton.LeftButton, pos=end)
+    QTest.keyRelease(c, Qt.Key.Key_Space)
+    assert c.offset == window.ref_canvas.offset == QPoint(17, 8)
+    assert c.layer == 1 and c.doc is doc
+    window.controls.desktop["auto_save"].setChecked(False)
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel):
+        window.step(1)
+    assert c.doc is doc and window.current() == 0
+    window.stash()
+    for task, _, _ in list(window.saves.pending.values()):
+        task.result(timeout=5)
+    window.tick()
+    assert window.ed_saving_pill.isHidden() and window.ed_unsaved_pill.isHidden()
+
+
+def test_shortcut_validation_rebinding_and_invalid_settings(window):
+    from PyQt6.QtCore import Qt
+    controls = window.controls
+    window.stack.setCurrentIndex(2)
+    controls.desktop["overlay"].setKeySequence(QKeySequence("Ctrl+Z"))
+    assert controls.validation.isVisible()
+    window.save()
+    assert not window.tasks.current and not window.prefs.path.exists()
+    controls.desktop["overlay"].setKeySequence(QKeySequence("Ctrl+L"))
+    assert not controls.validation.isVisible()
+    controls.fields["mask", "tile_overlap"].setValue(1000)
+    window.save()
+    assert controls.validation.isVisible()
+    assert controls.fields["mask", "tile_overlap"].value() == 1000
+    controls.fields["mask", "tile_overlap"].setValue(32)
+    window.save()
+    wait(window)
+    window.stack.setCurrentIndex(1)
+    QTest.keyClick(window, Qt.Key.Key_L, Qt.KeyboardModifier.ControlModifier)
+    assert window.canvas.mask_overlay
+    assert Preferences(window.prefs.path).ui["overlay"] == "Ctrl+L"
+
+
+def test_candidate_reuse_and_cancel(window):
+    window.show_choices()
+    target = window.pairs.rows[1].top
+    idx = window.choices.index(1, 0)
+    drawer = window.candidate
+    drawer._on_item_clicked(idx)
+    drawer._cancel_conflict_btn.click()
+    assert window.pairs.rows[0].top != target
+    assert drawer._conflict_banner.isHidden()
+    drawer._on_item_clicked(idx)
+    drawer._reuse_btn.click()
+    assert window.pairs.rows[0].top == window.pairs.rows[1].top == target
+    assert drawer.isHidden()
+
+
+def test_palette_contrast_and_assets(app):
+    from manga_remake.ui.theme import ACCENT_PRESETS, app_icon, build_stylesheet, get_palette
+
+    def luminance(rgb):
+        channels = [int(rgb[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        linear = [x / 12.92 if x <= .04045 else ((x + .055) / 1.055) ** 2.4 for x in channels]
+        return .05 + sum(k * v for k, v in zip((.2126, .7152, .0722), linear))
+
+    def contrast(a, b):
+        low, high = sorted((luminance(a), luminance(b)))
+        return high / low
+
+    assert not app_icon().pixmap(32, 32).isNull()
+    for mode in ("dark", "light"):
+        for name in ACCENT_PRESETS:
+            p = get_palette(mode, name)
+            assert p.primary in build_stylesheet(p)
+            pairs = [(p.primary, p.accent_text), (p.accent_hover, p.accent_text),
+                     (p.accent_text_fg, p.bg_hover), (p.text_muted, p.bg_input),
+                     (p.heat_high_text, p.heat_high_bg), (p.heat_mid_text, p.heat_mid_bg),
+                     (p.heat_low_text, p.heat_low_bg), (p.danger_text, p.danger)]
+            assert all(contrast(a, b) >= 4.5 for a, b in pairs)
+            assert contrast(p.accent, p.bg_input) >= 3
+            assert contrast(p.checkbox_border, p.bg_hover) >= 3

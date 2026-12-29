@@ -1,26 +1,42 @@
 """Manga Remake · desktop workbench."""
+from __future__ import annotations
+
 from collections import Counter, deque
 from pathlib import Path
 import sys
 from time import monotonic
 
-from PyQt6.QtCore import Qt, QSortFilterProxyModel, QTimer, QSize
-from PyQt6.QtGui import QKeySequence, QShortcut
-from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-                             QLineEdit, QPushButton, QLabel, QTableView, QFileDialog, QHeaderView,
-                             QAbstractItemView, QScrollArea, QStackedWidget, QMessageBox, QCheckBox,
-                             QSplitter, QDockWidget, QListView)
+from PyQt6.QtCore import Qt, QTimer, QUrl
+from PyQt6.QtGui import QDesktopServices, QKeySequence, QShortcut
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QHBoxLayout,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
 from ..application.batch import preflight
 from ..application.flow import Flow
-from ..editor import Document
-from ..domain.types import PageLayers
-from .editor import Editor, read_document
-from ..application.workflow import save_state, match_state
+from ..application.workflow import match_state, save_state
 from ..domain.errors import EngineError
-from ..storage.files import settings, log
-from .model import Pairs, Tasks, Preferences
-from .controls import Controls, combo, read
-from .table import Candidates, Table, qimage
+from ..domain.types import PageLayers
+from ..editor import Document
+from ..storage.files import log, settings
+from .controls import Controls, EDITOR_KEYS, read
+from .editor import Editor, read_document
+from .model import Pairs, Preferences, Tasks
+from .remake_view import RemakeView
+from .sidebar import Folder, SidebarWidget
+from .status_bar import StatusBarWidget
+from .table import Candidates, MatchSortProxy, Table, qimage
+from .theme import app_icon, apply_native_titlebar, build_stylesheet, get_palette
 
 
 def button(label, action, primary=False):
@@ -45,19 +61,17 @@ def scroll(widget):
     return area
 
 
-class Folder(QLineEdit):
-    def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-
-    def dropEvent(self, event):
-        path = Path(event.mimeData().urls()[0].toLocalFile())
-        if path.is_dir():
-            self.setText(str(path))
-            event.acceptProposedAction()
+def _parse_progress(text: str) -> tuple[int, int]:
+    for token in reversed(text.split()):
+        if "/" not in token:
+            continue
+        left, right = token.split("/", 1)
+        if left.isdigit() and right.isdigit():
+            return int(left), int(right)
+    return 0, 0
 
 
-class Window(Editor,QMainWindow):
+class Window(Editor, QMainWindow):
     def __init__(self, path, models=None):
         super().__init__()
         self.prefs = Preferences(path)
@@ -69,140 +83,276 @@ class Window(Editor,QMainWindow):
         self.pairs = Pairs()
         self.last = self.frame = self.result = None
         self.task_errors = {}
+        self.saved_pages = set()
+        self.failed_rows = set()
         self.identity = self.preview_key = None
         self.inspecting = False
-        self.setWindowTitle("Manga Remake   /   Studio")
-        self.resize(1140,780)
-        self.style_ui()
+        self.message = ""
+
+        self._theme_mode = self.prefs.ui.get("theme", "dark")
+        self._accent_color = self.prefs.ui.get("color", "blue")
+        self.zoom = self.prefs.ui.get("zoom", 100) / 100
+        self.palette = get_palette(self._theme_mode, self._accent_color)
+
+        self.setWindowTitle("manga-remake-py")
+        self.setMinimumSize(690, 540)
+        self.setWindowIcon(app_icon())
+        self.resize(1440, 900)
+
         self.stack = QStackedWidget()
+        self.stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.stack.setMinimumSize(320, 240)
         self.shell()
         self.home()
         self.editor()
-        self.configure(self.prefs.cfg,self.prefs.ui)
-        for key,func in (("preview",self.preview),("export",self.export),("match",self.match)):
-            shortcut = QShortcut(QKeySequence(read(self.controls.desktop[key])),self)
-            shortcut.activated.connect(lambda f=func: f() if self.stack.currentIndex()!=2 else None)
+        self.configure(self.prefs.cfg, self.prefs.ui)
+        self._bind_path_watchers()
+        self.apply_theme()
+        self._bind_app_shortcuts()
+        self._bind_ed_shortcuts()
+        self.canvas.preview_on_space = self._app_shortcuts[0].key() == QKeySequence('Space')
+
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(40)
-        self.say(self.trx("选择底图与顶图目录，或拖放至输入框","Choose or drop base and translation folders"))
+        self.say(self.trx("选择底图与顶图目录，或拖放至输入框", "Choose or drop base and translation folders"))
+
+    def _bind_path_watchers(self):
+        for field in self.paths[:2]:
+            field.textChanged.connect(self.invalidate)
+        self.paths[2].textChanged.connect(self._on_output_dir_changed)
+
+    def _bind_app_shortcuts(self):
+        self._app_shortcuts = []
+        for key, func in (("preview", self._preview_shortcut), ("export", self.export), ("match", self.match)):
+            shortcut = QShortcut(QKeySequence(read(self.controls.desktop[key])), self)
+            shortcut.activated.connect(lambda f=func: f() if self.stack.currentIndex() != 2 else None)
+            self._app_shortcuts.append(shortcut)
+
+    def _preview_shortcut(self):
+        if self.stack.currentIndex() == 1:
+            self.toggle_preview_layer()
+        else:
+            self.preview()
+
+    def _settings_saved(self, _result):
+        for shortcut, key in zip(self._app_shortcuts, ("preview", "export", "match")):
+            shortcut.setKey(QKeySequence(self.prefs.ui[key]))
+        for key, *_ in EDITOR_KEYS:
+            self._ed_shortcuts[key].setKey(QKeySequence(self.prefs.ui[key]))
+        log("info", "desktop_settings_saved", theme=self._theme_mode, zoom=self.zoom)
+        self.canvas.preview_on_space = self._app_shortcuts[0].key() == QKeySequence("Space")
+        self.controls.show_error("")
+        self.say(self.trx("配置已保存", "Settings saved"))
 
     def trx(self, cn, en):
         return en if self.prefs.ui.get("language") == "en" else cn
 
-    def style_ui(self):
-        accent = {"jade":"#65d9b2","iris":"#b8abff","sky":"#83caff"}.get(self.prefs.ui.get("color"),"#65d9b2")
-        self.zoom = self.prefs.ui.get("zoom",100)/100
-        self.setStyleSheet("""
-        QWidget {background:#14181f;color:#e2e8ef;font-family:'Microsoft YaHei UI';font-size:FONTpx}
-        QLineEdit,QComboBox,QSpinBox,QDoubleSpinBox,QKeySequenceEdit {background:#202631;border:1px solid #353c48;
-            border-radius:5px;padding:5px;selection-background-color:#426b84}
-        QTableView {background:#191e26;alternate-background-color:#1c222c;border:0;selection-background-color:#334859}
-        QHeaderView::section {background:#252c37;color:#b1bfcd;padding:7px;border:0}
-        QPushButton {background:#293340;padding:7px 10px;border-radius:6px}
-        QPushButton:hover {background:#3a495c}
-        QPushButton#main {background:ACCENT;color:#101921;font-weight:bold}
-        QPushButton:disabled {color:#79828e;background:#222933}
-        QLabel#brand {color:ACCENT;font-weight:bold}
-        QScrollArea {border:0}
-        QGroupBox {border:1px solid #343e4c;border-radius:8px;margin-top:16px;padding-top:12px}
-        QGroupBox::title {color:ACCENT;subcontrol-origin:margin;left:10px}
-        """.replace("FONT",str(round(13*self.zoom))).replace("ACCENT",accent))
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        apply_native_titlebar(self, dark=(self._theme_mode == "dark"))
+
+    def apply_theme(self, theme: str | None = None, color: str | None = None, zoom: float | None = None):
+        if theme is not None:
+            self._theme_mode = theme if theme in ("dark", "light") else "dark"
+        if color is not None:
+            self._accent_color = color
+        if zoom is not None:
+            scale = float(zoom)
+            self.zoom = scale / 100.0 if scale > 10.0 else scale
+        self.palette = get_palette(self._theme_mode, self._accent_color)
+        log("info", "desktop_theme_changed", theme=self._theme_mode, accent=self._accent_color, zoom=self.zoom)
+        self.setStyleSheet(build_stylesheet(self.palette, self.zoom))
+        apply_native_titlebar(self, dark=(self._theme_mode == "dark"))
+        if hasattr(self, "sidebar"):
+            self.sidebar.apply_palette(self.palette)
+        if hasattr(self, "status_bar"):
+            self.status_bar.apply_palette(self.palette)
+        if hasattr(self, "remake_view"):
+            self.remake_view.apply_palette(self.palette)
+        if hasattr(self, "editor_card"):
+            self.apply_editor_palette(self.palette)
+        if hasattr(self, "controls"):
+            self.controls.apply_palette(self.palette)
 
     def shell(self):
-        tr = self.trx
         wrap = QWidget()
         self.setCentralWidget(wrap)
         outer = QVBoxLayout(wrap)
-        split = QSplitter()
-        outer.addWidget(split,1)
-        nav = QWidget()
-        box = QVBoxLayout(nav)
-        brand = QLabel("MANGA  /  02")
-        brand.setObjectName("brand")
-        box.addWidget(brand)
-        for i,label in enumerate(tr(["重嵌","编辑 · 预览","设置"],["Match","Inspect","Settings"])):
-            box.addWidget(button(label,lambda idx=i:self.stack.setCurrentIndex(idx)))
-        box.addStretch()
-        box.addWidget(button(tr("打开 MRP","Open MRP"),self.open_file))
-        split.addWidget(scroll(nav))
-        split.addWidget(self.stack)
-        split.setSizes([145,990])
-        split.setStretchFactor(1,1)
-        self.info = QLabel()
-        self.info.setWordWrap(True)
-        self.info.setTextFormat(Qt.TextFormat.PlainText)
-        self.info.setMaximumHeight(90)
-        self.stop = button(tr("取消","Cancel"),self.tasks.cancel)
-        self.stop.setEnabled(False)
-        row(outer,self.info,button(tr("暂停 / 继续","Pause / Resume"),self.pause),button(tr("详情","Details"),self.details),self.stop)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        self.sidebar = SidebarWidget(self.trx, self.palette, wrap)
+        body.addWidget(self.sidebar)
+        body.addWidget(self.stack, 1)
+        outer.addLayout(body, 1)
+
+        self.status_bar = StatusBarWidget(self.trx, self.palette, wrap)
+        outer.addWidget(self.status_bar)
+
+        self.sidebar.tabSelected.connect(self.stack.setCurrentIndex)
+        self.stack.currentChanged.connect(self._on_tab_changed)
+        self.sidebar.openMrpRequested.connect(self.open_file)
+        self.sidebar.pickFolderRequested.connect(self.pick_folder_index)
+
+        self.paths = self.sidebar.paths
+        cfg = self.prefs.cfg
+        initial_paths = (cfg.matching.raw_dir, cfg.matching.candidate_dir, cfg.output.output_root)
+        for field, value in zip(self.paths, initial_paths):
+            field.setText(value or "")
+
+        self.info = self.status_bar.info
+        self.stop = self.status_bar.stop
+        self.status_bar.retryRequested.connect(self.retry)
+        self.status_bar.pauseRequested.connect(self.pause)
+        self.status_bar.detailsRequested.connect(self.details)
+        self.status_bar.stopRequested.connect(self.tasks.cancel)
+
+    def _on_tab_changed(self, idx: int):
+        self.sidebar.set_current_tab(idx)
+        for shortcut in getattr(self, "_app_shortcuts", ()):
+            shortcut.setEnabled(idx != 2)
+        if idx != 0 and hasattr(self, "candidate"):
+            self.candidate.hide()
+        if idx == 1 and hasattr(self, "sync_editor_chrome"):
+            self.sync_editor_chrome()
+
+    def _on_output_dir_changed(self, text: str):
+        self.saved_pages.clear()
+        if hasattr(self, "controls"):
+            self.controls.set_output_dir(text.strip())
+        if hasattr(self, "editor_queue_model"):
+            self.editor_queue_model.refresh()
 
     def home(self):
-        tr = self.trx
-        home = QWidget()
-        box = QVBoxLayout(home)
-        cfg, ui = self.prefs.cfg, self.prefs.ui
-        self.paths = []
-        for i, path in enumerate((cfg.matching.raw_dir,cfg.matching.candidate_dir,cfg.output.output_root)):
-            field = Folder(path or "")
-            self.paths.append(field)
-            label = tr(("底图","顶图","输出"),("Base","Translation","Output"))[i]
-            field.setPlaceholderText(label)
-            row(box,field,button(label+" …",lambda f=field:self.pick(f)))
-        self.strategy = combo(list(zip(tr(["按名称","按顺序","模型"],["Name","Order","Model"]),
-                                       ["name","order","model"])), ui.get("strategy","name"))
-        self.split = QCheckBox(tr("拆页","Split"))
-        self.split.setChecked(ui.get("split",False))
-        self.find = QLineEdit()
-        self.find.setPlaceholderText(tr("筛选路径或状态","Filter path or state"))
-        self.match_btn = button(tr("开始配对","Match"), self.match, True)
-        row(box,self.strategy,self.split,self.match_btn,self.find)
-        self.grid(box)
-        self.recalc = combo([("重新对齐","align.geometry"),("重生成蒙版","mask.coverage"),
-                             ("重新合成","blend.soft_alpha")],"mask.coverage")
-        row(box,self.recalc,button(tr("重算","Recompute"),lambda:self.preview(read(self.recalc))),
-            button(tr("重试失败页","Retry failed"),self.retry),
-            button(tr("清缓存","Clear cache"),self.clear_cache))
-        self.drawer()
-        row(box,button(tr("候选与换配","Candidates"),self.show_choices),
-            button(tr("锁定","Pin"),lambda:self.choose("lock")),
-            button(tr("解锁","Unlock"),lambda:self.choose("unlock")),
-            button(tr("排除","Exclude"),lambda:self.choose("exclude")))
-        self.export_btn = button(tr("导出选中页","Export page"),self.export,True)
-        row(box,button(tr("保存配对","Save plan"),self.save_plan),button(tr("预览","Preview"),self.preview),
-            self.export_btn,button(tr("导出全部","Export all"),lambda:self.export(True)))
-        self.stack.addWidget(scroll(home))
-        for field in self.paths[:2]:
-            field.textChanged.connect(self.invalidate)
-        self.split.toggled.connect(self.invalidate)
+        self.remake_view = RemakeView(self.trx, self.palette, self)
+        self.stack.addWidget(self.remake_view)
 
-    def grid(self, box):
-        self.table = QTableView()
-        self.table.setMinimumSize(390,215)
+        self.table = self.remake_view.table
+        self.find = self.remake_view.find
+        self.strategy = self.remake_view.strategy
+        strat = self.prefs.ui.get("strategy", "name")
+        self.strategy.setCurrentIndex(max(0, self.strategy.findData(strat)))
+        self.recalc = self.remake_view.recalc
+        self.export_btn = self.remake_view.export_btn
+        self.candidate = self.remake_view.candidate
+        self.listing = self.remake_view.candidate.listing
+
         self.model = Table(self)
-        self.proxy = QSortFilterProxyModel(self)
+        self.proxy = MatchSortProxy(self)
         self.proxy.setSourceModel(self.model)
-        self.proxy.setFilterKeyColumn(-1)
-        self.proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        self.find.textChanged.connect(self.proxy.setFilterFixedString)
         self.table.setModel(self.proxy)
-        self.table.setSortingEnabled(True)
-        self.table.sortByColumn(-1, Qt.SortOrder.AscendingOrder)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.table.verticalHeader().setDefaultSectionSize(round(78*self.zoom))
-        self.table.setIconSize(QSize(68,68))
-        self.table.setShowGrid(False)
-        self.table.setAlternatingRowColors(True)
-        head = self.table.horizontalHeader()
-        head.setMinimumSectionSize(90)
-        for i in (0,1):
-            head.setSectionResizeMode(i,QHeaderView.ResizeMode.Stretch)
-        for i in (2,3):
-            head.resizeSection(i,round(130*self.zoom))
-        self.table.doubleClicked.connect(lambda:self.preview())
+        self.choices = Candidates(self)
+        self.listing.setModel(self.choices)
+
+        self.table.doubleClicked.connect(lambda _idx=None: self.preview())
         self.table.selectionModel().currentChanged.connect(self.selection_changed)
-        box.addWidget(self.table,1)
+        self.remake_view.matchRequested.connect(self._match_with_strategy)
+        self.remake_view.exportSelectedRequested.connect(lambda: self.export(False))
+        self.remake_view.exportAllRequested.connect(lambda: self.export(True))
+        self.remake_view.thresholdChanged.connect(self._on_header_threshold_changed)
+        self.remake_view.rowActionRequested.connect(self._handle_row_action)
+        self.remake_view.bulkActionRequested.connect(self._handle_bulk_action)
+        self.remake_view.candidateReplaceRequested.connect(self._handle_candidate_replace)
+
+    @property
+    def match_btn(self):
+        key = read(self.strategy) or "name"
+        return self.remake_view.match_buttons.get(key, self.remake_view.btn_name)
+
+    def _match_with_strategy(self, key: str):
+        idx = self.strategy.findData(key)
+        if idx >= 0:
+            self.strategy.setCurrentIndex(idx)
+        self.match()
+
+    def _on_header_threshold_changed(self, val: float):
+        if not hasattr(self, "controls"):
+            return
+        field = self.controls.fields["matching", "similar_threshold"]
+        if abs(float(field.value()) - float(val)) > 1e-6:
+            field.blockSignals(True)
+            field.setValue(val)
+            field.blockSignals(False)
+
+    def _on_settings_threshold_changed(self, val):
+        self.remake_view.set_threshold_silent(float(val))
+
+    def _select_source_row(self, src_row: int) -> bool:
+        if not (0 <= src_row < len(self.pairs.rows)):
+            return False
+        p_idx = self.proxy.mapFromSource(self.model.index(src_row, 0))
+        if not p_idx.isValid():
+            return False
+        self.table.selectRow(p_idx.row())
+        return True
+
+    def _handle_row_action(self, src_row: int, action: str):
+        if not self._select_source_row(src_row):
+            return
+        if action == "edit":
+            self.preview()
+        elif action in ("swap", "pair"):
+            self.show_choices()
+        elif action in ("exclude", "restore", "lock", "unlock", "unpair"):
+            self.choose(action)
+
+    def _handle_bulk_action(self, action: str):
+        if action == "clear":
+            return
+        if action == "export":
+            self.export(False)
+            return
+        if self.tasks.current or action not in ("lock", "unlock", "unpair", "exclude"):
+            return
+        selected = sorted({
+            self.proxy.mapToSource(idx).row()
+            for idx in self.table.selectionModel().selectedRows()
+        })
+        selected = [r for r in selected if 0 <= r < len(self.pairs.rows)]
+        if not selected:
+            return
+        for src_row in selected:
+            if action == "lock" and self.pairs.rows[src_row].top is None:
+                continue
+            try:
+                self.pairs.choose(src_row, action)
+            except ValueError as exc:
+                self.say(exc)
+        self.clear_preview()
+        self.refresh(selected[0])
+        if action == 'unlock' and any(self.pairs.rows[i].decision.locked for i in selected):
+            self.match()
+
+    def _handle_candidate_replace(self, target_id, mode: str):
+        i = self.current()
+        if i < 0 or self.tasks.current or target_id is None:
+            return
+        try:
+            self.pairs.choose(
+                i,
+                "replace",
+                target_id,
+                reuse=(mode == "reuse"),
+                transfer=(mode == "transfer"),
+                swap=(mode == "swap"),
+            )
+        except ValueError as exc:
+            return self.say(exc)
+        self.clear_preview()
+        self.refresh(i)
+        self.candidate.hide()
+        log("info", "candidate_selected", row=i, mode=mode)
+
+    def _sync_remake_stats(self):
+        rows = self.pairs.rows
+        total = len(rows)
+        rejected = sum(1 for p in rows if p.decision.excluded)
+        matched = sum(1 for p in rows if p.top is not None and not p.decision.excluded)
+        self.remake_view.set_rows_state(total, matched, matched, rejected)
 
     def selection_changed(self):
         self.populate()
@@ -211,21 +361,48 @@ class Window(Editor,QMainWindow):
             self.clear_preview()
 
     def configure(self, cfg, ui):
-        panel = QWidget()
-        layout = QVBoxLayout(panel)
-        self.controls = Controls(cfg,ui,self.trx)
-        row(layout,button(self.trx("导入设置副本","Import copy"),self.import_file),
-            button(self.trx("保存设置","Save settings"),self.save,True))
-        layout.addWidget(scroll(self.controls))
+        logs_dir = str(self.prefs.path.parent / "logs")
+        self.controls = Controls(
+            cfg,
+            ui,
+            self.trx,
+            self.palette,
+            logs_dir=logs_dir,
+            output_dir=self.paths[2].text().strip(),
+        )
         if self.stack.count() == 3:
             old = self.stack.widget(2)
             self.stack.removeWidget(old)
             old.deleteLater()
-        self.stack.addWidget(scroll(panel))
+        self.stack.addWidget(self.controls)
+
+        self.split = self.controls.split_switch
+        self.split.toggled.connect(self.invalidate)
+
+        self.remake_view.set_threshold_silent(cfg.matching.similar_threshold)
+        self.controls.fields["matching", "similar_threshold"].valueChanged.connect(
+            self._on_settings_threshold_changed
+        )
+
+        self.controls.importRequested.connect(self.import_file)
+        self.controls.saveRequested.connect(self.save)
+        self.controls.themePreviewRequested.connect(lambda t, c: self.apply_theme(t, c))
+        self.controls.desktop["zoom"].currentIndexChanged.connect(
+            lambda: self.apply_theme(zoom=read(self.controls.desktop["zoom"]))
+        )
+        self.controls.openLogsRequested.connect(self._open_logs_dir)
+        self.controls.clearCacheRequested.connect(self.clear_cache)
+        self.controls.pickOutputRequested.connect(lambda: self.pick_folder_index(2))
+        self.controls.savePlanRequested.connect(self.save_plan)
+        self.controls.openMrpRequested.connect(self.open_file)
+
         for (group, _), field in self.controls.fields.items():
             if group in ("align", "mask", "resource"):
-                field_signal = next(getattr(field, attr) for attr in
-                                    ("currentIndexChanged", "toggled", "valueChanged") if hasattr(field, attr))
+                field_signal = next(
+                    getattr(field, attr)
+                    for attr in ("currentIndexChanged", "toggled", "valueChanged")
+                    if hasattr(field, attr)
+                )
                 field_signal.connect(self.render_options_changed)
 
     def render_options_changed(self):
@@ -233,9 +410,21 @@ class Window(Editor,QMainWindow):
             self.clear_preview()
 
     def state_text(self, state):
-        return self.trx(dict(excluded="已排除",confirmed="已配对",needs_review="需复核",unmatched="未匹配",
-                             rejected="已拒绝",cancelled="已取消",failed="失败",completed="已完成",
-                             reused="已复用",conflict="冲突",ready="待处理",resume="待恢复").get(state,state),state)
+        labels = dict(
+            excluded="已排除",
+            confirmed="已配对",
+            needs_review="需复核",
+            unmatched="未匹配",
+            rejected="已拒绝",
+            cancelled="已取消",
+            failed="失败",
+            completed="已完成",
+            reused="已复用",
+            conflict="冲突",
+            ready="待处理",
+            resume="待恢复",
+        )
+        return self.trx(labels.get(state, state), state)
 
     def say(self, message):
         self.message = str(message)
@@ -255,17 +444,28 @@ class Window(Editor,QMainWindow):
         if path:
             field.setText(path)
 
+    def pick_folder_index(self, idx: int):
+        if 0 <= idx < len(self.paths):
+            self.pick(self.paths[idx])
+
+    def _open_logs_dir(self):
+        logs_dir = self.prefs.path.parent / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(logs_dir)))
+
     def pause(self):
-        if self.tasks.current and self.tasks.current[0]=="export":
+        if self.tasks.current and self.tasks.current[0] == "export":
             self.flow.toggle()
 
     def clear_cache(self):
-        def clear(w,*args):
+        def clear(w, *args):
             from ..pipeline.cache import BoundedMemoryCache
+
             w.close()
             w.runner.cache = BoundedMemoryCache()
             self.model.disk.clear()
-        self.submit("clear",clear,lambda _:self.model.reset_pages())
+
+        self.submit("clear", clear, lambda _: self.model.reset_pages())
 
     def clear_preview(self):
         self.seq += 1
@@ -280,42 +480,25 @@ class Window(Editor,QMainWindow):
         return (pair.raw, pair.top, pair.decision.excluded, cfg.align, cfg.mask, cfg.resource)
 
     def invalidate(self):
-        if self.tasks.current and self.tasks.current[0] in ("match","preview","preflight"):
+        if self.tasks.current and self.tasks.current[0] in ("match", "preview", "preflight"):
             self.tasks.cancel()
         self.pairs = Pairs()
+        self.saved_pages.clear()
+        self.failed_rows.clear()
         self.model.reset_pages()
         self.choices.select_page(-1)
         self.candidate.hide()
         self.result = None
         self.clear_preview()
+        self._sync_remake_stats()
+        self.sync_editor_chrome()
 
     def current(self):
         index = self.proxy.mapToSource(self.table.currentIndex())
         return index.row() if index.isValid() else -1
 
-    def drawer(self):
-        tr = self.trx
-        self.candidate = QDockWidget(tr("候选顶图","Candidates"),self)
-        self.candidate.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea)
-        self.candidate.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
-        panel = QWidget()
-        layout = QVBoxLayout(panel)
-        self.listing = QListView()
-        self.listing.setUniformItemSizes(True)
-        self.listing.setIconSize(QSize(68,68))
-        self.listing.setSpacing(5)
-        self.choices = Candidates(self)
-        self.listing.setModel(self.choices)
-        self.listing.doubleClicked.connect(lambda:self.choose("replace"))
-        layout.addWidget(self.listing)
-        layout.addWidget(button(tr("换配并锁定","Replace and pin"),lambda:self.choose("replace"),True))
-        self.candidate.setWidget(panel)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea,self.candidate)
-        self.candidate.hide()
-        self.stack.currentChanged.connect(lambda i:self.candidate.hide() if i else None)
-
     def show_choices(self):
-        if self.current()>=0:
+        if self.current() >= 0:
             self.candidate.show()
             self.populate()
 
@@ -324,85 +507,113 @@ class Window(Editor,QMainWindow):
         if self.candidate.isHidden():
             return
         self.choices.select_page(i)
-        if i>=0:
-            target = self.pairs.rows[i].top
-            row = next((k for k,(page,score) in enumerate(self.choices.items) if page==target),0)
-            self.listing.setCurrentIndex(self.choices.index(row,0))
+        if 0 <= i < len(self.pairs.rows):
+            pair = self.pairs.rows[i]
+            self.candidate.set_target_page(i, pair.raw.display_name)
+            target = pair.top
+            idx_row = next((k for k, (page, _score) in enumerate(self.choices.items) if page == target), 0)
+            self.listing.setCurrentIndex(self.choices.index(idx_row, 0))
+        else:
+            self.candidate.set_target_page(-1, "")
 
     def refresh(self, i=0):
         self.model.reset_pages()
         if self.pairs.rows:
-            self.table.selectRow(self.proxy.mapFromSource(self.model.index(i,0)).row())
+            p_idx = self.proxy.mapFromSource(self.model.index(i, 0))
+            if p_idx.isValid():
+                self.table.selectRow(p_idx.row())
         self.populate()
+        self._sync_remake_stats()
+        self.sync_editor_chrome()
 
     def choose(self, action):
         i = self.current()
         if i < 0 or self.tasks.current:
             return
-        target = self.listing.currentIndex().data(Qt.ItemDataRole.UserRole) if action=="replace" else None
+        target = self.listing.currentIndex().data(Qt.ItemDataRole.UserRole) if action == "replace" else None
         try:
-            self.pairs.choose(i,action,target)
+            self.pairs.choose(i, action, target)
         except ValueError as exc:
-            if not target or QMessageBox.question(self,"Manga Remake",self.trx("该顶图已使用，允许复用？",
-                    "Reuse occupied translation?")) != QMessageBox.StandardButton.Yes:
+            prompt = self.trx("该顶图已使用，允许复用？", "Reuse occupied translation?")
+            if not target or QMessageBox.question(self, "Manga Remake", prompt) != QMessageBox.StandardButton.Yes:
                 return self.say(exc)
-            self.pairs.choose(i,action,target,True)
+            self.pairs.choose(i, action, target, True)
         self.clear_preview()
         self.refresh(i)
-        if action=="replace":
+        if action == "replace":
             self.candidate.hide()
-        if action=="unlock" and self.pairs.rows[i].decision.locked:
+        if action in ("unlock", "restore") and self.pairs.rows[i].decision.locked:
             self.match()
 
     def values(self):
         paths = tuple(f.text().strip() for f in self.paths)
         cfg, ui = self.controls.values(paths)
-        ui.update(split=self.split.isChecked(),strategy=read(self.strategy))
+        ui.update(split=self.split.isChecked(), strategy=read(self.strategy))
         return cfg, ui, paths
 
-    def submit(self,name,job,done):
+    def submit(self, name, job, done):
         try:
-            cfg,ui,paths = self.values()
-            def run(work,token,notify):
-                return job(work,token,notify,ui,paths)
-            if not self.tasks.submit(name,cfg,run,done):
-                self.say(self.trx("请先完成或取消当前任务","Finish or cancel the current task"))
+            cfg, ui, paths = self.values()
+
+            def run(work, token, notify):
+                return job(work, token, notify, ui, paths)
+
+            if not self.tasks.submit(name, cfg, run, done):
+                self.say(self.trx("请先完成或取消当前任务", "Finish or cancel the current task"))
                 return
-            self.stop.setEnabled(True)
+            self.status_bar.set_running(True, pausable=name == "export")
+            self.remake_view.set_matching_enabled(False)
+            if name == "preview":
+                self.sync_editor_chrome()
             self.last = None
         except Exception as exc:
-            self.fail(exc)
+            self.fail(exc, task=name)
 
-    def fail(self,exc,task="ui"):
-        log("error","desktop_error",task=task,reason=type(exc).__name__)
+    def fail(self, exc, task="ui"):
+        log("error", "desktop_error", task=task, reason=type(exc).__name__)
+        if task == "save" or self.stack.currentIndex() == 2:
+            self.controls.show_error(str(exc))
         self.task_errors[task] = exc
         self.last = exc
         self.say(f"{self.state_text('failed')} ({task}) · {exc}")
+        self.status_bar.set_status(self.trx("错误", "Error"), "low", str(exc))
+
+    def _poll_running_task(self, name, token, start):
+        elapsed = monotonic() - start
+        work = self.tasks.work
+        device = work.options["requested_device"] if work else "auto"
+        if work and work.layout:
+            device = work.layout.actual_device or device
+        paused = name == "export" and self.flow.paused.is_set()
+        state = "暂停 / Paused" if paused else (
+            self.state_text("cancelled") if token.is_cancelled() else self.tasks.progress
+        )
+        details = self.flow.timing if name == "export" else ""
+        done_n, total_n = _parse_progress(self.tasks.progress)
+        self.status_bar.set_running(True, done_n, total_n, pace=details, paused=paused, pausable=name == "export")
+        self.say(f"{state} · {device} · {elapsed:.1f} s · {details} · FIFO {len(self.queue)}")
 
     def tick(self):
+        pending = len(self.saves.pending)
         self.saves.poll(self.say)
+        if len(self.saves.pending) != pending:
+            self._update_edit_state()
         for stale_name, stale_exc in self.tasks.drain_stale():
             self.task_errors[stale_name] = stale_exc
-            log("warning","stale_task_failed",task=stale_name,reason=type(stale_exc).__name__)
+            log("warning", "stale_task_failed", task=stale_name, reason=type(stale_exc).__name__)
         if not self.tasks.current:
+            self.status_bar.set_retry_count(len(self.retry_batch[0]) if self.retry_batch else 0)
             if self.queue:
                 self.start_next()
             return
         name, future, token, done, start = self.tasks.current
-        elapsed = monotonic()-start
         if not future.done():
-            work = self.tasks.work
-            device = work.options["requested_device"] if work else "auto"
-            if work and work.layout:
-                device = work.layout.actual_device or device
-            state = self.state_text("cancelled") if token.is_cancelled() else self.tasks.progress
-            details = self.flow.timing if name=="export" else ""
-            if name=="export" and self.flow.paused.is_set():
-                state = "暂停 / Paused"
-            self.say(f"{state} · {device} · {elapsed:.1f} s · {details} · FIFO {len(self.queue)}")
+            self._poll_running_task(name, token, start)
             return
+        elapsed = monotonic() - start
         self.tasks.current = None
-        self.stop.setEnabled(False)
+        self.status_bar.set_running(False)
+        self.remake_view.set_matching_enabled(True)
         try:
             if future.cancelled() or (token.is_cancelled() and name != "export"):
                 self.say(self.state_text("cancelled"))
@@ -410,42 +621,53 @@ class Window(Editor,QMainWindow):
             result = future.result()
             self.say(f"{name}  ·  {elapsed:.2f} s")
             done(result)
+            self.status_bar.set_retry_count(len(self.retry_batch[0]) if self.retry_batch else 0)
         except Exception as exc:
-            self.fail(exc,task=name)
+            self.fail(exc, task=name)
+        finally:
+            if name == "preview" and not self.canvas.doc:
+                self.sync_editor_chrome()
 
     def save(self):
-        self.submit("save",lambda w,t,n,u,p:self.prefs.save(w.runner.config,u),
-                    lambda _:self.say(self.trx("配置已保存","Settings saved")))
+        self.submit(
+            "save",
+            lambda w, t, n, u, p: self.prefs.save(w.runner.config, u),
+            self._settings_saved,
+        )
 
     def import_file(self):
-        path = QFileDialog.getOpenFileName(self,"Settings","","JSON (*.json)")[0]
+        path = QFileDialog.getOpenFileName(self, "Settings", "", "JSON (*.json)")[0]
         if path:
-            self.submit("import",lambda *args:settings(Path(path)),self.imported)
+            self.submit("import", lambda *args: settings(Path(path)), self.imported)
 
     def imported(self, items):
         cfg, original = items
         self.clear_preview()
         self.prefs.original = original
-        desktop = original.get("desktop",{})
-        self.split.setChecked(bool(desktop.get("split",False)))
-        self.strategy.setCurrentIndex(max(0,self.strategy.findData(desktop.get("strategy","name"))))
-        self.configure(cfg,original.get("desktop",{}))
-        for field, value in zip(self.paths,(cfg.matching.raw_dir,cfg.matching.candidate_dir,cfg.output.output_root)):
+        desktop = original.get("desktop", {})
+        self.strategy.setCurrentIndex(max(0, self.strategy.findData(desktop.get("strategy", "name"))))
+        self.configure(cfg, desktop)
+        for field, value in zip(self.paths, (cfg.matching.raw_dir, cfg.matching.candidate_dir, cfg.output.output_root)):
             field.setText(value or "")
+        self.apply_theme(desktop.get("theme"), desktop.get("color"), desktop.get("zoom"))
         self.stack.setCurrentIndex(2)
-        self.say(self.trx("已导入副本，请核对并保存","Copy loaded · review and save"))
+        self.say(self.trx("已导入副本，请核对并保存", "Copy loaded · review and save"))
 
     def match(self):
         pins = self.pairs.pins
-        def job(w,t,n,u,p):
+
+        def job(w, t, n, u, p):
             if not all(p[:2]):
                 raise ValueError("请选择底图和顶图 / Choose both input folders")
             n("match")
-            return w.match(*p[:2],u["strategy"],u["split"],pins,t)
-        self.submit("match",job,self.matched)
+            return w.match(*p[:2], u["strategy"], u["split"], pins, t)
+
+        self.submit("match", job, self.matched)
 
     def matched(self, result):
         self.pairs.install(*result)
+        self.saved_pages.clear()
+        self.failed_rows.clear()
         self.clear_preview()
         self.refresh()
         self.say(self.counts("excluded" if p.decision.excluded else p.decision.status.value for p in self.pairs.rows))
@@ -453,22 +675,25 @@ class Window(Editor,QMainWindow):
     def save_plan(self):
         if not self.pairs.rows:
             return
-        path = QFileDialog.getSaveFileName(self,"Match plan","match_state.json","JSON (*.json)")[0]
+        path = QFileDialog.getSaveFileName(self, "Match plan", "match_state.json", "JSON (*.json)")[0]
         if path:
             pairs = tuple(self.pairs.rows)
-            self.submit("plan",lambda w,t,n,u,p:save_state(path,match_state(pairs,*p[:2])),
-                        lambda _:self.say(Path(path).name))
+            self.submit(
+                "plan",
+                lambda w, t, n, u, p: save_state(path, match_state(pairs, *p[:2])),
+                lambda _: self.say(Path(path).name),
+            )
 
     def step(self, delta):
-        dest = self.table.currentIndex().row()+delta
-        if 0 <= dest < self.proxy.rowCount():
+        dest = self.table.currentIndex().row() + delta
+        if 0 <= dest < self.proxy.rowCount() and self.can_switch_page():
             self.table.selectRow(dest)
             self.preview()
 
-    def preview(self,stage=None):
+    def preview(self, stage=None):
         i = self.current()
         if i < 0:
-            return self.say(self.trx("请先选择一页","Select a page"))
+            return self.say(self.trx("请先选择一页", "Select a page"))
         pair = self.pairs.rows[i]
         if self.tasks.current and self.tasks.current[0] != "preview":
             return
@@ -480,66 +705,72 @@ class Window(Editor,QMainWindow):
         if not pair.top or pair.decision.excluded:
             return self.say(self.state_text("excluded" if pair.decision.excluded else "unmatched"))
         seq = self.seq
-        def render(w,t,n,u,p):
+
+        def render(w, t, n, u, p):
             w.runner.recompute = stage
             try:
-                out = w.render(pair,t)
+                out = w.render(pair, t)
             finally:
                 w.runner.recompute = None
-            image = qimage(out.layers.flattened),out.status.value,sorted({r.device for r in out.reports})
+            image = qimage(out.layers.flattened), out.status.value, sorted({r.device for r in out.reports})
             return self.preview_signature(pair, w.runner.config), image, out.layers
+
         def show(result):
             key, image, layers = result
-            if seq!=self.seq:
+            if seq != self.seq:
                 return
             index = self.current()
             if self.identity != pair.raw.page_id or index < 0 or key != self.preview_signature(
-                    self.pairs.rows[index], self.values()[0]):
+                self.pairs.rows[index], self.values()[0]
+            ):
                 self.clear_preview()
-                return self.say(self.trx("页面或设置已改变，请重新预览","Preview changed · refresh"))
+                return self.say(self.trx("页面或设置已改变，请重新预览", "Preview changed · refresh"))
             self.preview_key = key
-            if isinstance(layers,PageLayers):
-                self.canvas.attach(Document(layers,pair.raw,pair.top))
+            if isinstance(layers, PageLayers):
+                self.canvas.attach(Document(layers, pair.raw, pair.top))
             self.display(image)
-        self.submit("preview",render,show)
 
-    def display(self,result):
-        self.frame,state,devices = result
+        self.submit("preview", render, show)
+
+    def display(self, result):
+        self.frame, state, devices = result
         self.draw()
         self.say(f"{self.message}  ·  {self.state_text(state)}  ·  {', '.join(devices)}")
 
     def draw(self):
         self.canvas.update()
 
-    def resizeEvent(self,event):
+    def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
-        QTimer.singleShot(0,self.draw)
+        QTimer.singleShot(0, self.draw)
 
     def open_file(self):
-        path = QFileDialog.getOpenFileName(self,"MRP","","MRP (*.mrp)")[0]
+        path = QFileDialog.getOpenFileName(self, "MRP", "", "MRP (*.mrp)")[0]
         if path:
             self.reopen(Path(path))
 
-    def reopen(self,path):
+    def reopen(self, path):
         def load(*args):
             doc = read_document(path)
-            return doc, (qimage(doc.composite),"completed",["MRP"])
+            return doc, (qimage(doc.composite), "completed", ["MRP"])
+
         def show(loaded):
             doc, result = loaded
             self.clear_preview()
+            self.identity = self.preview_key = None
+            self.inspecting = True
             self.canvas.attach(doc)
             metadata = doc.meta
             self.stack.setCurrentIndex(1)
             self.title.setText(path.name)
-            self.identity = self.preview_key = None
-            self.inspecting = True
             self.display(result)
             if "raw_sha256" not in metadata:
-                self.say(self.trx("旧工程未记录底图指纹，请核对原图","Legacy project · verify original"))
-        self.submit("open",load,show)
+                self.say(self.trx("旧工程未记录底图指纹，请核对原图", "Legacy project · verify original"))
 
-    def counts(self,states):
-        return "    ".join(f"{self.state_text(k)}  {v}" for k,v in Counter(states).items())
+        self.submit("open", load, show)
+
+    def counts(self, states):
+        return "    ".join(f"{self.state_text(k)}  {v}" for k, v in Counter(states).items())
 
     def retry(self):
         if not self.retry_batch or self.tasks.current or self.queue:
@@ -550,41 +781,50 @@ class Window(Editor,QMainWindow):
         except (EngineError, ValueError, RuntimeError) as exc:
             return self.fail(exc)
         if current != cfg or any(pair not in self.pairs.rows for pair in pairs):
-            return self.say(self.trx("配对或设置已改变，请恢复原配置或重新导出",
-                                     "Restore the original pairing and settings or export again"))
+            return self.say(
+                self.trx(
+                    "配对或设置已改变，请恢复原配置或重新导出",
+                    "Restore the original pairing and settings or export again",
+                )
+            )
         log("info", "batch_retry", pages=len(pairs), edited=len(edits))
         self.queue.append((pairs, paths, cfg, edits, None))
         self.start_next()
 
     def start_next(self):
-        pairs,paths,cfg,edits,guard = self.queue.popleft()
+        pairs, paths, cfg, edits, guard = self.queue.popleft()
         try:
-            if self.values()[0]!=cfg or any(pair not in self.pairs.rows for pair in pairs):
+            if self.values()[0] != cfg or any(pair not in self.pairs.rows for pair in pairs):
                 return self.say("配对或设置已改变，请重新导出")
         except Exception as exc:
             return self.fail(exc)
-        def plan(w,t,n,u,p):
-            return preflight(w,pairs,p[2],token=t,edits=edits),p[2],w.runner.config
+
+        def plan(w, t, n, u, p):
+            return preflight(w, pairs, p[2], token=t, edits=edits), p[2], w.runner.config
+
         def ready(planned):
             if guard and not guard():
                 return self.say("页面已变化，请重新导出 / Page changed")
             self.confirm(planned)
-        self.submit("preflight",plan,ready)
 
-    def export(self,all_pages=False):
-        if self.stack.currentIndex()==1 and self.inspecting:
+        self.submit("preflight", plan, ready)
+
+    def _export_targets(self, all_pages: bool, i: int):
+        if all_pages:
+            return tuple(self.pairs.rows)
+        if self.stack.currentIndex() == 1:
+            return (self.pairs.rows[i],)
+        selected = sorted(self.proxy.mapToSource(idx).row() for idx in self.table.selectionModel().selectedRows())
+        return tuple(self.pairs.rows[k] for k in selected or [i])
+
+    def export(self, all_pages=False):
+        if self.stack.currentIndex() == 1 and self.inspecting:
             return self.save_as()
         i = self.current()
-        if not self.paths[2].text().strip() or not self.pairs.rows or (not all_pages and i<0):
-            return self.say(self.trx("请选择页面与输出目录","Select pages and an output folder"))
+        if not self.paths[2].text().strip() or not self.pairs.rows or (not all_pages and i < 0):
+            return self.say(self.trx("请选择页面与输出目录", "Select pages and an output folder"))
         editor = self.stack.currentIndex() == 1
-        if all_pages:
-            pairs = tuple(self.pairs.rows)
-        elif editor:
-            pairs = (self.pairs.rows[i],)
-        else:
-            selected = sorted(self.proxy.mapToSource(idx).row() for idx in self.table.selectionModel().selectedRows())
-            pairs = tuple(self.pairs.rows[k] for k in selected or [i])
+        pairs = self._export_targets(all_pages, i)
         if not all_pages and editor:
             try:
                 valid = self.preview_key == self.preview_signature(pairs[0], self.values()[0])
@@ -592,9 +832,9 @@ class Window(Editor,QMainWindow):
                 return self.fail(exc)
             if not valid:
                 self.clear_preview()
-                return self.say(self.trx("页面或设置已改变，请重新预览","Preview changed · refresh"))
+                return self.say(self.trx("页面或设置已改变，请重新预览", "Preview changed · refresh"))
         try:
-            cfg,_,paths = self.values()
+            cfg, _, paths = self.values()
         except Exception as exc:
             return self.fail(exc)
         doc = self.canvas.doc
@@ -605,68 +845,82 @@ class Window(Editor,QMainWindow):
                 self.stash()
                 edits[doc.raw.page_id] = doc.freeze()
         version = doc.version if doc else None
+
         def valid():
-            if doc and doc.version!=version:
+            if doc and doc.version != version:
                 return False
-            return (all_pages or len(pairs)>1 or self.current()>=0 and self.pairs.rows[self.current()]==pairs[0])
+            return all_pages or len(pairs) > 1 or (self.current() >= 0 and self.pairs.rows[self.current()] == pairs[0])
+
         busy = bool(self.tasks.current or self.queue)
-        if len(self.queue)>=32:
+        if len(self.queue) >= 32:
             return self.say("队列已满 / Queue full")
-        self.queue.append((pairs,paths,cfg,edits,valid if not busy else None))
+        self.queue.append((pairs, paths, cfg, edits, valid if not busy else None))
         if not busy:
             self.start_next()
 
-    def confirm(self,planned):
-        jobs,root,cfg = planned
-        tally = Counter("unmatched" if j.status=="unpaired" else j.status for j in jobs)
-        summary = "    ".join(f"{self.state_text(k)}  {tally[k]}" for k in
-                              ("ready","resume","reused","conflict","excluded","unmatched","failed"))
+    def confirm(self, planned):
+        jobs, root, cfg = planned
+        tally = Counter("unmatched" if j.status == "unpaired" else j.status for j in jobs)
+        summary = "    ".join(
+            f"{self.state_text(k)}  {tally[k]}"
+            for k in ("ready", "resume", "reused", "conflict", "excluded", "unmatched", "failed")
+        )
         self.say(summary)
-        policy = self.decide(summary,jobs,cfg)
+        policy = self.decide(summary, jobs, cfg)
         if not policy:
             return
         self.flow = Flow()
-        def run(w,t,n,u,p):
+
+        def run(w, t, n, u, p):
             if p[2] != root or w.runner.config != cfg:
                 raise ValueError("配置变化，请重新预检 / Settings changed")
             current = jobs
             if policy == "version":
-                edits = {j.pair.raw.page_id:j.edited for j in jobs if j.edited}
-                current = preflight(w,[j.pair for j in jobs],root,policy=policy,token=t,edits=edits)
+                edits = {j.pair.raw.page_id: j.edited for j in jobs if j.edited}
+                current = preflight(w, [j.pair for j in jobs], root, policy=policy, token=t, edits=edits)
             elif policy == "overwrite":
                 for job in current:
-                    if job.status=="conflict":
-                        job.status="ready"
-            result = self.flow.run(w,current,policy,t,n)
+                    if job.status == "conflict":
+                        job.status = "ready"
+            result = self.flow.run(w, current, policy, t, n)
             return result, current
+
         def complete(outcome):
             result, current = outcome
-            failed = [job for job, row in zip(current, result["rows"], strict=True)
-                      if row["status"] in ("failed", "cancelled", "conflict")]
+            failed = [
+                job
+                for job, row_item in zip(current, result["rows"], strict=True)
+                if row_item["status"] in ("failed", "cancelled", "conflict")
+            ]
             edits = {job.pair.raw.page_id: job.edited for job in failed if job.edited is not None}
             self.retry_batch = (tuple(job.pair for job in failed), cfg, edits) if failed else None
-            self.finished(result)
-        self.submit("export",run,complete)
+            self.finished(result, current)
 
-    def decide(self,summary,jobs,cfg):
+        self.submit("export", run, complete)
+
+    def decide(self, summary, jobs, cfg):
         tr = self.trx
         dialog = QMessageBox(self)
-        dialog.setWindowTitle(tr("导出预检","Preflight"))
+        dialog.setWindowTitle(tr("导出预检", "Preflight"))
         dialog.setText(summary)
-        dialog.setInformativeText(tr("冲突偏好 · ","Preference · ")+cfg.output.conflict_policy.value)
+        dialog.setInformativeText(tr("冲突偏好 · ", "Preference · ") + cfg.output.conflict_policy.value)
         roles = QMessageBox.ButtonRole
         buttons = {}
-        conflicts = [j for j in jobs if j.status=="conflict"]
+        conflicts = [j for j in jobs if j.status == "conflict"]
         if conflicts:
             dialog.setDetailedText("\n".join(str(p) for j in conflicts for p in j.paths.values()))
-            for label,key in ((tr("跳过冲突","Skip"),"skip"),(tr("新版本","Version"),"version"),
-                              (tr("确认覆盖","Overwrite"),"overwrite"),(tr("换目录","Folder"),"folder")):
-                buttons[dialog.addButton(label,roles.ActionRole)] = key
+            for label, key in (
+                (tr("跳过冲突", "Skip"), "skip"),
+                (tr("新版本", "Version"), "version"),
+                (tr("确认覆盖", "Overwrite"), "overwrite"),
+                (tr("换目录", "Folder"), "folder"),
+            ):
+                buttons[dialog.addButton(label, roles.ActionRole)] = key
         else:
-            buttons[dialog.addButton(tr("继续","Continue"),roles.AcceptRole)] = "fail"
+            buttons[dialog.addButton(tr("继续", "Continue"), roles.AcceptRole)] = "fail"
         cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
-        preferred = next((b for b,k in buttons.items() if k=="version"),cancel)
-        dialog.setDefaultButton(preferred if cfg.output.conflict_policy.value=="SaveNewVersion" else cancel)
+        preferred = next((b for b, k in buttons.items() if k == "version"), cancel)
+        dialog.setDefaultButton(preferred if cfg.output.conflict_policy.value == "SaveNewVersion" else cancel)
         dialog.exec()
         policy = buttons.get(dialog.clickedButton())
         if policy == "folder":
@@ -674,27 +928,57 @@ class Window(Editor,QMainWindow):
             return None
         return policy
 
-    def finished(self,result):
+    def _record_export_outcomes(self, result, jobs=None):
+        ok_statuses = {"completed", "reused", "needs_review"}
+        if jobs is not None:
+            idx_by_id = {p.raw.page_id: idx for idx, p in enumerate(self.pairs.rows)}
+            for job, row_item in zip(jobs, result["rows"]):
+                if not hasattr(job.pair, "raw"):
+                    continue
+                pid = job.pair.raw.page_id
+                status = row_item.get("status")
+                if status in ok_statuses:
+                    self.saved_pages.add(pid)
+                    self.failed_rows.discard(idx_by_id.get(pid, -1))
+                elif status == "failed" and pid in idx_by_id:
+                    self.failed_rows.add(idx_by_id[pid])
+            return
+        for row_item in result["rows"]:
+            status = row_item.get("status")
+            page, name = row_item.get("page"), row_item.get("name")
+            for idx, pair in enumerate(self.pairs.rows):
+                if (page and pair.raw.relative_path == page) or (name and pair.raw.display_name == name):
+                    if status in ok_statuses:
+                        self.saved_pages.add(pair.raw.page_id)
+                        self.failed_rows.discard(idx)
+                    elif status == "failed":
+                        self.failed_rows.add(idx)
+
+    def finished(self, result, jobs=None):
         self.result = result
-        bad = next((r for r in result["rows"] if r.get("error")),None)
+        self._record_export_outcomes(result, jobs)
+        self.table.viewport().update()
+        bad = next((r for r in result["rows"] if r.get("error")), None)
         summary = self.counts(r["status"] for r in result["rows"])
         if bad:
             summary += f"  ·  {bad['stage']} / {bad['name']} / {bad['error']}"
         self.say(summary)
+        self.status_bar.set_retry_count(len(self.retry_batch[0]) if self.retry_batch else 0)
+        self.sync_editor_chrome()
 
-    def closeEvent(self,event):
+    def closeEvent(self, event):  # noqa: N802
         if not self.leave():
             event.ignore()
             return
         self.timer.stop()
         self.model.clock.stop()
         self.tasks.close()
-        self.model.pool.shutdown(wait=False,cancel_futures=True)
+        self.model.pool.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
 
 
-def launch(path,models):
+def launch(path, models):
     app = QApplication(sys.argv[:1])
-    window = Window(path,models)
+    window = Window(path, models)
     window.show()
     return app.exec()

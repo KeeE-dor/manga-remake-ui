@@ -33,18 +33,49 @@ class Pairs:
                 pair = Pair(page, self.tops.get(pin.matched_page), pin)
             self.rows.append(pair)
 
-    def choose(self, row, action, target=None, reuse=False):
+    def occupants(self, top_page_id, exclude_row: int = -1) -> list[int]:
+        if top_page_id is None:
+            return []
+        result = []
+        for idx, pair in enumerate(self.rows):
+            if idx == exclude_row or not pair.top:
+                continue
+            pid = pair.top.page_id
+            if pid == top_page_id or (
+                isinstance(top_page_id, str)
+                and top_page_id in (pid.relative_path, str(pid))
+            ):
+                result.append(idx)
+        return result
+
+    def choose(self, row, action, target=None, reuse=False, transfer=False, swap=False):
         pair = self.rows[row]
         page = pair.raw.page_id
-        if action == "unlock":
+        if action in ("unlock", "restore"):
             self.pins.unlock(page)
         elif action == "exclude":
             self.pins.clear(page, exclude=True)
+        elif action == "unpair":
+            self.pins.clear(page, exclude=False)
         else:
-            if target is None and pair.top:
-                target = pair.top.page_id
-            self.pins.pair(page, target, decisions=[p.decision for p in self.rows], reuse=reuse)
+            self._choose_pair(row, pair, page, action, target, reuse, transfer, swap)
         self.refresh()
+
+    def _choose_pair(self, row, pair, page, action, target, reuse, transfer, swap):
+        if target is None and pair.top:
+            target = pair.top.page_id
+        decisions = [p.decision for p in self.rows]
+        if action == "replace" and swap:
+            owners = self.occupants(target, exclude_row=row)
+            if len(owners) == 1:
+                self.pins.swap(page, self.rows[owners[0]].raw.page_id, decisions)
+                return
+            if len(owners) > 1:
+                raise ValueError("Target occupied by multiple pages; cannot swap")
+        if action == "replace" and transfer:
+            self.pins.pair(page, target, decisions=decisions, transfer=True)
+            return
+        self.pins.pair(page, target, decisions=decisions, reuse=reuse)
 
     def candidates(self, row):
         scores = {c.page_id:c.score for c in self.auto[self.rows[row].raw.page_id].decision.candidates}
