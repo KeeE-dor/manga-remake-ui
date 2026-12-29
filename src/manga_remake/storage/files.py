@@ -114,6 +114,7 @@ def project_bytes(layers, raw, top=None, saved=None, metadata=None):
     h, w = layers.base.shape[:2]
     meta = dict(metadata or {})
     meta.update(version=1, raw_path=raw.path.resolve(), raw_region=REGION[raw.region],
+                raw_sha256=raw.content_fingerprint,
                 width=w, height=h, edited=int(bool(layers.edit_version)))
     if top:
         meta["top_path"] = top.path
@@ -164,7 +165,13 @@ def open_project(path):
     region = {v: k for k, v in REGION.items()}.get(meta.get("raw_region", "full"))
     if not region:
         raise ValueError("Unknown crop region")
-    base = load_rgb(PageRef("raw", raw.name, raw.stem, digest(raw), region, raw))
+    fingerprint = digest(raw)
+    if "raw_sha256" not in meta:
+        log("warning", "project_original_unverified", reason="legacy_no_fingerprint")
+    elif meta["raw_sha256"] != fingerprint:
+        log("error", "project_original_changed", reason="fingerprint_mismatch")
+        raise ValueError("工程原图内容已改变 / Project original changed")
+    base = load_rgb(PageRef("raw", raw.name, raw.stem, fingerprint, region, raw))
     size = base.shape[1::-1]
     if size != (int(meta.get("width", 0)), int(meta.get("height", 0))):
         raise ValueError("Original dimensions changed")

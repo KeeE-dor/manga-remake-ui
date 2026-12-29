@@ -6,7 +6,7 @@ from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..domain.types import CropRegion, MatchStatus, PairDecision, PageRef, VersionGuard
 from ..engines.match import MatchEngine, load_rgb, scan_pages
 from ..inference.manifest import resolve_models_dir
-from ..pipeline import CancelToken, SerialPipelineRunner
+from ..pipeline import BoundedMemoryCache, CancelToken, SerialPipelineRunner
 from ..storage.files import atomic, digest, json_bytes, read_json, log
 
 REGIONS = {CropRegion.FULL: "Full", CropRegion.RIGHT_HALF: "RightHalf", CropRegion.LEFT_HALF: "LeftHalf"}
@@ -50,13 +50,37 @@ def _lookup(pages, path, region, fingerprint):
     return page
 
 
-def read_plan(path):
+@dataclass(frozen=True)
+class PlanFailure:
+    relative_path: str
+    error: EngineError
+    roots: tuple[Path, Path]
+
+
+def _plan_pair(row, raws, candidates, excluded):
+    a = _lookup(raws, row["raw_relative_path"], row["raw_region"], row.get("raw_sha"))
+    b = _lookup(candidates, row.get("matched_relative_path"), row.get("matched_region"), row.get("top_sha"))
+    if a is None:
+        raise ValueError("Missing raw page")
+    target = b.page_id if b else None
+    status = MatchStatus(row["status"]) if row.get("status") else (MatchStatus.CONFIRMED if b else MatchStatus.UNMATCHED)
+    if row.get("locked") or row.get("source") == "Manual":
+        decision = PairDecision.manual(a.page_id, target, status)
+    elif row.get("source") == "ByOrder":
+        decision = replace(PairDecision.by_order(a.page_id, target), status=status)
+    else:
+        decision = PairDecision.auto(a.page_id, target, row.get("similarity"), status=status)
+    skip = (a.relative_path, REGIONS[a.region]) in excluded
+    return Pair(a, b, replace(decision, excluded=skip))
+
+
+def read_plan(path, *, isolate=False):
     path = Path(path).resolve()
     state = read_json(path)
     raw = Path(state.get("raw_dir", path.parent.parent))
     tops = Path(state["candidate_dir"])
     def index(root, side):
-        pages = scan_pages(root, side, recursive=True, split_spreads=False)
+        pages = scan_pages(root, side, recursive=True, split_spreads=False, skip_unreadable=isolate)
         from ..engines.match import regions
         rows = {}
         for p in pages:
@@ -68,20 +92,13 @@ def read_plan(path):
     excluded = {(Path(e["relative_path"]).as_posix(), e["region"]) for e in state.get("excluded", [])}
     pairs = []
     for row in state["items"]:
-        a = _lookup(raws, row["raw_relative_path"], row["raw_region"], row.get("raw_sha"))
-        b = _lookup(candidates, row.get("matched_relative_path"), row.get("matched_region"), row.get("top_sha"))
-        if a is None:
-            raise ValueError("Missing raw page")
-        target = b.page_id if b else None
-        status = MatchStatus(row["status"]) if row.get("status") else (MatchStatus.CONFIRMED if b else MatchStatus.UNMATCHED)
-        if row.get("locked") or row.get("source") == "Manual":
-            decision = PairDecision.manual(a.page_id, target, status)
-        elif row.get("source") == "ByOrder":
-            decision = replace(PairDecision.by_order(a.page_id, target), status=status)
-        else:
-            decision = PairDecision.auto(a.page_id, target, row.get("similarity"), status=status)
-        skip = (a.relative_path, REGIONS[a.region]) in excluded
-        pairs.append(Pair(a, b, replace(decision, excluded=skip)))
+        try:
+            pairs.append(_plan_pair(row, raws, candidates, excluded))
+        except EngineError as exc:
+            if not isolate or exc.code != ErrorCode.INPUT_CHANGED:
+                raise
+            pairs.append(PlanFailure(row["raw_relative_path"], exc, (raw, tops)))
+            log("error", "plan_page_failed", stage=exc.stage.value, code=exc.code.value)
     if not pairs:
         raise ValueError("Empty match plan")
     return pairs
@@ -97,6 +114,7 @@ class Workspace:
         self.models = resolve_models_dir(models)
         self.runner = SerialPipelineRunner(config)
         self.manager = self.layout = self.graph = None
+        self.match_cache = BoundedMemoryCache(max_entries=4096)
         self.options = dict(requested_device="auto" if config.resource.use_gpu_directml else "cpu",
                             allow_cpu_fallback=config.resource.allow_cpu_fallback)
 
@@ -112,6 +130,7 @@ class Workspace:
         if self.manager:
             self.manager.release_all()
         self.manager = self.layout = self.graph = None
+        self.match_cache = BoundedMemoryCache(max_entries=4096)
 
     def match(self, raw, top, strategy, split=False, manual=None, token=None, outputs=()):
         m = self.runner.config.matching
@@ -120,7 +139,8 @@ class Workspace:
         candidates = scan_pages(top, "top", recursive=m.top_recursive, **opts)
         if not pages or not candidates:
             raise ValueError("目录中未找到可用图像")
-        engine = MatchEngine(self.sessions() if strategy == "model" else None, strategy=strategy, manual=manual)
+        engine = MatchEngine(self.sessions() if strategy == "model" else None, strategy=strategy,
+                             manual=manual, cache=self.match_cache)
         decisions, _ = self.runner.run_batch_match(pages, candidates, engine, token)
         lookup = {p.page_id: p for p in candidates}
         return [Pair(a, lookup.get(d.matched_page), d) for a, d in zip(pages, decisions, strict=True)], candidates

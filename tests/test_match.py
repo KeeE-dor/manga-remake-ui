@@ -153,3 +153,21 @@ def test_recompute_invalidates_only_changed_features(tmp_path):
     token.cancel()
     with pytest.raises(EngineError):
         engine.similarity(raw,top,cfg.matching.matcher_id,token)
+
+
+def test_workspace_reuses_features_across_thresholds(tmp_path):
+    from unittest.mock import Mock
+    from manga_remake.application.workflow import Workspace
+    work = Workspace(ConfigV2(), tmp_path)
+    manager = Manager()
+    manager.run_batch = Mock(wraps=manager.run_batch)
+    work.manager = manager
+    image(tmp_path/"a.png")
+    work.match(tmp_path, tmp_path, "model")
+    cfg = work.runner.config
+    work.runner.config = replace(cfg, matching=replace(cfg.matching, similar_threshold=.82))
+    work.match(tmp_path, tmp_path, "model")
+    assert manager.run_batch.call_count == 1 and work.match_cache.stats()["hits"] == 1
+    image(tmp_path/"a.png", x=5)
+    work.match(tmp_path, tmp_path, "model")
+    assert manager.run_batch.call_count == 2

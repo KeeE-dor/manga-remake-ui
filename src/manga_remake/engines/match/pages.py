@@ -49,7 +49,7 @@ def regions(page, split=True, direction=ReadingDirection.RIGHT_TO_LEFT):
 
 def scan_pages(directory, root_id, *, recursive=False, split_spreads=True,
                preserve_single_cover=False, direction=ReadingDirection.RIGHT_TO_LEFT,
-               output_dirs=(), cancel_token=None):
+               output_dirs=(), cancel_token=None, skip_unreadable=False):
     root = Path(directory).resolve(strict=True)
     outputs = {Path(p).resolve() for p in output_dirs}
     if not root_id or any(root.is_relative_to(p) for p in outputs):
@@ -60,8 +60,14 @@ def scan_pages(directory, root_id, *, recursive=False, split_spreads=True,
     for idx, path in enumerate(paths):
         if cancel_token:
             cancel_token.check_cancelled(PipelineStage.SCAN)
-        with path.open("rb") as stream:
-            digest = file_digest(stream, "sha256").hexdigest()
+        try:
+            with path.open("rb") as stream:
+                digest = file_digest(stream, "sha256").hexdigest()
+        except OSError as exc:
+            if not skip_unreadable:
+                raise
+            emit_inference_log("warning", "plan_file_unreadable", reason=type(exc).__name__)
+            continue
         page = PageRef(root_id, path.relative_to(root).as_posix(), path.stem, digest, path=path)
         split = split_spreads and not (preserve_single_cover and idx == 0 and len(paths) > 1)
         if split:

@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
+from .workflow import PlanFailure
 from ..domain.config import AlgorithmId as Id
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..engines.match import load_rgb
@@ -76,9 +77,22 @@ def _key(pair, signature):
     return sha256(json_bytes([signature, inputs])).hexdigest()
 
 
+def _input_roots(pairs):
+    roots = set()
+    for pair in pairs:
+        if isinstance(pair, PlanFailure):
+            roots.update(pair.roots)
+            continue
+        for page in (pair.raw, pair.top):
+            if page:
+                roots.add(page.path.parents[len(Path(page.relative_path).parts) - 1])
+    return {p.resolve() for p in roots}
+
+
 def _safe(root, path, inputs):
     resolved = path.resolve()
-    if not resolved.is_relative_to(root) or resolved in inputs or path.is_symlink():
+    if (not resolved.is_relative_to(root) or path.is_symlink()
+            or any(resolved.is_relative_to(p) for p in inputs)):
         raise ValueError(f"目标与输入重合或越界 {path.name}")
     if path.exists() and not path.is_file():
         raise FileExistsError(path.name)
@@ -116,13 +130,19 @@ def preflight(work, pairs, root, action="render", policy="fail", token=None):
     root = Path(root).resolve()
     if policy not in ("fail", "skip", "version", "overwrite") or action not in ("copy", "reverse", "render"):
         raise ValueError("Unknown operation or conflict policy")
-    inputs = {p.path.resolve() for pair in pairs for p in (pair.raw, pair.top) if p}
+    pairs = tuple(pairs)
+    inputs = _input_roots(pairs)
+    if any(root.is_relative_to(p) for p in inputs):
+        raise ValueError("输出目录不能位于输入目录内 / Choose a separate output folder")
     used, checked, jobs = set(), set(), []
     cfg = work.runner.config
     signature = _signature(work, action)
     for pair in pairs:
         if token:
             token.check_cancelled(PipelineStage.EXPORT)
+        if isinstance(pair, PlanFailure):
+            jobs.append(Job(pair, status="failed", detail=str(pair.error)))
+            continue
         if pair.decision.excluded or not pair.top:
             jobs.append(Job(pair, status="excluded" if pair.decision.excluded else "unpaired"))
             continue
@@ -141,6 +161,11 @@ def preflight(work, pairs, root, action="render", policy="fail", token=None):
                 _probe(path.parent)
                 checked.add(path.parent)
         _inspect(job, policy == "overwrite")
+        if job.status == "reused":
+            try:
+                _verify_inputs(job)
+            except (EngineError, OSError) as exc:
+                job.status, job.detail = "failed", str(exc)
         jobs.append(job)
     log("info", "preflight_complete", counts=dict(Counter(j.status for j in jobs)))
     return jobs
@@ -186,10 +211,19 @@ def commit(job, artifacts, token):
     _receipt(job, True)
 
 
-def _run(work, job, token, action, progress):
+def _verify_inputs(job):
     for page in (job.pair.raw, job.pair.top):
         if digest(page.path) != page.content_fingerprint:
             raise EngineError(PipelineStage.SCAN, ErrorCode.INPUT_CHANGED, page.display_name)
+
+
+def _run(work, job, token, action, progress):
+    _verify_inputs(job)
+    if job.status == "reused":
+        for key, path in job.paths.items():
+            if not path.is_file() or digest(path) != job.previous[key]:
+                raise FileExistsError(f"导出文件已变动，请重新预检 {path.name}")
+        return dict(status="reused")
     outcome = None
     if action == "render" and len(job.done) < len(job.paths)-1:
         progress("render")
@@ -204,16 +238,27 @@ def _run(work, job, token, action, progress):
                              ms=r.elapsed_ms, cached=r.cache_hit) for r in outcome.reports])
 
 
+def _row(job):
+    if isinstance(job.pair, PlanFailure):
+        page = job.pair.relative_path
+        return dict(page=page, name=Path(page).stem, targets=[], status="failed", stage="scan",
+                    code=job.pair.error.code.value, error=job.detail)
+    row = dict(page=job.pair.raw.relative_path, name=job.pair.raw.display_name, status=job.status,
+               targets=[str(p) for p in job.paths.values()])
+    if job.status == "failed":
+        row.update(stage="scan", code=ErrorCode.INPUT_CHANGED.value, error=job.detail)
+    if job.status == "conflict":
+        row.update(stage="export", code=ErrorCode.OUTPUT_CONFLICT.value)
+    return row
+
+
 def execute(work, jobs, action="render", dry=False, policy="fail", token=None, progress=None):
     token = token or CancelToken()
     rows = []
     for i, job in enumerate(jobs):
-        row = dict(page=job.pair.raw.relative_path, name=job.pair.raw.display_name, status=job.status,
-                   targets=[str(p) for p in job.paths.values()])
+        row = _row(job)
         rows.append(row)
-        if job.status == "conflict":
-            row.update(stage="export", code=ErrorCode.OUTPUT_CONFLICT.value)
-        if dry or job.status not in ("ready", "resume"):
+        if dry or job.status not in ("ready", "resume", "reused"):
             continue
         try:
             token.check_cancelled(PipelineStage.EXPORT)

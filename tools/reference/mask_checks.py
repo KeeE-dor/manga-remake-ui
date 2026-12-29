@@ -154,6 +154,9 @@ def _page(legacy, align, detect, key, base, top):
         if key in ("005", "006") and not row["changed_px"]:
             row["passed"] = False
         cases[mode.name + "/" + level.name] = row
+    if key in ("005", "006"):
+        if cases["TEXT_ONLY/STANDARD"]["mask_px"] == cases["PLAIN_BUBBLE/STANDARD"]["mask_px"]:
+            raise ValueError("Dual-mode coverage is indistinguishable on " + key)
     passed = (not any(prior.values()) and initial == detector_input == _hash(aligned.aligned_top)
               and len(cases) == 6 and all(r["passed"] for r in cases.values()))
     return dict(passed=passed, route=aligned.route, prior=prior, aligned_sha16=initial,

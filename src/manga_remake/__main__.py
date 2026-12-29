@@ -73,7 +73,7 @@ def run(args):
             plan = match_state(pairs, args.raw, args.top)
             save_state(args.plan, plan)
             return dict(ok=True, pages=len(pairs), paired=sum(p.top is not None for p in pairs))
-        jobs = preflight(work, read_plan(args.plan), args.out, args.action, args.policy)
+        jobs = preflight(work, read_plan(args.plan, isolate=True), args.out, args.action, args.policy)
         return execute(work, jobs, args.action, args.dry_run, args.policy)
     finally:
         work.close()

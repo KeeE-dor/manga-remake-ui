@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QSplitter, QDockWidget, QListView)
 from ..application.batch import preflight, execute
 from ..application.workflow import save_state, match_state
+from ..domain.errors import EngineError
 from ..storage.files import settings, open_project, log
 from .model import Pairs, Tasks, Preferences
 from .controls import Controls, combo, read
@@ -59,7 +60,7 @@ class Window(QMainWindow):
         self.tasks = Tasks(models)
         self.pairs = Pairs()
         self.last = self.frame = self.result = None
-        self.identity = None
+        self.identity = self.preview_key = None
         self.inspecting = False
         self.setWindowTitle("Manga Remake   /   Studio")
         self.resize(1140,780)
@@ -186,8 +187,14 @@ class Window(QMainWindow):
         for i in (2,3):
             head.resizeSection(i,round(130*self.zoom))
         self.table.doubleClicked.connect(lambda:self.preview())
-        self.table.selectionModel().currentChanged.connect(self.populate)
+        self.table.selectionModel().currentChanged.connect(self.selection_changed)
         box.addWidget(self.table,1)
+
+    def selection_changed(self):
+        self.populate()
+        index = self.current()
+        if self.identity and (index < 0 or self.pairs.rows[index].raw.page_id != self.identity):
+            self.clear_preview()
 
     def editor(self):
         ed = QWidget()
@@ -217,6 +224,15 @@ class Window(QMainWindow):
             self.stack.removeWidget(old)
             old.deleteLater()
         self.stack.addWidget(scroll(panel))
+        for (group, _), field in self.controls.fields.items():
+            if group in ("align", "mask", "resource"):
+                field_signal = next(getattr(field, attr) for attr in
+                                    ("currentIndexChanged", "toggled", "valueChanged") if hasattr(field, attr))
+                field_signal.connect(self.render_options_changed)
+
+    def render_options_changed(self):
+        if self.identity:
+            self.clear_preview()
 
     def state_text(self, state):
         return self.trx(dict(excluded="已排除",confirmed="已配对",needs_review="需复核",unmatched="未匹配",
@@ -241,6 +257,16 @@ class Window(QMainWindow):
         if path:
             field.setText(path)
 
+    def clear_preview(self):
+        self.frame = self.identity = self.preview_key = None
+        self.canvas.clear()
+        self.title.clear()
+        self.inspecting = False
+
+    @staticmethod
+    def preview_signature(pair, cfg):
+        return (pair.raw, pair.top, pair.decision.excluded, cfg.align, cfg.mask, cfg.resource)
+
     def invalidate(self):
         if self.tasks.current and self.tasks.current[0] in ("match","preview","preflight"):
             self.tasks.cancel()
@@ -249,9 +275,7 @@ class Window(QMainWindow):
         self.choices.select_page(-1)
         self.candidate.hide()
         self.result = None
-        self.canvas.clear()
-        self.frame = self.identity = None
-        self.inspecting = False
+        self.clear_preview()
 
     def current(self):
         index = self.proxy.mapToSource(self.table.currentIndex())
@@ -311,6 +335,7 @@ class Window(QMainWindow):
                     "Reuse occupied translation?")) != QMessageBox.StandardButton.Yes:
                 return self.say(exc)
             self.pairs.choose(i,action,target,True)
+        self.clear_preview()
         self.refresh(i)
         if action=="replace":
             self.candidate.hide()
@@ -377,6 +402,7 @@ class Window(QMainWindow):
 
     def imported(self, items):
         cfg, original = items
+        self.clear_preview()
         self.prefs.original = original
         desktop = original.get("desktop",{})
         self.split.setChecked(bool(desktop.get("split",False)))
@@ -398,8 +424,7 @@ class Window(QMainWindow):
 
     def matched(self, result):
         self.pairs.install(*result)
-        self.frame = self.identity = None
-        self.canvas.clear()
+        self.clear_preview()
         self.refresh()
         self.say(self.counts("excluded" if p.decision.excluded else p.decision.status.value for p in self.pairs.rows))
 
@@ -426,9 +451,7 @@ class Window(QMainWindow):
         if self.tasks.current and self.tasks.current[0] != "preview":
             return
         self.tasks.cancel()
-        self.frame = None
-        self.canvas.clear()
-        self.inspecting = False
+        self.clear_preview()
         self.identity = pair.raw.page_id
         self.title.setText(pair.raw.relative_path)
         self.stack.setCurrentIndex(1)
@@ -436,10 +459,17 @@ class Window(QMainWindow):
             return self.say(self.state_text("excluded" if pair.decision.excluded else "unmatched"))
         def render(w,t,n,u,p):
             out = w.render(pair,t)
-            return qimage(out.layers.flattened),out.status.value,sorted({r.device for r in out.reports})
+            image = qimage(out.layers.flattened),out.status.value,sorted({r.device for r in out.reports})
+            return self.preview_signature(pair, w.runner.config), image
         def show(result):
-            if self.identity == pair.raw.page_id:
-                self.display(result)
+            key, image = result
+            index = self.current()
+            if self.identity != pair.raw.page_id or index < 0 or key != self.preview_signature(
+                    self.pairs.rows[index], self.values()[0]):
+                self.clear_preview()
+                return self.say(self.trx("页面或设置已改变，请重新预览","Preview changed · refresh"))
+            self.preview_key = key
+            self.display(image)
         self.submit("preview",render,show)
 
     def display(self,result):
@@ -464,13 +494,17 @@ class Window(QMainWindow):
 
     def reopen(self,path):
         def load(*args):
-            return qimage(open_project(path)[1].flattened),"completed",["MRP"]
-        def show(result):
+            metadata, layers = open_project(path)
+            return metadata, (qimage(layers.flattened),"completed",["MRP"])
+        def show(loaded):
+            metadata, result = loaded
             self.stack.setCurrentIndex(1)
             self.title.setText(path.name)
-            self.identity = None
+            self.identity = self.preview_key = None
             self.inspecting = True
             self.display(result)
+            if "raw_sha256" not in metadata:
+                self.say(self.trx("旧工程未记录底图指纹，请核对原图","Legacy project · verify original"))
         self.submit("open",load,show)
 
     def counts(self,states):
@@ -485,15 +519,28 @@ class Window(QMainWindow):
         if not self.paths[2].text().strip() or not self.pairs.rows or (not all_pages and i<0):
             return self.say(self.trx("请选择页面与输出目录","Select pages and an output folder"))
         pairs = tuple(self.pairs.rows) if all_pages else (self.pairs.rows[i],)
+        if not all_pages and self.stack.currentIndex() == 1:
+            try:
+                valid = self.preview_key == self.preview_signature(pairs[0], self.values()[0])
+            except (ValueError, RuntimeError, EngineError) as exc:
+                return self.fail(exc)
+            if not valid:
+                self.clear_preview()
+                return self.say(self.trx("页面或设置已改变，请重新预览","Preview changed · refresh"))
         def plan(w,t,n,u,p):
             return preflight(w,pairs,p[2],token=t), p[2], w.runner.config
-        self.submit("preflight",plan,self.confirm)
+        def confirmed(planned):
+            index = self.current()
+            if not all_pages and (index < 0 or self.pairs.rows[index] != pairs[0]):
+                return self.say(self.trx("选中页已变化，请重新导出","Selection changed · retry"))
+            self.confirm(planned)
+        self.submit("preflight",plan,confirmed)
 
     def confirm(self,planned):
         jobs,root,cfg = planned
         tally = Counter("unmatched" if j.status=="unpaired" else j.status for j in jobs)
         summary = "    ".join(f"{self.state_text(k)}  {tally[k]}" for k in
-                              ("ready","resume","reused","conflict","excluded","unmatched"))
+                              ("ready","resume","reused","conflict","excluded","unmatched","failed"))
         self.say(summary)
         policy = self.decide(summary,jobs,cfg)
         if not policy:

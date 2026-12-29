@@ -179,3 +179,62 @@ def test_error_and_retry(window,tmp_path):
     window.match()
     wait(window)
     assert len(window.pairs.rows)==2
+
+
+@pytest.mark.parametrize("change", ["selection", "pair", "mask"])
+def test_preview_cannot_export_other_selection_or_settings(window, change, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import numpy as np
+    fake = SimpleNamespace(layers=SimpleNamespace(flattened=np.zeros((10,10,3),np.uint8)),
+                           status=SimpleNamespace(value="completed"), reports=[])
+    monkeypatch.setattr(window.tasks.work, "render", lambda *args:fake)
+    confirm = Mock()
+    window.confirm = confirm
+    window.preview()
+    wait(window)
+    assert window.frame is not None
+    window.export()
+    wait(window)
+    confirm.assert_called_once()
+    window.stack.setCurrentIndex(0)
+    if change == "selection":
+        window.table.selectRow(1)
+    elif change == "pair":
+        from PyQt6.QtWidgets import QMessageBox
+        monkeypatch.setattr(QMessageBox, "question", lambda *a:QMessageBox.StandardButton.Yes)
+        window.show_choices()
+        window.listing.setCurrentIndex(window.choices.index(1,0))
+        window.choose("replace")
+        assert window.pairs.rows[0].top == window.pairs.rows[1].top
+    else:
+        window.controls.fields["mask","mask_coverage"].setCurrentIndex(1)
+    window.stack.setCurrentIndex(1)
+    window.export()
+    wait(window)
+    assert window.frame is None and window.preview_key is None
+    confirm.assert_called_once()
+
+
+def test_gui_cli_modes_have_distinct_coverage(window):
+    import numpy as np
+    from manga_remake.__main__ import configured
+    from manga_remake.domain.types import AlignResult
+    from manga_remake.engines.mask import MaskEngine
+    from manga_remake.pipeline import StageContext
+    from tools.reference.synthetic_gen import build_synthetic_scenarios
+    sample = build_synthetic_scenarios()["text_shift"]
+    aligned = AlignResult(sample.top, np.ones(sample.base.shape[:2], bool),
+                          "base_to_top_sampling", "identity", warped_prior=sample.prior)
+    inputs = dict(base_rgb=sample.base, raw_layout=sample.raw_objs, translated=sample.top_objs,
+                  align_result=aligned, detection_failure=None)
+    def coverage(cfg):
+        return MaskEngine().run(inputs, StageContext(cfg))["mask_result"].coverage_mask
+    masks = []
+    for i, name in enumerate(("text","bubble")):
+        window.controls.fields["mask","mask_coverage"].setCurrentIndex(i)
+        gui = coverage(window.values()[0])
+        cli = coverage(configured(ConfigV2(), name, None))
+        np.testing.assert_array_equal(gui, cli)
+        masks.append(np.count_nonzero(gui))
+    assert 0 < masks[0] < masks[1]

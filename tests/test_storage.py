@@ -164,3 +164,75 @@ def test_legacy_and_corrupt(setup):
         files.open_project(path)
     with pytest.raises(FileNotFoundError):
         files.project_bytes(work.render.return_value.layers, page)
+
+
+def test_original_hash_and_legacy_warning(setup, monkeypatch):
+    from struct import pack
+    work, pairs, root = setup
+    page = pairs[0].raw
+    path = root/"page.mrp"
+    data = files.project_bytes(work.render.return_value.layers, page)
+    files.atomic(path, data)
+    assert files.open_project(path)[0]["raw_sha256"] == page.content_fingerprint
+    Image.new("RGB", (21, 15), "white").save(page.path)
+    with pytest.raises(ValueError, match="original changed"):
+        files.open_project(path)
+    end = 8 + int.from_bytes(data[4:8], "little")
+    old = data[8:end].replace(f"raw_sha256={page.content_fingerprint}\n".encode(), b"")
+    path.write_bytes(b"MRP1"+pack("<I", len(old))+old+data[end:])
+    log = Mock()
+    monkeypatch.setattr(files, "log", log)
+    assert "raw_sha256" not in files.open_project(path)[0]
+    log.assert_any_call("warning", "project_original_unverified", reason="legacy_no_fingerprint")
+
+
+@pytest.mark.parametrize("side", ["raw", "top"])
+def test_unselected_sources_are_protected(setup, side):
+    work, pairs, root = setup
+    directory = getattr(pairs[0], side).path.parent
+    spare = directory/"unused.png"
+    spare.write_bytes(b"original")
+    for target in (directory, directory/"nested"):
+        with pytest.raises(ValueError):
+            batch.preflight(work, pairs, target, "copy", "overwrite")
+    assert spare.read_bytes() == b"original" and not (directory/"nested").exists()
+
+
+@pytest.mark.parametrize("target", ["raw", "top", "image", "receipt", "project"])
+def test_reuse_rechecks_files_at_execution(setup, target):
+    work, pairs, root = setup
+    jobs = batch.preflight(work, pairs, root)
+    assert batch.execute(work, jobs)["ok"]
+    jobs = batch.preflight(work, pairs, root)
+    assert jobs[0].status == "reused"
+    if target in ("raw", "top"):
+        getattr(pairs[0], target).path.write_bytes(b"changed")
+        assert batch.preflight(work, pairs, root)[0].status == "failed"
+    elif target == "image":
+        jobs[0].paths[target].unlink()
+    else:
+        jobs[0].paths[target].write_bytes(b"modified")
+    result = batch.execute(work, jobs, policy="skip")
+    assert not result["ok"] and result["counts"] == {"failed":1}
+    work.render.assert_called_once()
+
+
+def test_cli_142_pages_isolates_stale_input(tmp_path):
+    from manga_remake.__main__ import parser, run
+    raw, top = tmp_path/"base", tmp_path/"top"
+    for folder in (raw, top):
+        folder.mkdir()
+        for n in range(1, 143):
+            Image.new("RGB", (3, 3), (n,)*3).save(folder/f"{n:03}.png")
+    work = Workspace(files.settings(tmp_path/"empty.json")[0], tmp_path)
+    pairs, _ = work.match(raw, top, "name")
+    plan = tmp_path/"plan.json"
+    save_state(plan, match_state(pairs, raw, top))
+    (top/"071.png").unlink()
+    dest = tmp_path/"out"
+    args = parser().parse_args(["render", "--plan", str(plan), "--action", "copy", "--out", str(dest),
+                                "--settings", str(tmp_path/"empty.json"), "--models", str(tmp_path)])
+    result = run(args)
+    assert not result["ok"] and result["counts"] == {"completed":141, "failed":1}
+    assert result["rows"][70]["code"] == "input_changed" and not (dest/"071.png").exists()
+    assert (dest/"142.png").read_bytes() == (top/"142.png").read_bytes()
