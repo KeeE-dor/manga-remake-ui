@@ -275,9 +275,169 @@ def _run_phase_p1(args: argparse.Namespace, run_dir: Path) -> tuple[int, dict[st
     return report["exit_code"], report
 
 
+def _run_p2_isolation_check() -> dict[str, Any]:
+    code = (
+        "import sys; "
+        "import manga_remake, manga_remake.domain, manga_remake.pipeline, manga_remake.inference; "
+        "bad = [m for m in ('PyQt6','PySide6','torch','onnxruntime','cv2') if m in sys.modules]; "
+        "assert not bad, f'forbidden: {bad}'"
+    )
+    env = dict(**__import__("os").environ)
+    env["PYTHONPATH"] = str(PROJECT_ROOT / "src")
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=30)
+    return {"passed": proc.returncode == 0, "exit_code": proc.returncode, "stderr": proc.stderr.strip()}
+
+
+def _run_p2_fast(rs_root: Path, run_dir: Path) -> tuple[int, dict[str, Any]]:
+    from tools.reference.p2_khl_diff import run_function_level_replay_diff
+
+    iso = _run_p2_isolation_check()
+    pytest_res = _run_pytest_files(
+        (
+            "tests/test_inference_manifest.py",
+            "tests/test_inference_policy.py",
+            "tests/test_inference_faults.py",
+        )
+    )
+    replay_diff = (
+        run_function_level_replay_diff(rs_root)
+        if rs_root.is_dir()
+        else {"passed": False, "reason": "rs_root_missing", "checked_cases": 0}
+    )
+    checks = {
+        "import_isolation": iso,
+        "pytest": pytest_res,
+        "function_level_compose_diff": replay_diff,
+    }
+    executed = int(pytest_res.get("executed", 0)) + int(replay_diff.get("checked_cases", 0))
+    ok = all(bool(c.get("passed")) for c in checks.values()) and executed > 0
+    exit_code = EXIT_PASS if ok else (EXIT_ENV_MISSING if not rs_root.is_dir() else EXIT_FAIL)
+    report = {
+        "phase": "P2",
+        "profile": "fast",
+        "exit_code": exit_code,
+        "executed_test_count": executed,
+        "checks": checks,
+    }
+    _write_outputs(run_dir, report)
+    return exit_code, report
+
+
+def _run_p2_full_onnx_smoke(models_dir: Path) -> dict[str, Any]:
+    src = str(PROJECT_ROOT / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    import numpy as np
+    from manga_remake.inference.onnx_service import ONNX_MODEL_SPECS, OnnxSessionManager
+
+    mgr = OnnxSessionManager(models_dir=models_dir, requested_device="auto", allow_cpu_fallback=True)
+    details: dict[str, Any] = {}
+    all_ok = True
+    try:
+        for model_id, spec in sorted(ONNX_MODEL_SPECS.items()):
+            dummy = np.zeros(spec.smoke_input_shape, dtype=np.float32)
+            out1 = mgr.run_batch(model_id, dummy)
+            out2 = mgr.run_batch(model_id, dummy)
+            lc = mgr.load_count(model_id)
+            ok = lc == 1 and set(out1.keys()) == set(out2.keys())
+            all_ok = all_ok and ok
+            details[model_id] = {"passed": ok, "load_count": lc, "outputs": sorted(out1.keys())}
+    finally:
+        diag = mgr.diagnostics()
+        mgr.release_all()
+    return {"passed": all_ok, "models": details, "diagnostics": diag}
+
+
+def _run_p2_full(rs_root: Path, run_dir: Path) -> tuple[int, dict[str, Any]]:
+    from tools.reference.khl_capture import _read_rgb_in_memory, _scan_dir_images
+    from tools.reference.p2_khl_diff import run_khl1_vs_direct_diff
+    from tools.reference.synthetic_gen import build_synthetic_scenarios
+    import numpy as np
+
+    fast_code, report = _run_p2_fast(rs_root, run_dir)
+    if fast_code != EXIT_PASS:
+        return fast_code, report
+    p1_code, p1_report = _run_p1_fast(run_dir)
+    src = str(PROJECT_ROOT / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from manga_remake.inference.device import probe_device_capabilities
+    from manga_remake.inference.manifest import verify_all_models
+
+    models_dir = rs_root / "models"
+    manifest_res = verify_all_models(models_dir, strict=False, verify_hash=True)
+    device_caps = probe_device_capabilities(models_dir)
+    report["profile"] = "full"
+    report["p1_regression"] = p1_report
+    report["models_verified"] = manifest_res
+    report["device_capabilities"] = device_caps
+    if not manifest_res.get("all_ok"):
+        report["exit_code"] = EXIT_ENV_MISSING
+        _write_outputs(run_dir, report)
+        return EXIT_ENV_MISSING, report
+
+    onnx_smoke = _run_p2_full_onnx_smoke(models_dir)
+    synth = build_synthetic_scenarios()["text_shift"]
+    opts_text = bytes([0, 1, 0, 0, 0, 1, 0, 0])
+    opts_plain = bytes([0, 1, 0, 0, 0, 1, 1, 0])
+    diff_synth_text = run_khl1_vs_direct_diff(
+        rs_root, models_dir, synth.base, synth.top, synth.prior, None, opts_text, use_roma=False
+    )
+    diff_synth_plain = run_khl1_vs_direct_diff(
+        rs_root, models_dir, synth.base, synth.top, synth.prior, None, opts_plain, use_roma=False
+    )
+
+    real_diff: dict[str, Any] = {"available": False}
+    raw_imgs = _scan_dir_images(rs_root / "测试图集" / "底图")
+    top_imgs = _scan_dir_images(rs_root / "测试图集" / "顶图")
+    if raw_imgs and top_imgs:
+        base_rgb = _read_rgb_in_memory(raw_imgs[0])
+        top_rgb = _read_rgb_in_memory(top_imgs[0])
+        prior = np.zeros(base_rgb.shape[:2], dtype=np.uint8)
+        real_text = run_khl1_vs_direct_diff(
+            rs_root, models_dir, base_rgb, top_rgb, prior, None, opts_text, use_roma=True
+        )
+        real_plain = run_khl1_vs_direct_diff(
+            rs_root, models_dir, base_rgb, top_rgb, prior, None, opts_plain, use_roma=True
+        )
+        real_diff = {
+            "available": True,
+            "passed": bool(real_text.get("passed")) and bool(real_plain.get("passed")),
+            "text_only": real_text,
+            "plain_bubble": real_plain,
+        }
+
+    report["onnx_smoke"] = onnx_smoke
+    report["khl1_diff_synthetic"] = {"text_only": diff_synth_text, "plain_bubble": diff_synth_plain}
+    report["khl1_diff_real_in_memory"] = real_diff
+    report["executed_test_count"] = int(report.get("executed_test_count", 0)) + int(p1_report.get("executed_test_count", 0))
+    ok = (
+        p1_code == EXIT_PASS
+        and bool(onnx_smoke.get("passed"))
+        and bool(diff_synth_text.get("passed"))
+        and bool(diff_synth_plain.get("passed"))
+        and (not real_diff.get("available") or bool(real_diff.get("passed")))
+    )
+    report["exit_code"] = EXIT_PASS if ok else EXIT_FAIL
+    _write_outputs(run_dir, report)
+    return report["exit_code"], report
+
+
+def _run_phase_p2(args: argparse.Namespace, run_dir: Path) -> tuple[int, dict[str, Any]]:
+    rs_root = Path(args.rs_root)
+    if args.profile == "full":
+        if not rs_root.is_dir():
+            report = {"phase": "P2", "profile": "full", "exit_code": EXIT_ENV_MISSING, "reason": "rs_root_missing"}
+            _write_outputs(run_dir, report)
+            return EXIT_ENV_MISSING, report
+        return _run_p2_full(rs_root, run_dir)
+    return _run_p2_fast(rs_root, run_dir)
+
+
 PHASE_HANDLERS: dict[str, Callable[[argparse.Namespace, Path], tuple[int, dict[str, Any]]]] = {
     "P0": _run_phase_p0,
     "P1": _run_phase_p1,
+    "P2": _run_phase_p2,
 }
 
 

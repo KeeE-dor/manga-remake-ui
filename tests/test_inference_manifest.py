@@ -1,0 +1,196 @@
+"""Tests for P2 model manifest, companion verification, downloader safety, and ONNX specs."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from manga_remake.domain.errors import EngineError, ErrorCode
+from manga_remake.inference.downloader import (
+    atomic_install_file,
+    build_mirror_candidates,
+    check_offline_readiness,
+    part_file_path,
+    validate_download_url,
+    validate_model_filename,
+)
+from manga_remake.inference.manifest import (
+    ModelSpec,
+    clear_sha256_cache,
+    compute_sha256_cached,
+    load_models_manifest,
+    resolve_models_dir,
+    verify_all_models,
+    verify_model_file,
+)
+from manga_remake.inference.onnx_service import ONNX_MODEL_SPECS
+from manga_remake.inference.preprocess import (
+    preprocess_ctd_1024_rgb,
+    preprocess_imagenet_letterbox_rgb,
+    preprocess_xfeat_rgb,
+)
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_package_manifest_lists_seven_models() -> None:
+    manifest = load_models_manifest()
+    expected = {
+        "ctd.onnx",
+        "dinov2_vits14.onnx",
+        "koharu.safetensors",
+        "matcher_resnet50.onnx",
+        "roma.pt",
+        "xfeat_backbone.onnx",
+        "xfeat_backbone.onnx.data",
+    }
+    assert set(manifest.keys()) == expected
+    assert manifest["xfeat_backbone.onnx"].companions == ("xfeat_backbone.onnx.data",)
+
+
+def test_resolve_models_dir_precedence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    explicit = tmp_path / "explicit"
+    env_dir = tmp_path / "env"
+    monkeypatch.setenv("MANGA_MODELS_DIR", str(env_dir))
+    assert resolve_models_dir(explicit) == explicit
+    assert resolve_models_dir() == env_dir
+    monkeypatch.delenv("MANGA_MODELS_DIR", raising=False)
+    assert resolve_models_dir().name == "models"
+
+
+def test_verify_model_file_and_xfeat_companion(tmp_path: Path) -> None:
+    onnx_bytes = b"xfeat-graph"
+    data_bytes = b"xfeat-weights-payload"
+    manifest = {
+        "xfeat_backbone.onnx": ModelSpec(
+            name="xfeat_backbone.onnx",
+            size=len(onnx_bytes),
+            sha256=_sha256(onnx_bytes),
+            companions=("xfeat_backbone.onnx.data",),
+        ),
+        "xfeat_backbone.onnx.data": ModelSpec(
+            name="xfeat_backbone.onnx.data",
+            size=len(data_bytes),
+            sha256=_sha256(data_bytes),
+        ),
+    }
+    (tmp_path / "xfeat_backbone.onnx").write_bytes(onnx_bytes)
+
+    # Missing companion must fail strictly with MISSING_MODEL.
+    with pytest.raises(EngineError) as exc_info:
+        verify_model_file(tmp_path, "xfeat_backbone.onnx", manifest, strict=True)
+    assert exc_info.value.code == ErrorCode.MISSING_MODEL
+
+    # Corrupted companion must fail.
+    (tmp_path / "xfeat_backbone.onnx.data").write_bytes(b"X" * len(data_bytes))
+    res_bad = verify_model_file(tmp_path, "xfeat_backbone.onnx", manifest, strict=False)
+    assert not res_bad.ok
+    assert res_bad.status == "companion_error"
+
+    # Valid companion passes.
+    (tmp_path / "xfeat_backbone.onnx.data").write_bytes(data_bytes)
+    res_ok = verify_model_file(tmp_path, "xfeat_backbone.onnx", manifest, strict=True)
+    assert res_ok.ok
+    summary = verify_all_models(tmp_path, manifest, strict=False)
+    assert summary["all_ok"] is True
+
+
+def test_sha256_cache_for_large_files(tmp_path: Path) -> None:
+    clear_sha256_cache()
+    big = tmp_path / "large.bin"
+    payload = b"\x01" * (1024 * 1024 + 16)
+    big.write_bytes(payload)
+    s1, h1 = compute_sha256_cached(big)
+    s2, h2 = compute_sha256_cached(big)
+    assert s1 == s2 == len(payload)
+    assert h1 == h2 == _sha256(payload)
+
+
+def test_downloader_safety_mirror_order_and_atomic_install(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for bad_name in ("../evil.onnx", "a/b.onnx", "a\\b.onnx", "bad\0.onnx", ".hidden", ""):
+        with pytest.raises(EngineError) as exc:
+            validate_model_filename(bad_name)
+        assert exc.value.code == ErrorCode.INVALID_CONFIG
+
+    for bad_url in ("-o /tmp/x https://example.com/a", "ftp://example.com/a", "https://ex.com/a b", ""):
+        with pytest.raises(EngineError) as exc:
+            validate_download_url(bad_url)
+        assert exc.value.code == ErrorCode.INVALID_CONFIG
+
+    monkeypatch.setenv("MANGA_MODEL_BASE_URL", "https://custom.example/models")
+    urls = build_mirror_candidates(
+        "ctd.onnx",
+        mirror_bases=("https://mirror.example/models",),
+        official_base="https://official.example/models",
+    )
+    assert urls == [
+        "https://custom.example/models/ctd.onnx",
+        "https://mirror.example/models/ctd.onnx",
+        "https://official.example/models/ctd.onnx",
+    ]
+
+    dest = tmp_path / "ctd.onnx"
+    dest.write_bytes(b"old-content")
+    part = part_file_path(dest)
+    assert part.name == "ctd.onnx.part"
+    part.write_bytes(b"new-content")
+    atomic_install_file(part, dest)
+    assert dest.read_bytes() == b"new-content"
+    assert not part.exists()
+    assert not dest.with_name("ctd.onnx.bak").exists()
+
+    # Rollback check when os.replace raises on second call.
+    part.write_bytes(b"newer")
+    orig_replace = __import__("os").replace
+    calls = {"n": 0}
+
+    def flaky_replace(src: object, dst: object) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("simulated disk error")
+        orig_replace(src, dst)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("os.replace", flaky_replace)
+    with pytest.raises(EngineError) as exc_io:
+        atomic_install_file(part, dest)
+    assert exc_io.value.code == ErrorCode.IO
+    assert dest.read_bytes() == b"new-content"
+
+    readiness = check_offline_readiness(
+        tmp_path,
+        names=("ctd.onnx",),
+        manifest={"ctd.onnx": ModelSpec("ctd.onnx", len(b"new-content"), _sha256(b"new-content"))},
+    )
+    assert readiness["all_ok"] is True
+
+
+def test_onnx_model_specs_and_preprocessing_contracts() -> None:
+    assert set(ONNX_MODEL_SPECS.keys()) == {
+        "matcher_resnet50.onnx",
+        "dinov2_vits14.onnx",
+        "xfeat_backbone.onnx",
+        "ctd.onnx",
+    }
+    assert ONNX_MODEL_SPECS["matcher_resnet50.onnx"].input_name == "input"
+    assert ONNX_MODEL_SPECS["dinov2_vits14.onnx"].input_name == "pixel_values"
+    assert ONNX_MODEL_SPECS["xfeat_backbone.onnx"].input_name == "image"
+    assert ONNX_MODEL_SPECS["ctd.onnx"].input_name == "images"
+    assert ONNX_MODEL_SPECS["ctd.onnx"].outputs[0].value_range == (-1e-4, 1.0 + 1e-4)
+
+    img = np.full((60, 80, 3), 128, dtype=np.uint8)
+    b_net = preprocess_imagenet_letterbox_rgb([img, img], size=224)
+    assert b_net.shape == (2, 3, 224, 224) and b_net.dtype == np.float32
+    b_xf = preprocess_xfeat_rgb([img])
+    assert b_xf.shape == (1, 3, 60, 80) and b_xf.dtype == np.float32
+    b_ctd, meta = preprocess_ctd_1024_rgb(img)
+    assert b_ctd.shape == (1, 3, 1024, 1024) and b_ctd.dtype == np.float32
+    assert meta[0][:2] == (60, 80)
+    assert meta[0][3] == 1024

@@ -1,0 +1,399 @@
+"""Direct Python layout & RoMa inference service reusing `manga_remake.layout`."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import time
+from typing import Any, Callable
+
+import numpy as np
+
+from ..domain.errors import EngineError, ErrorCode, PipelineStage
+from ..domain.types import CoordinateSpace, LayoutClass, LayoutEvidence, LayoutObject, RoiBox
+from ..pipeline.stage import CancelToken
+from .device import emit_inference_log, normalize_requested_device
+from .manifest import resolve_models_dir
+
+
+@dataclass(frozen=True)
+class LayoutPageResult:
+    """Result of one `run_layout_page` call matching KHL1 response semantics."""
+
+    top: np.ndarray
+    mask: np.ndarray
+    text: np.ndarray
+    gpu_flag: int
+    raw_objs: int
+    top_objs: int
+    route: str
+    actual_device: str
+    elapsed_ms: int
+    log_metrics: dict[str, Any]
+
+
+def _groups_to_layout_evidence(
+    groups: list[list[tuple[np.ndarray, tuple[int, int, int, int]]]],
+    image_shape: tuple[int, int],
+    target: str,
+    coord_space: CoordinateSpace,
+    input_fingerprint: str,
+) -> LayoutEvidence:
+    """Convert 4-class ROI mask groups `(TEXT=0, EFFECT=1, BUBBLE=2, PANEL=3)` to `LayoutEvidence`."""
+    if len(groups) != 4:
+        raise EngineError(
+            PipelineStage.SEGMENT,
+            ErrorCode.INVALID_SHAPE,
+            f"expected 4 layout class groups, got {len(groups)}",
+        )
+    objects: list[LayoutObject] = []
+    for cls_idx in (0, 1, 2, 3):
+        layout_cls = LayoutClass(cls_idx)
+        for sub_mask, bbox in groups[cls_idx]:
+            y0, y1, x0, x1 = (int(v) for v in bbox)
+            roi = RoiBox(y0=y0, y1=y1, x0=x0, x1=x1)
+            local_u8 = (np.asarray(sub_mask) > 0).astype(np.uint8) * 255
+            objects.append(LayoutObject(cls=layout_cls, roi=roi, local_mask=local_u8))
+    return LayoutEvidence(
+        target=target,
+        coord_space=coord_space,
+        image_shape=image_shape,
+        objects=tuple(objects),
+        input_fingerprint=input_fingerprint,
+    )
+
+
+def _validate_roma_outputs(warp: np.ndarray, confidence: np.ndarray) -> None:
+    warp_arr = np.asarray(warp)
+    conf_arr = np.asarray(confidence)
+    if warp_arr.ndim != 3 or warp_arr.shape[-1] != 2:
+        raise EngineError(
+            PipelineStage.ALIGN,
+            ErrorCode.INVALID_SHAPE,
+            f"RoMa warp must have shape (H, W, 2), got {warp_arr.shape}",
+        )
+    if conf_arr.ndim != 2 or conf_arr.shape != warp_arr.shape[:2]:
+        raise EngineError(
+            PipelineStage.ALIGN,
+            ErrorCode.INVALID_SHAPE,
+            f"RoMa confidence must match warp (H, W)={warp_arr.shape[:2]}, got {conf_arr.shape}",
+        )
+    if not np.isfinite(warp_arr).all() or not np.isfinite(conf_arr).all():
+        raise EngineError(
+            PipelineStage.ALIGN,
+            ErrorCode.INVALID_SHAPE,
+            "RoMa warp/confidence contains non-finite values",
+        )
+
+
+def _align_page_top(
+    align_mod: Any,
+    opts: dict[str, Any],
+    base: np.ndarray,
+    top: np.ndarray,
+    raw: list[Any],
+    root: Path,
+    detector: Any,
+    run_roma: bool,
+    w: int,
+    h: int,
+    top_prior: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any], int, np.ndarray | None]:
+    if not run_roma:
+        interp = align_mod._interp_flag(opts["resample_filter"])
+        if top_prior is None:
+            aligned, in_bounds = align_mod._center_resize_with_bounds(top, w, h, interp)
+            warped_p = None
+        else:
+            aligned, in_bounds, warped_p = align_mod._center_resize_with_bounds(
+                top, w, h, interp, top_prior=top_prior
+            )
+        metrics = {
+            "mode": "identity" if in_bounds.all() else "center_resize",
+            "p90_res": 0.0,
+            "grad_before": 0.0,
+            "grad_after": 0.0,
+            "panel_hits": 0,
+            "in_bounds_pct": round(float(in_bounds.mean()) * 100.0, 2),
+        }
+        return aligned, in_bounds, metrics, 0, warped_p
+
+    t1 = time.perf_counter()
+    if top_prior is None:
+        ref_res = align_mod.refine(
+            base, top, raw, root, detector=detector, options=opts, return_bounds=True
+        )
+    else:
+        ref_res = align_mod.refine(
+            base, top, raw, root, detector=detector, options=opts, return_bounds=True, top_prior=top_prior
+        )
+    roma_ms = round((time.perf_counter() - t1) * 1000)
+    if isinstance(ref_res, tuple):
+        aligned, in_bounds, metrics = ref_res[0], ref_res[1], ref_res[2]
+        warped_p = ref_res[3] if len(ref_res) >= 4 else align_mod._resize_prior_fallback(top_prior, w, h)
+        return aligned, in_bounds, metrics, roma_ms, warped_p
+    metrics = {
+        "mode": "mock",
+        "p90_res": 0.0,
+        "grad_before": 0.0,
+        "grad_after": 0.0,
+        "panel_hits": 0,
+        "in_bounds_pct": 100.0,
+    }
+    in_bounds = np.ones((h, w), dtype=bool)
+    warped_p = align_mod._resize_prior_fallback(top_prior, w, h)
+    return ref_res, in_bounds, metrics, roma_ms, warped_p
+
+
+def _post_align_top(
+    enhance_mod: Any,
+    base: np.ndarray,
+    top: np.ndarray,
+    in_bounds: np.ndarray,
+    metrics: dict[str, Any],
+    opts: dict[str, Any],
+    prior: np.ndarray,
+    warped_top_prior: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, str, np.ndarray]:
+    import cv2
+
+    top, tone_status = enhance_mod._apply_top_tone_match(base, top, in_bounds, opts["tone_match"])
+    in_bounds, rim_trim_px = enhance_mod._trim_white_scan_rim(
+        cv2.cvtColor(base, cv2.COLOR_RGB2GRAY), cv2.cvtColor(top, cv2.COLOR_RGB2GRAY), in_bounds
+    )
+    metrics["rim_trim_px"] = rim_trim_px
+    metrics["in_bounds_pct"] = round(float(in_bounds.mean()) * 100.0, 2)
+    merged_prior = prior
+    if warped_top_prior is not None:
+        merged_prior = np.maximum(prior, np.where(in_bounds, warped_top_prior, np.uint8(0)))
+    return top, in_bounds, tone_status, merged_prior
+
+
+class LayoutInferenceService:
+    """In-process layout/RoMa service wrapping `manga_remake.layout` without Rust/IPC."""
+
+    def __init__(
+        self,
+        models_dir: Path | str | None = None,
+        *,
+        requested_device: str = "auto",
+        detector_factory: Callable[[Path], Any] | None = None,
+        roma_loader: Callable[[Path], Any] | None = None,
+    ) -> None:
+        self._models_dir = resolve_models_dir(models_dir)
+        self._requested_device = normalize_requested_device(requested_device)
+        self._detector_factory = detector_factory
+        self._roma_loader = roma_loader
+        self._detector: Any | None = None
+        self._roma: Any | None = None
+        self.detector_load_count = 0
+        self.roma_load_count = 0
+        self._actual_device = "cpu"
+
+    @property
+    def requested_device(self) -> str:
+        return self._requested_device
+
+    @property
+    def actual_device(self) -> str:
+        if self._detector is not None and hasattr(self._detector, "device"):
+            return str(self._detector.device)
+        return self._actual_device
+
+    @property
+    def models_dir(self) -> Path:
+        return self._models_dir
+
+    def _root_for_layout(self) -> Path:
+        return self._models_dir.parent if self._models_dir.name == "models" else self._models_dir
+
+    def get_detector(self) -> Any:
+        if self._detector is not None:
+            return self._detector
+        weights = self._models_dir / "koharu.safetensors"
+        if self._detector_factory is not None:
+            self._detector = self._detector_factory(weights)
+        else:
+            from ..layout import runtime
+
+            self._detector = runtime.Detector(weights)
+        self.detector_load_count += 1
+        self._actual_device = str(getattr(self._detector, "device", "cpu"))
+        return self._detector
+
+    def get_roma(self) -> Any:
+        if self._roma is not None:
+            return self._roma
+        root = self._root_for_layout()
+        if self._roma_loader is not None:
+            self._roma = self._roma_loader(root)
+        else:
+            from ..layout import runtime
+
+            self._roma = runtime.load_roma(root)
+        self.roma_load_count += 1
+        return self._roma
+
+    def unload(self) -> None:
+        self._detector = None
+        self._roma = None
+
+    def release_all(self) -> None:
+        self.unload()
+        from ..layout import runtime
+
+        runtime._ROMA = None
+        runtime._ROMA_DEVICE = "cpu"
+        if hasattr(runtime, "_release_cuda"):
+            runtime._release_cuda()
+
+    def detect_layout(
+        self,
+        image_rgb: np.ndarray,
+        target: str,
+        coord_space: CoordinateSpace,
+        input_fingerprint: str,
+        cancel_token: CancelToken | None = None,
+    ) -> LayoutEvidence:
+        """Run RF-DETR layout detection and return `LayoutEvidence` preserving 4-class order."""
+        if cancel_token is not None:
+            cancel_token.check_cancelled(PipelineStage.SEGMENT)
+        detector = self.get_detector()
+        groups = detector.detect(np.ascontiguousarray(image_rgb))
+        if cancel_token is not None:
+            cancel_token.check_cancelled(PipelineStage.SEGMENT)
+        h, w = int(image_rgb.shape[0]), int(image_rgb.shape[1])
+        return _groups_to_layout_evidence(groups, (h, w), target, coord_space, input_fingerprint)
+
+    def predict_roma_correspondence(
+        self,
+        base_rgb: np.ndarray,
+        top_rgb: np.ndarray,
+        cancel_token: CancelToken | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Run RoMa correspondence and strictly validate `(H, W, 2)` warp & `(H, W)` confidence."""
+        if cancel_token is not None:
+            cancel_token.check_cancelled(PipelineStage.ALIGN)
+        from ..layout import align, runtime
+
+        model = self.get_roma()
+        dev = runtime._resolve_device()
+        _, pred = align._invoke_roma_on_device(model, base_rgb, top_rgb, self._root_for_layout(), dev)
+        warp = pred["warp_AB"].float().cpu().numpy().squeeze()
+        confidence = pred["overlap_AB"].float().cpu().numpy().squeeze()
+        del pred
+        _validate_roma_outputs(warp, confidence)
+        self._actual_device = str(dev)
+        if cancel_token is not None:
+            cancel_token.check_cancelled(PipelineStage.ALIGN)
+        return warp, confidence
+
+    def run_layout_page(
+        self,
+        base_rgb: np.ndarray,
+        top_rgb: np.ndarray,
+        prior: np.ndarray,
+        *,
+        top_prior: np.ndarray | None = None,
+        flags: int = 0,
+        options_bytes: bytes | None = None,
+        cancel_token: CancelToken | None = None,
+    ) -> LayoutPageResult:
+        """Execute one page through `manga_remake.layout` matching `koharu_layout.py` semantics."""
+        t_page = time.perf_counter()
+        if cancel_token is not None:
+            cancel_token.check_cancelled(PipelineStage.SEGMENT)
+        from ..layout import align, enhance, mask as mask_mod, protocol, runtime
+
+        base = np.ascontiguousarray(base_rgb)
+        top_in = np.ascontiguousarray(top_rgb)
+        prior_copy = np.ascontiguousarray(prior).copy()
+        top_prior_copy = np.ascontiguousarray(top_prior).copy() if top_prior is not None else None
+        h, w = int(base.shape[0]), int(base.shape[1])
+        opts = (
+            protocol._parse_align_options(options_bytes)
+            if options_bytes is not None
+            else dict(protocol._DEFAULT_ALIGN_OPTS)
+        )
+        run_roma = bool(flags & protocol.FLAG_ROMA)
+        align_only = bool(flags & protocol.FLAG_ALIGN_ONLY)
+        detector = self.get_detector()
+        raw: list[Any] = []
+        raw_ms = top_ms = compose_ms = 0
+        if not align_only or run_roma:
+            t0 = time.perf_counter()
+            raw = detector.detect(base)
+            raw_ms = round((time.perf_counter() - t0) * 1000)
+        if cancel_token is not None:
+            cancel_token.check_cancelled(PipelineStage.SEGMENT)
+        aligned, in_bounds, metrics, roma_ms, warped_top_prior = _align_page_top(
+            align, opts, base, top_in, raw, self._root_for_layout(),
+            detector, run_roma, w, h, top_prior_copy,
+        )
+        if cancel_token is not None:
+            cancel_token.check_cancelled(PipelineStage.SEGMENT)
+        aligned, in_bounds, tone_status, merged_prior = _post_align_top(
+            enhance, base, aligned, in_bounds, metrics, opts, prior_copy, warped_top_prior
+        )
+        raw_objs = sum(len(g) for g in raw)
+        if align_only:
+            out_mask = np.zeros((h, w), dtype=np.uint8)
+            out_text = np.zeros((h, w), dtype=np.uint8)
+            top_objs = 0
+            c_stats = {"recovered_ink_px": 0, "oob_plain_px": 0}
+        else:
+            t2 = time.perf_counter()
+            translated = detector.detect(aligned)
+            top_ms = round((time.perf_counter() - t2) * 1000)
+            if cancel_token is not None:
+                cancel_token.check_cancelled(PipelineStage.SEGMENT)
+            t3 = time.perf_counter()
+            mask_mod._LAST_COMPOSE_STATS.update(recovered_ink_px=0, oob_plain_px=0)
+            out_mask, out_text = mask_mod.compose(
+                base, aligned, raw, translated, merged_prior, valid_bounds=in_bounds,
+                mask_expand=opts["mask_expand"], mask_coverage=opts["mask_coverage"],
+            )
+            compose_ms = round((time.perf_counter() - t3) * 1000)
+            top_objs = sum(len(g) for g in translated)
+            c_stats = dict(mask_mod._LAST_COMPOSE_STATS)
+        final_top = enhance._clean_oob_pixels(
+            base, enhance._apply_top_sharpen(aligned, opts["sharpen_level"]), in_bounds, out_mask
+        )
+        runtime._trim_cuda_cache(detector)
+        elapsed_ms = round((time.perf_counter() - t_page) * 1000)
+        actual_dev = str(getattr(detector, "device", "cpu"))
+        self._actual_device = actual_dev
+        log_metrics: dict[str, Any] = {
+            **metrics,
+            **c_stats,
+            "tone_status": tone_status,
+            "raw_ms": raw_ms,
+            "roma_ms": roma_ms,
+            "top_ms": top_ms,
+            "compose_ms": compose_ms,
+            "total_ms": elapsed_ms,
+            "mask_px": int(np.count_nonzero(out_mask >= 128)),
+        }
+        emit_inference_log(
+            "info",
+            "layout_page_done",
+            w=w,
+            h=h,
+            raw_objs=raw_objs,
+            top_objs=top_objs,
+            route=metrics.get("mode", "unknown"),
+            device=actual_dev,
+            elapsed_ms=elapsed_ms,
+        )
+        return LayoutPageResult(
+            top=np.ascontiguousarray(final_top),
+            mask=np.ascontiguousarray(out_mask),
+            text=np.ascontiguousarray(out_text),
+            gpu_flag=int(actual_dev in ("cuda", "mps")),
+            raw_objs=raw_objs,
+            top_objs=top_objs,
+            route=str(metrics.get("mode", "unknown")),
+            actual_device=actual_dev,
+            elapsed_ms=elapsed_ms,
+            log_metrics=log_metrics,
+        )
