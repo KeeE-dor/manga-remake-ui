@@ -163,7 +163,7 @@ class NoopCache:
 class BoundedMemoryCache:
     """LRU in-memory cache bounded by both entry count and estimated byte size."""
 
-    def __init__(self, max_entries: int = 32, max_bytes: int = 128 * 1024 * 1024) -> None:
+    def __init__(self, max_entries: int = 32, max_bytes: int = 256 * 1024 * 1024) -> None:
         self.max_entries = max(1, max_entries)
         self.max_bytes = max(1, max_bytes)
         self._items: OrderedDict[str, tuple[Any, int]] = OrderedDict()

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from hashlib import sha256
 import time
 from typing import Any
 
+import numpy as np
+
 from ..domain.config import ConfigV2
+from ..inference.device import emit_inference_log
 from ..domain.errors import EngineError, ErrorCode, PipelineStage, warning_requires_review
 from ..domain.types import (
     BatchSummary,
@@ -20,6 +24,7 @@ from ..domain.types import (
     VersionGuard,
 )
 from .cache import (
+    BoundedMemoryCache,
     CacheBackend,
     NoopCache,
     StageCacheKey,
@@ -63,18 +68,41 @@ def _params_hash_for_stage(stage: PipelineStage, config: ConfigV2) -> str:
     return export_params_fingerprint(config)
 
 
-def _page_input_fingerprints(
-    page_ref: PageRef,
-    decision: PairDecision,
-    matched_ref: PageRef | None,
-) -> tuple[str, ...]:
-    fps = [page_ref.content_fingerprint]
-    if decision.matched_page is not None:
-        mp = decision.matched_page
-        fps.append(f"top_id={mp.source_root_id}:{mp.relative_path}:{mp.region.value}")
+def _page_input_fingerprints(page_ref, decision, matched_ref, inputs, ctx):
+    """Bind references to actual decoded pixels, even with missing or stale file metadata."""
+    mp = decision.matched_page
+    if page_ref.page_id != decision.raw_page or (matched_ref is not None and matched_ref.page_id != mp):
+        raise EngineError(PipelineStage.MATCH, ErrorCode.INPUT_CHANGED, "Pair and supplied page IDs differ")
+    raw = page_ref.page_id
+    fps = [f"base_id={raw.source_root_id}:{raw.relative_path}:{raw.region.value}", page_ref.content_fingerprint,
+           f"top_id={mp.source_root_id}:{mp.relative_path}:{mp.region.value}"]
     if matched_ref is not None:
         fps.append(f"top_fp={matched_ref.content_fingerprint}")
+    if isinstance(ctx.cache, NoopCache):
+        return tuple(fps)
+    for key in ("base_rgb", "top_rgb"):
+        image = inputs.get(key)
+        if not isinstance(image, np.ndarray) or image.dtype != np.uint8 or not image.size:
+            ctx.cache = NoopCache()
+            return ()
+        pixels = np.ascontiguousarray(image)
+        fps.append(f"{key}:{pixels.shape}:{sha256(pixels).hexdigest()}")
     return tuple(fps)
+
+
+def _invoke_stage(stage, state, ctx):
+    spec = stage.spec
+    inputs = {name: state[name] for name in spec.inputs if name in state}
+    try:
+        return stage.run(inputs, ctx)
+    except EngineError:
+        raise
+    except Exception as exc:
+        # Third-party providers use multiple exception hierarchies. Keep the failure on this page.
+        ctx.cancel_token.check_cancelled(spec.pipeline_stage)
+        code = ErrorCode.EXTERNAL_TOOL_FAILED if isinstance(exc, RuntimeError) else ErrorCode.OTHER
+        raise EngineError(spec.pipeline_stage, code, f"{spec.stage_id} failed",
+                          source_chain=(f"{type(exc).__name__}: {exc}",)) from exc
 
 
 class SerialPipelineRunner:
@@ -87,7 +115,7 @@ class SerialPipelineRunner:
         simulated: bool = False,
     ) -> None:
         self.config = config
-        self.cache: CacheBackend = cache if cache is not None else NoopCache()
+        self.cache: CacheBackend = cache if cache is not None else BoundedMemoryCache()
         self.simulated = simulated
 
     def run_batch_match(
@@ -170,20 +198,19 @@ class SerialPipelineRunner:
             return self._finish(PageOutcome(page_id, PageBusinessStatus.REUSED, guard), sink)
 
         token = cancel_token or CancelToken()
-        ctx = StageContext(
-            config=self.config,
-            cancel_token=token,
-            cache=self.cache,
-            version_guard=guard,
-            simulated=self.simulated,
-        )
-        input_fps = _page_input_fingerprints(page_ref, decision, matched_ref)
+        ctx = StageContext(self.config, token, self.cache, version_guard=guard, simulated=self.simulated)
+        return self._execute_page(graph, page_ref, decision, initial_inputs, matched_ref, ctx, sink)
+
+    def _execute_page(self, graph, page_ref, decision, initial_inputs, matched_ref, ctx, sink):
+        page_id, guard, token = page_ref.page_id, ctx.version_guard, ctx.cancel_token
         state = dict(initial_inputs)
         reports: list[StageReport] = []
         warnings: list[str] = []
         upstream_digests: list[str] = []
 
         try:
+            token.check_cancelled(PipelineStage.ALIGN, page_id=page_id)
+            input_fps = _page_input_fingerprints(page_ref, decision, matched_ref, state, ctx)
             for spec in graph.ordered_specs:
                 token.check_cancelled(spec.pipeline_stage, page_id=page_id)
                 if not spec.enabled:
@@ -197,8 +224,11 @@ class SerialPipelineRunner:
                 upstream_digests.append(key_digest)
         except EngineError as exc:
             status = PageBusinessStatus.CANCELLED if exc.code == ErrorCode.CANCELLED else PageBusinessStatus.FAILED
+            error = exc.with_page_id(page_id) if exc.page_id is None else exc
+            emit_inference_log("warning", "page_interrupted", stage=error.stage.value, code=error.code.value,
+                               page_fp=sha256(page_ref.content_fingerprint.encode()).hexdigest()[:12], status=status.value)
             return self._finish(
-                PageOutcome(page_id, status, guard, tuple(reports), error=exc.with_page_id(page_id) if exc.page_id is None else exc, warnings=tuple(warnings)),
+                PageOutcome(page_id, status, guard, tuple(reports), error=error, warnings=tuple(warnings)),
                 sink,
             )
 
@@ -209,6 +239,21 @@ class SerialPipelineRunner:
         return self._finish(
             PageOutcome(page_id, status, guard, tuple(reports), layers=layers, warnings=tuple(warnings)),
             sink,
+        )
+
+    def _stage_key(self, stage, page_ref, input_fingerprints, upstream_keys):
+        spec = stage.spec
+        fingerprint = getattr(stage, "params_fingerprint", None)
+        return StageCacheKey(
+            stage_id=spec.stage_id,
+            stage_version=spec.version,
+            input_fingerprints=input_fingerprints,
+            crop_region=page_ref.region.value,
+            coord_space="base_aligned",
+            model_digest=spec.stage_id,
+            params_hash=fingerprint(self.config) if fingerprint else _params_hash_for_stage(spec.pipeline_stage, self.config),
+            upstream_keys=upstream_keys,
+            device_key=spec.device_requirement,
         )
 
     def _run_stage(
@@ -222,53 +267,24 @@ class SerialPipelineRunner:
         upstream_keys: tuple[str, ...],
     ) -> tuple[dict[str, Any], StageReport, str]:
         stage = graph.stages[spec.stage_id]
-        fingerprint = getattr(stage, "params_fingerprint", None)
-        key = StageCacheKey(
-            stage_id=spec.stage_id,
-            stage_version=spec.version,
-            input_fingerprints=input_fingerprints,
-            crop_region=page_ref.region.value,
-            coord_space="base_aligned",
-            model_digest=spec.stage_id,
-            params_hash=fingerprint(self.config) if fingerprint else _params_hash_for_stage(spec.pipeline_stage, self.config),
-            upstream_keys=upstream_keys,
-            device_key=spec.device_requirement,
-        )
+        key = self._stage_key(stage, page_ref, input_fingerprints, upstream_keys)
         key_digest = key.digest()
         cached = ctx.cache.get(key)
         if cached is not None:
             outputs, report = cached
             ctx.cache_hits += 1
-            hit_report = StageReport(
-                page_id=page_ref.page_id,
-                stage=report.stage,
-                requested_algorithm=report.requested_algorithm,
-                actual_algorithm=report.actual_algorithm,
-                device=report.device,
-                elapsed_ms=0.0,
-                warning_codes=report.warning_codes,
-                fallback_reason=report.fallback_reason,
-                cache_hit=True,
-                simulated=self.simulated,
-                details=dict(report.details),
-            )
+            hit_report = replace(report, page_id=page_ref.page_id, elapsed_ms=0.0, cache_hit=True,
+                                 simulated=self.simulated, details=dict(report.details))
             return outputs, hit_report, key_digest
 
         t0 = time.perf_counter()
-        raw_out = stage.run({k: state[k] for k in spec.inputs if k in state}, ctx)
+        raw_out = _invoke_stage(stage, state, ctx)
+        ctx.cancel_token.check_cancelled(spec.pipeline_stage, page_ref.page_id)
         elapsed = (time.perf_counter() - t0) * 1000.0
         report = raw_out.get("report")
         if report is None:
-            report = StageReport(
-                page_id=page_ref.page_id,
-                stage=spec.pipeline_stage,
-                requested_algorithm=spec.stage_id,
-                actual_algorithm=spec.stage_id,
-                device=spec.device_requirement,
-                elapsed_ms=elapsed,
-                cache_hit=False,
-                simulated=self.simulated,
-            )
+            report = StageReport(page_ref.page_id, spec.pipeline_stage, spec.stage_id, spec.stage_id,
+                                 spec.device_requirement, elapsed, simulated=self.simulated)
         elif report.page_id is None:
             report = replace(report, page_id=page_ref.page_id)
         filtered = {k: raw_out[k] for k in spec.outputs if k in raw_out}

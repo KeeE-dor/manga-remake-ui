@@ -10,7 +10,7 @@ from ...domain.errors import EngineError, ErrorCode, PipelineStage, WARN_ALIGN_F
 from ...domain.types import AlignResult, StageReport, _require_rgb_u8
 from ...inference.ctd import predict_prob_map
 from ...inference.manifest import load_models_manifest
-from ...inference.device import emit_inference_log
+from ...inference.device import check_provider_policy, emit_inference_log, inference_failure, provider_key
 from ...layout import protocol
 from ...pipeline.stage import StageSpec
 from .coarse import coarse_align
@@ -32,9 +32,15 @@ class Prepared:
 
 def _ctd(manager, rgb, cfg, token):
     token.check_cancelled(STAGE)
-    session = manager.get_session("ctd.onnx")
-    return predict_prob_map(session.session, rgb, tiled_inference=cfg.tiled_inference,
-                            tile_size=cfg.tile_size, tile_overlap=cfg.tile_overlap)
+    try:
+        session = manager.get_session("ctd.onnx")
+        return predict_prob_map(session.session, rgb, tiled_inference=cfg.tiled_inference,
+                                tile_size=cfg.tile_size, tile_overlap=cfg.tile_overlap)
+    except EngineError:
+        raise
+    except Exception as exc:
+        token.check_cancelled(STAGE)
+        raise inference_failure(STAGE, "CTD inference failed", exc) from exc
 
 
 def _flags(base, top, split, manual, roma):
@@ -78,7 +84,8 @@ class AlignmentEngine:
             manifest = load_models_manifest()
             hashes = "".join(v.sha256 for k, v in manifest.items() if k.startswith(("ctd.", "xfeat_", "roma.", "koharu.")))
             model_digest = sha256(hashes.encode()).hexdigest()
-        self.spec = StageSpec("align.geometry", "2:" + model_digest, STAGE, ("base_rgb", "top_rgb"),
+        version = f"3:{model_digest}:{provider_key(manager)}:{provider_key(layout)}"
+        self.spec = StageSpec("align.geometry", version, STAGE, ("base_rgb", "top_rgb"),
                               ("align_result", "raw_layout", "ctd_backup"), device_requirement=layout.requested_device)
 
     def _refine(self, base, selected, prior, native_prior, manual, ctx):
@@ -105,6 +112,10 @@ class AlignmentEngine:
             return _local(processed, None, "full_top")
         if manual and not roma:
             return _local(processed, None, "align_only")
+        if not manual:
+            check_provider_policy(self.manager, ctx.config, STAGE)
+        if cfg.koharu_layout:
+            check_provider_policy(self.layout, ctx.config, STAGE)
         prior = np.zeros(base.shape[:2], np.uint8) if manual else _ctd(self.manager, base, cfg, token)
         selected = top if roma else processed
         second = None if manual else _ctd(self.manager, selected, cfg, token)
@@ -121,8 +132,10 @@ class AlignmentEngine:
             if isinstance(error, EngineError) and error.code != ErrorCode.EXTERNAL_TOOL_FAILED:
                 raise
             token.check_cancelled(STAGE)
-            if not self.layout.allow_cpu_fallback:
-                raise
+            if not ctx.config.resource.allow_cpu_fallback or not self.layout.allow_cpu_fallback:
+                if isinstance(error, EngineError):
+                    raise
+                raise inference_failure(STAGE, "Layout alignment failed", error) from error
             if second is not None:
                 prior = np.maximum(prior, _ctd(self.manager, processed, cfg, token))
             reason = type(error).__name__
@@ -135,6 +148,8 @@ class AlignmentEngine:
         base, top = (_require_rgb_u8(inputs[key], key, STAGE) for key in self.spec.inputs)
         if not base.size or not top.size:
             raise EngineError(STAGE, ErrorCode.INVALID_SHAPE, "Empty alignment image")
+        if ctx.config.align.algorithm_id != Id.ALIGN_DIRECT_RESIZE:
+            check_provider_policy(self.manager, ctx.config, STAGE)
         coarse = coarse_align(base, top, self.manager, ctx)
         coarse_ms = round((time.monotonic()-start)*1000)
         ctx.cancel_token.check_cancelled(STAGE)

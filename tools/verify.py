@@ -9,6 +9,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 from datetime import datetime, timezone
 import json
@@ -601,11 +602,34 @@ def _run_phase_p4(args, run_dir):
     return verify_engine(args, run_dir, tests, check_alignment)
 
 
+def _source_identity(root):
+    """Hash executed source and fixtures independently of the last committed revision."""
+    from tools.reference.khl_capture import _git_head_sha
+
+    digest = hashlib.sha256()
+    keys = ("src", "tests", "tools", "pyproject.toml", "docs/migration/baseline.json")
+    names = subprocess.run(
+        ["git", "--no-optional-locks", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *keys],
+        cwd=root, capture_output=True, check=True, timeout=15,
+    ).stdout
+    for name in sorted(set(names.split(b"\x00")) - {b""}):
+        path = root / name.decode("utf-8")
+        if not path.is_file() or path.is_symlink():
+            continue
+        digest.update(name + b"\x00")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    status = subprocess.run(
+        ["git", "--no-optional-locks", "status", "--porcelain=v1", "-z"],
+        cwd=root, capture_output=True, check=True, timeout=15,
+    )
+    return dict(revision=_git_head_sha(root), source_sha256=digest.hexdigest(), dirty=bool(status.stdout))
+
+
 def _run_phase_p5(args, run_dir):
     from tools.reference.engine_checks import verify_engine
     from tools.reference.mask_checks import check_masks
-    from tools.reference.khl_capture import _git_head_sha
-    tests = ("tests/test_mask.py", "tests/test_blend.py", "tests/test_mask_ctd.py",
+    before = _source_identity(PROJECT_ROOT)
+    tests = ("tests/test_page_reliability.py", "tests/test_mask.py", "tests/test_blend.py", "tests/test_mask_ctd.py",
              "tests/test_mask_policy.py", "tests/test_align.py",
              "tests/test_match.py", "tests/test_pipeline.py", "tests/test_inference_policy.py")
     if args.profile == "full" and not (args.raw_dir or args.top_dir):
@@ -614,7 +638,11 @@ def _run_phase_p5(args, run_dir):
             locations = json.loads(private.read_text(encoding="utf8"))
             args.raw_dir, args.top_dir = locations.get("raw_dir"), locations.get("top_dir")
     code, report = verify_engine(args, run_dir, tests, check_masks)
-    report["revision"] = _git_head_sha(PROJECT_ROOT)
+    after = _source_identity(PROJECT_ROOT)
+    report.update(before, source_unchanged=before == after)
+    if before != after:
+        report["source_after"] = after
+        code = report["exit_code"] = EXIT_FAIL
     report["skips"] = "skipped" in report["tests"].get("summary_line", "")
     if report["skips"] or not report["executed_test_count"]:
         code = report["exit_code"] = EXIT_ENV_MISSING

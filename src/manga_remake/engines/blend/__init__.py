@@ -37,7 +37,7 @@ def apply_manual_mask(layers, mask):
     mask = _require_mask_u8(mask, "manual_mask", layers.base.shape[:2], STAGE)
     flattened = blend_soft_alpha(layers.base, layers.top, mask)
     emit_inference_log("info", "manual_mask_applied", edit_version=layers.edit_version + 1)
-    return replace(layers, mask=mask.copy(), flattened=flattened, edit_version=layers.edit_version + 1)
+    return replace(layers, mask=mask, flattened=flattened, edit_version=layers.edit_version + 1)
 
 
 class BlendEngine:

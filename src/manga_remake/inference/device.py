@@ -9,6 +9,7 @@ import platform
 import sys
 from typing import Any, Sequence
 
+from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from .manifest import resolve_models_dir
 
 VALID_REQUESTED_DEVICES = ("auto", "cuda", "mps", "cpu")
@@ -179,3 +180,22 @@ def probe_device_capabilities(models_dir: Path | str | None = None) -> dict[str,
             "linux_cpu": {"status": "unverified"},
         },
     }
+
+
+def check_provider_policy(service: Any, config: Any, stage: PipelineStage) -> None:
+    """Do not let a permissive GPU service silently degrade during a strict run."""
+    if config.resource.allow_cpu_fallback or service is None:
+        return
+    if service.requested_device != "cpu" and service.allow_cpu_fallback:
+        raise EngineError(stage, ErrorCode.INVALID_CONFIG,
+                          "Strict device policy requires a service constructed with allow_cpu_fallback=False")
+
+
+def provider_key(service: Any) -> str:
+    """Include the bound provider policy in the identity of cached inference."""
+    return f"{getattr(service, 'requested_device', 'none')}:{getattr(service, 'allow_cpu_fallback', None)}"
+
+
+def inference_failure(stage: PipelineStage, message: str, exc: Exception) -> EngineError:
+    return EngineError(stage, ErrorCode.EXTERNAL_TOOL_FAILED, message,
+                       source_chain=(f"{type(exc).__name__}: {exc}",))

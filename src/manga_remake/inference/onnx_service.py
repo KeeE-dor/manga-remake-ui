@@ -232,6 +232,14 @@ class OnnxSessionManager:
         self._load_counts: dict[SessionKey, int] = {}
         self._warnings: list[str] = []
 
+    @property
+    def requested_device(self) -> str:
+        return self._requested_device
+
+    @property
+    def allow_cpu_fallback(self) -> bool:
+        return self._allow_cpu_fallback
+
     def _get_spec(self, model_id: str) -> OnnxModelSpec:
         spec = ONNX_MODEL_SPECS.get(model_id)
         if spec is None:

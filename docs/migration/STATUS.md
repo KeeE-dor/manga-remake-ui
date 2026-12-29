@@ -14,6 +14,7 @@
 | P3 | 匹配引擎与人工配对 | ☑ PASS | `python tools/verify.py --phase P3 --profile fast\|full` | `docs/migration/handoff/P3.md` | 双模型 CPU / CUDA 各 9 对，人工状态与缓存测试通过 |
 | P4 | 对齐引擎与坐标系统 | ☑ PASS | `python tools/verify.py --phase P4 --profile fast\|full` | `docs/migration/handoff/P4.md` | 本地 50 项，40 组固定场与 4 对真实页，顶图、有效区、合并先验零差异 |
 | P5 | 蒙版、图像增强与合成 | ☑ PASS | `python tools/verify.py --phase P5 --profile fast\|full` | `docs/migration/handoff/P5.md` | 206 项，5 页 × 6 组合，固定输入逐像素一致。独立 CTD 差异见交接 |
+| P5.1 | 缓存、图层快照和单页故障隔离 | ☑ PASS | `python tools/verify.py --phase P5 --profile fast\|full` | `docs/migration/handoff/P5.1.md` | 全仓 289 项，P5 218 项及 30 组固定输入，独立 CPU CTD 补测 12 组 |
 | P6 | 工程、导出与纯 Python CLI | ☐ | `python tools/verify.py --phase P6 --profile fast\|full` | — | 待注册 |
 | P7 | Qt 主界面与配置 | ☐ | `python tools/verify.py --phase P7 --profile fast\|full` | — | 待注册 |
 | P8 | 编辑器、批处理与阶段复用 | ☐ | `python tools/verify.py --phase P8 --profile fast\|full` | — | 待注册 |

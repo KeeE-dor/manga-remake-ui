@@ -20,6 +20,16 @@ def as_readonly_view(arr: NDArray[Any]) -> NDArray[Any]:
     return view
 
 
+def _snapshot(arr: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    """Own immutable bytes at the project boundary, sharing them across revisions."""
+    owner = arr
+    while isinstance(owner, np.ndarray):
+        owner = owner.base
+    if isinstance(owner, bytes):
+        return arr
+    return np.frombuffer(arr.tobytes(order="C"), dtype=arr.dtype).reshape(arr.shape)
+
+
 def _require_rgb_u8(arr: NDArray[Any], name: str, stage: PipelineStage) -> NDArray[np.uint8]:
     if arr.ndim != 3 or arr.shape[2] != 3 or arr.dtype != np.uint8:
         raise EngineError(
@@ -390,14 +400,14 @@ class PageLayers:
                 f"base shape {base_ro.shape} != top shape {top_ro.shape}",
             )
         hw = (base_ro.shape[0], base_ro.shape[1])
-        object.__setattr__(self, "base", base_ro)
-        object.__setattr__(self, "top", top_ro)
+        object.__setattr__(self, "base", _snapshot(base_ro))
+        object.__setattr__(self, "top", _snapshot(top_ro))
         if self.mask is not None:
             mask_ro = _require_mask_u8(self.mask, "mask", hw, PipelineStage.BLEND)
-            object.__setattr__(self, "mask", mask_ro)
+            object.__setattr__(self, "mask", _snapshot(mask_ro))
         if self.review_text is not None:
             rt_ro = _require_mask_u8(self.review_text, "review_text", hw, PipelineStage.SEGMENT)
-            object.__setattr__(self, "review_text", rt_ro)
+            object.__setattr__(self, "review_text", _snapshot(rt_ro))
         if self.flattened is not None:
             flat_ro = _require_rgb_u8(self.flattened, "flattened", PipelineStage.BLEND)
             if flat_ro.shape != base_ro.shape:
@@ -406,7 +416,7 @@ class PageLayers:
                     ErrorCode.INVALID_SHAPE,
                     f"flattened shape {flat_ro.shape} != base shape {base_ro.shape}",
                 )
-            object.__setattr__(self, "flattened", flat_ro)
+            object.__setattr__(self, "flattened", _snapshot(flat_ro))
 
 
 class PageBusinessStatus(str, Enum):

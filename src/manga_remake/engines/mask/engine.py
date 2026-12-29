@@ -7,7 +7,7 @@ import numpy as np
 from ...domain.config import AlgorithmId as Id
 from ...domain.errors import EngineError, ErrorCode, PipelineStage
 from ...domain.types import MaskResult, StageReport, _require_rgb_u8, as_readonly_view
-from ...inference.device import emit_inference_log
+from ...inference.device import check_provider_policy, emit_inference_log, inference_failure
 from ...inference.ctd import predict_prob_map
 from ...layout import enhance, mask
 from ...pipeline.cache import align_params_fingerprint
@@ -44,13 +44,14 @@ class DetectionStage:
         if isinstance(error, EngineError) and error.code != ErrorCode.EXTERNAL_TOOL_FAILED:
             raise error
         ctx.cancel_token.check_cancelled(SEG)
-        if not self.layout.allow_cpu_fallback:
+        if not ctx.config.resource.allow_cpu_fallback or not self.layout.allow_cpu_fallback:
             if isinstance(error, EngineError):
                 raise error
-            raise EngineError(SEG, ErrorCode.EXTERNAL_TOOL_FAILED, "Top detection failed") from error
+            raise inference_failure(SEG, "Top detection failed", error) from error
         coarse, prior = inputs["ctd_backup"]
         cfg = ctx.config.mask
         if cfg.roma_refine:
+            check_provider_policy(self.manager, ctx.config, SEG)
             session = self.manager.get_session("ctd.onnx").session
             dual = predict_prob_map(session, coarse, tiled_inference=cfg.tiled_inference,
                                     tile_size=cfg.tile_size, tile_overlap=cfg.tile_overlap)
@@ -63,6 +64,7 @@ class DetectionStage:
         aligned = inputs["align_result"]
         failure, translated, device = None, None, "cpu"
         if _mode(ctx.config.mask) == Id.MASK_HYBRID_TEXT_BUBBLE and aligned.route not in CTD_ROUTES:
+            check_provider_policy(self.layout, ctx.config, SEG)
             try:
                 detector = self.layout.get_detector()
                 translated = detector.detect(aligned.aligned_top)

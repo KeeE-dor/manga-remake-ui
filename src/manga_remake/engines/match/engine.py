@@ -5,7 +5,7 @@ import numpy as np
 from ...domain.config import AlgorithmId
 from ...domain.errors import PipelineStage
 from ...domain.types import StageReport
-from ...inference.device import emit_inference_log
+from ...inference.device import check_provider_policy, emit_inference_log
 from ...inference.preprocess import (extract_dinov2_cls_embedding, l2_normalize_embeddings,
                                     preprocess_imagenet_letterbox_rgb)
 from ...pipeline.cache import StageCacheKey, BoundedMemoryCache
@@ -94,6 +94,7 @@ class MatchEngine:
         count = self.extracted
         self.matrix_hit = False
         if self.strategy == "model":
+            check_provider_policy(self.manager, ctx.config, PipelineStage.MATCH)
             scores = self.similarity(raw, tops, cfg.matcher_id, ctx.cancel_token)
             decisions = assign(raw, tops, scores, cfg.similar_threshold,
                                one_to_one=cfg.use_hungarian_matching, locks=locks, cancel_token=ctx.cancel_token)
