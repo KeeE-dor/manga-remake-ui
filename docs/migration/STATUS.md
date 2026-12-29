@@ -16,6 +16,6 @@
 | P5 | 蒙版、图像增强与合成 | ☑ PASS | `python tools/verify.py --phase P5 --profile fast\|full` | `docs/migration/handoff/P5.md` | 206 项，5 页 × 6 组合，固定输入逐像素一致。独立 CTD 差异见交接 |
 | P5.1 | 缓存、图层快照和单页故障隔离 | ☑ PASS | `python tools/verify.py --phase P5 --profile fast\|full` | `docs/migration/handoff/P5.1.md` | 全仓 289 项，P5 218 项及 30 组固定输入，独立 CPU CTD 补测 12 组 |
 | P6 | 工程、导出与纯 Python CLI | ☑ PASS | `python tools/verify.py --phase P6 --profile fast\|full` | `docs/migration/handoff/P6.md` | 46 项，MRP 双向、PSD 独立解析、两种模式及 142 个冲突通过 |
-| P7 | Qt 主界面与配置 | ☐ | `python tools/verify.py --phase P7 --profile fast\|full` | — | 待注册 |
+| P7 | Qt 主界面与配置 | ☑ PASS | `python tools/verify.py --phase P7 --profile fast\|full` | `docs/migration/handoff/P7.md` | 57 项，Windows 三档缩放、两种模式与 CLI 像素一致，全仓 315 项通过 |
 | P8 | 编辑器、批处理与阶段复用 | ☐ | `python tools/verify.py --phase P8 --profile fast\|full` | — | 待注册 |
 | P9 | 发布验收与 Rust 退役 | ☐ | `python tools/verify.py --phase P9 --profile fast\|full` | — | 待注册 |

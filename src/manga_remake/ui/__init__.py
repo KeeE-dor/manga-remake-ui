@@ -1,4 +1,1 @@
-"""Reserved package for desktop UI components (P6).
-
-Qt imports must remain strictly isolated inside this package.
-"""
+"""Qt desktop. Importing application services does not initialize Qt."""

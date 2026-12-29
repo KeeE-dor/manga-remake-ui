@@ -650,24 +650,31 @@ def _run_phase_p5(args, run_dir):
     return code, report
 
 
-def _run_phase_p6(args, run_dir):
+def _run_application_phase(args, run_dir):
     import time
-    from tools.reference.cli_checks import verify_storage
     start = time.monotonic()
     report = dict(phase=args.phase, profile=args.profile, python=sys.version.split()[0],
                   inputs="synthetic", **_source_identity(PROJECT_ROOT))
     try:
-        tests = _run_pytest_files(("tests/test_storage.py", "tests/test_page_reliability.py",
-                                   "tests/test_match.py", "tests/test_pipeline.py"))
+        targets = ("tests/test_storage.py", "tests/test_page_reliability.py",
+                   "tests/test_match.py", "tests/test_pipeline.py")
+        if args.phase == "P7":
+            targets += ("tests/test_ui.py",)
+        tests = _run_pytest_files(targets)
         report.update(tests=tests, executed_test_count=tests["executed"],
                       skips="skipped" in tests.get("summary_line", ""))
         if not tests["passed"] or report["skips"]:
             raise ValueError("Required tests failed or skipped")
         if args.profile == "full":
             models = Path(os.environ.get("MANGA_MODELS_DIR", Path(args.rs_root)/"models"))
-            report.update(verify_storage(run_dir, PROJECT_ROOT, models))
+            if args.phase == "P7":
+                from tools.reference.desktop_checks import verify_desktop
+                report.update(verify_desktop(run_dir, models))
+            else:
+                from tools.reference.cli_checks import verify_storage
+                report.update(verify_storage(run_dir, PROJECT_ROOT, models))
         else:
-            report["deferred"] = "Rust compatibility and model inference require full"
+            report["deferred"] = "Hardware and integration checks require full"
         if _source_identity(PROJECT_ROOT)["source_sha256"] != report["source_sha256"]:
             raise ValueError("Source changed during verification")
         code = 0
@@ -686,7 +693,8 @@ PHASE_HANDLERS: dict[str, Callable[[argparse.Namespace, Path], tuple[int, dict[s
     "P3": _run_phase_p3,
     "P4": _run_phase_p4,
     "P5": _run_phase_p5,
-    "P6": _run_phase_p6,
+    "P6": _run_application_phase,
+    "P7": _run_application_phase,
 }
 
 

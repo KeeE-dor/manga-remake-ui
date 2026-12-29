@@ -20,7 +20,7 @@ EXPORTS = {"psd": Id.EXPORT_NATIVE_PSD, "layers": Id.EXPORT_LAYERED_DIR}
 def parser():
     root = argparse.ArgumentParser(prog="manga_remake")
     commands = root.add_subparsers(dest="cmd", required=True)
-    for name in ("doctor", "verify", "match", "render", "inspect-project"):
+    for name in ("gui", "doctor", "verify", "match", "render", "inspect-project"):
         p = commands.add_parser(name)
         p.add_argument("--models", type=Path)
         p.add_argument("--settings", type=Path, default=portable_config_dir()/"settings.json")
@@ -82,9 +82,12 @@ def run(args):
 def main():
     args = parser().parse_args()
     try:
+        if args.cmd == "gui":
+            from .ui.window import launch
+            return launch(args.settings, args.models)
         with redirect_stdout(sys.stderr):
             result = run(args)
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, EngineError) as exc:
+    except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError, EngineError) as exc:
         result = dict(ok=False, error=str(exc), code=exc.code.value if isinstance(exc, EngineError)
                       else type(exc).__name__, stage=exc.stage.value if isinstance(exc, EngineError) else args.cmd)
     print(json.dumps(result, ensure_ascii=False))

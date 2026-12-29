@@ -60,6 +60,7 @@ def _render_paths(root, rel, stem, cfg):
 
 def _signature(work, action):
     cfg = config_dict(work.runner.config)
+    cfg.pop("desktop", None)
     cfg["output"].pop("conflict_policy")
     cfg["output"].pop("overwrite_existing_remake")
     models = {}

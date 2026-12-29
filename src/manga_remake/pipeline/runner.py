@@ -117,6 +117,7 @@ class SerialPipelineRunner:
         self.config = config
         self.cache: CacheBackend = cache if cache is not None else BoundedMemoryCache()
         self.simulated = simulated
+        self.progress = None
 
     def run_batch_match(
         self,
@@ -215,6 +216,8 @@ class SerialPipelineRunner:
                 token.check_cancelled(spec.pipeline_stage, page_id=page_id)
                 if not spec.enabled:
                     continue
+                if self.progress:
+                    self.progress(spec.stage_id)
                 outputs, report, key_digest = self._run_stage(
                     graph, spec, state, page_ref, input_fps, ctx, tuple(upstream_digests)
                 )

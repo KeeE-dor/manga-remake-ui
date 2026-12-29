@@ -12,6 +12,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+desktop = ["PyQt6==6.9.1"]
 inference = [
     "onnxruntime>=1.18",
     "opencv-python-headless>=4.9",

@@ -442,7 +442,6 @@ def test_p2_full_returns_exit_code_2_when_real_fixtures_missing(tmp_path: Path):
         ],
         cwd=str(PROJECT_ROOT),
         capture_output=True,
-        text=True,
-        encoding="utf-8",
+        # Native Windows providers can mix UTF-16 stderr with Python UTF-8 logs.
     )
     assert proc.returncode == 2

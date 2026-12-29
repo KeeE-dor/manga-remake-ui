@@ -2,6 +2,10 @@
 .local/
 *.local.json
 private_manifest.json
+/config/settings.json
+/logs/
+**/remake/match_state.json
+**/remake/checkpoints/
 
 # Python caches & build artifacts
 __pycache__/
