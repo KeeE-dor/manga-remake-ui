@@ -1,0 +1,281 @@
+"""Deterministic serial pipeline runner with stale-commit protection."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from ..domain.config import ConfigV2
+from ..domain.errors import EngineError, ErrorCode, PipelineStage, warning_requires_review
+from ..domain.types import (
+    BatchSummary,
+    CropRegion,
+    PageBusinessStatus,
+    PageLayers,
+    PageOutcome,
+    PageRef,
+    PairDecision,
+    StageReport,
+    VersionGuard,
+)
+from .cache import (
+    CacheBackend,
+    NoopCache,
+    StageCacheKey,
+    align_params_fingerprint,
+    export_params_fingerprint,
+    mask_params_fingerprint,
+    match_params_fingerprint,
+)
+from .stage import CancelToken, PipelineGraph, StageContext, StageSpec
+
+
+class VersionedCommitSink:
+    """Commits page outcomes only when the active `VersionGuard` matches exactly."""
+
+    def __init__(self) -> None:
+        self._active: dict[Any, VersionGuard] = {}
+        self.committed: dict[Any, PageOutcome] = {}
+        self.stale_rejected: int = 0
+
+    def register(self, page_id: Any, guard: VersionGuard) -> None:
+        self._active[page_id] = guard
+
+    def commit(self, outcome: PageOutcome) -> bool:
+        expected = self._active.get(outcome.page_id)
+        if expected is None or not expected.matches(outcome.guard):
+            self.stale_rejected += 1
+            return False
+        self.committed[outcome.page_id] = outcome
+        return True
+
+
+def _params_hash_for_stage(stage: PipelineStage, config: ConfigV2) -> str:
+    if stage == PipelineStage.MATCH:
+        return match_params_fingerprint(config)
+    if stage == PipelineStage.ALIGN:
+        return align_params_fingerprint(config)
+    if stage == PipelineStage.SEGMENT:
+        return mask_params_fingerprint(config)
+    return export_params_fingerprint(config)
+
+
+def _page_input_fingerprints(
+    page_ref: PageRef,
+    decision: PairDecision,
+    matched_ref: PageRef | None,
+) -> tuple[str, ...]:
+    fps = [page_ref.content_fingerprint]
+    if decision.matched_page is not None:
+        mp = decision.matched_page
+        fps.append(f"top_id={mp.source_root_id}:{mp.relative_path}:{mp.region.value}")
+    if matched_ref is not None:
+        fps.append(f"top_fp={matched_ref.content_fingerprint}")
+    return tuple(fps)
+
+
+class SerialPipelineRunner:
+    """Runs batch matching and per-page stage graphs deterministically on one thread."""
+
+    def __init__(
+        self,
+        config: ConfigV2,
+        cache: CacheBackend | None = None,
+        simulated: bool = False,
+    ) -> None:
+        self.config = config
+        self.cache: CacheBackend = cache if cache is not None else NoopCache()
+        self.simulated = simulated
+
+    def run_batch_match(
+        self,
+        raw_pages: list[PageRef],
+        top_pages: list[PageRef],
+        match_stage: Any,
+        cancel_token: CancelToken | None = None,
+    ) -> tuple[list[PairDecision], StageReport]:
+        token = cancel_token or CancelToken()
+        token.check_cancelled(PipelineStage.MATCH)
+        ctx = StageContext(
+            config=self.config,
+            cancel_token=token,
+            cache=self.cache,
+            simulated=self.simulated,
+        )
+        key = StageCacheKey(
+            stage_id=match_stage.spec.stage_id,
+            stage_version=match_stage.spec.version,
+            input_fingerprints=tuple(p.content_fingerprint for p in (*raw_pages, *top_pages)),
+            crop_region=CropRegion.FULL.value,
+            coord_space="batch",
+            model_digest=self.config.matching.matcher_id,
+            params_hash=match_params_fingerprint(self.config),
+            device_key="cpu",
+        )
+        cached = self.cache.get(key)
+        if cached is not None:
+            decisions, cached_report = cached
+            return decisions, StageReport(
+                page_id=None,
+                stage=PipelineStage.MATCH,
+                requested_algorithm=cached_report.requested_algorithm,
+                actual_algorithm=cached_report.actual_algorithm,
+                device=cached_report.device,
+                elapsed_ms=0.0,
+                warning_codes=cached_report.warning_codes,
+                cache_hit=True,
+                simulated=self.simulated,
+                details=dict(cached_report.details),
+            )
+        t0 = time.perf_counter()
+        out = match_stage.run({"raw_pages": raw_pages, "top_pages": top_pages}, ctx)
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        decisions: list[PairDecision] = out["decisions"]
+        report = out.get("report") or StageReport(
+            page_id=None,
+            stage=PipelineStage.MATCH,
+            requested_algorithm=self.config.matching.matcher_id,
+            actual_algorithm=self.config.matching.matcher_id,
+            device="cpu",
+            elapsed_ms=elapsed,
+            cache_hit=False,
+            simulated=self.simulated,
+        )
+        self.cache.put(key, (decisions, report))
+        return decisions, report
+
+    def run_page(
+        self,
+        graph: PipelineGraph,
+        page_ref: PageRef,
+        decision: PairDecision,
+        initial_inputs: dict[str, Any],
+        guard: VersionGuard,
+        cancel_token: CancelToken | None = None,
+        reused: bool = False,
+        sink: VersionedCommitSink | None = None,
+        matched_ref: PageRef | None = None,
+    ) -> PageOutcome:
+        page_id = page_ref.page_id
+        if decision.excluded:
+            return self._finish(PageOutcome(page_id, PageBusinessStatus.EXCLUDED, guard), sink)
+        if decision.matched_page is None:
+            return self._finish(PageOutcome(page_id, PageBusinessStatus.UNPAIRED, guard), sink)
+        if reused:
+            return self._finish(PageOutcome(page_id, PageBusinessStatus.REUSED, guard), sink)
+
+        token = cancel_token or CancelToken()
+        ctx = StageContext(
+            config=self.config,
+            cancel_token=token,
+            cache=self.cache,
+            version_guard=guard,
+            simulated=self.simulated,
+        )
+        input_fps = _page_input_fingerprints(page_ref, decision, matched_ref)
+        state = dict(initial_inputs)
+        reports: list[StageReport] = []
+        warnings: list[str] = []
+        upstream_digests: list[str] = []
+
+        try:
+            for spec in graph.ordered_specs:
+                token.check_cancelled(spec.pipeline_stage, page_id=page_id)
+                if not spec.enabled:
+                    continue
+                outputs, report, key_digest = self._run_stage(
+                    graph, spec, state, page_ref, input_fps, ctx, tuple(upstream_digests)
+                )
+                state.update(outputs)
+                reports.append(report)
+                warnings.extend(report.warning_codes)
+                upstream_digests.append(key_digest)
+        except EngineError as exc:
+            status = PageBusinessStatus.CANCELLED if exc.code == ErrorCode.CANCELLED else PageBusinessStatus.FAILED
+            return self._finish(
+                PageOutcome(page_id, status, guard, tuple(reports), error=exc.with_page_id(page_id) if exc.page_id is None else exc, warnings=tuple(warnings)),
+                sink,
+            )
+
+        layers = state.get("layers")
+        if not isinstance(layers, PageLayers):
+            layers = None
+        needs_review = any(warning_requires_review(w) for w in warnings)
+        status = PageBusinessStatus.NEEDS_REVIEW if needs_review else PageBusinessStatus.COMPLETED
+        return self._finish(
+            PageOutcome(page_id, status, guard, tuple(reports), layers=layers, warnings=tuple(warnings)),
+            sink,
+        )
+
+    def _run_stage(
+        self,
+        graph: PipelineGraph,
+        spec: StageSpec,
+        state: dict[str, Any],
+        page_ref: PageRef,
+        input_fingerprints: tuple[str, ...],
+        ctx: StageContext,
+        upstream_keys: tuple[str, ...],
+    ) -> tuple[dict[str, Any], StageReport, str]:
+        key = StageCacheKey(
+            stage_id=spec.stage_id,
+            stage_version=spec.version,
+            input_fingerprints=input_fingerprints,
+            crop_region=page_ref.region.value,
+            coord_space="base_aligned",
+            model_digest=spec.stage_id,
+            params_hash=_params_hash_for_stage(spec.pipeline_stage, self.config),
+            upstream_keys=upstream_keys,
+            device_key=spec.device_requirement,
+        )
+        key_digest = key.digest()
+        cached = self.cache.get(key)
+        if cached is not None:
+            outputs, report = cached
+            ctx.cache_hits += 1
+            hit_report = StageReport(
+                page_id=page_ref.page_id,
+                stage=report.stage,
+                requested_algorithm=report.requested_algorithm,
+                actual_algorithm=report.actual_algorithm,
+                device=report.device,
+                elapsed_ms=0.0,
+                warning_codes=report.warning_codes,
+                fallback_reason=report.fallback_reason,
+                cache_hit=True,
+                simulated=self.simulated,
+                details=dict(report.details),
+            )
+            return outputs, hit_report, key_digest
+
+        t0 = time.perf_counter()
+        stage = graph.stages[spec.stage_id]
+        raw_out = stage.run({k: state[k] for k in spec.inputs if k in state}, ctx)
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        report = raw_out.get("report")
+        if report is None:
+            report = StageReport(
+                page_id=page_ref.page_id,
+                stage=spec.pipeline_stage,
+                requested_algorithm=spec.stage_id,
+                actual_algorithm=spec.stage_id,
+                device=spec.device_requirement,
+                elapsed_ms=elapsed,
+                cache_hit=False,
+                simulated=self.simulated,
+            )
+        filtered = {k: raw_out[k] for k in spec.outputs if k in raw_out}
+        self.cache.put(key, (filtered, report))
+        return filtered, report, key_digest
+
+    @staticmethod
+    def _finish(outcome: PageOutcome, sink: VersionedCommitSink | None) -> PageOutcome:
+        if sink is not None:
+            sink.commit(outcome)
+        return outcome
+
+    @staticmethod
+    def summarize(outcomes: list[PageOutcome] | tuple[PageOutcome, ...]) -> BatchSummary:
+        summary = BatchSummary.from_outcomes(outcomes)
+        summary.validate()
+        return summary

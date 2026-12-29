@@ -5,8 +5,8 @@
 
 | 阶段 | 名称 | 状态 | 验收命令映射 | 交接单 | 备注 |
 |---|---|---|---|---|---|
-| P0 | 基线冻结与回归样本 | ☑ PASS | `python tools/verify.py --phase P0 --profile fast\|full` | `docs/migration/handoff/P0.md` | 98 项单测/灰度矩阵、7 模型 SHA-256、旧版 6 项校验、9 页双模式与冷热 3 次校准、Rust `real_manga_e2e` 9 页全通 |
-| P1 | Python 工程与流水线契约 | ☐ | `python tools/verify.py --phase P1 --profile fast\|full` | — | 待执行 |
+| P0 | 基线冻结与回归样本 | ☑ PASS | `python tools/verify.py --phase P0 --profile fast\|full` | `docs/migration/handoff/P0.md` | 提交 `5dc0e11`；98 项单测/灰度矩阵、7 模型 SHA-256、旧版 6 项校验、9 页双模式与冷热 3 次校准、Rust `real_manga_e2e` 9 页全通 |
+| P1 | Python 工程与流水线契约 | ☑ PASS | `python tools/verify.py --phase P1 --profile fast\|full` | `docs/migration/handoff/P1.md` | 领域契约、ConfigV2/v1 严格映射、Stage DAG、分阶段缓存与版本守卫、合成模拟流水线全通（`full` 含 P0 回归共 112 项） |
 | P2 | 推理服务与现有 Python 算法接入 | ☐ | `python tools/verify.py --phase P2 --profile fast\|full` | — | 待执行 |
 | P3 | 匹配引擎与人工配对 | ☐ | `python tools/verify.py --phase P3 --profile fast\|full` | — | 待注册 |
 | P4 | 对齐引擎与坐标系统 | ☐ | `python tools/verify.py --phase P4 --profile fast\|full` | — | 待注册 |

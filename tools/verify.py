@@ -166,8 +166,118 @@ def _run_phase_p0(args: argparse.Namespace, run_dir: Path) -> tuple[int, dict[st
     return _run_p0_fast(rs_root, run_dir)
 
 
+def _run_pytest_files(rel_paths: tuple[str, ...]) -> dict[str, Any]:
+    targets = [str(PROJECT_ROOT / p) for p in rel_paths]
+    if any(not Path(t).is_file() for t in targets):
+        return {"passed": False, "exit_code": EXIT_ENV_MISSING, "executed": 0, "reason": "test_file_missing"}
+    env = dict(**__import__("os").environ)
+    env["PYTHONPATH"] = str(PROJECT_ROOT / "src")
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", *targets, "-q"],
+        cwd=str(PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    executed = _parse_pytest_passed_count(proc.stdout)
+    return {
+        "passed": proc.returncode == 0 and executed > 0,
+        "exit_code": proc.returncode,
+        "executed": executed,
+        "summary_line": proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else "",
+    }
+
+
+def _run_p1_isolation_check() -> dict[str, Any]:
+    code = (
+        "import sys; "
+        "import manga_remake, manga_remake.domain, manga_remake.pipeline; "
+        "bad = [m for m in ('PyQt6','PySide6','torch','onnxruntime') if m in sys.modules]; "
+        "assert not bad, f'forbidden: {bad}'"
+    )
+    env = dict(**__import__("os").environ)
+    env["PYTHONPATH"] = str(PROJECT_ROOT / "src")
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=30)
+    return {"passed": proc.returncode == 0, "exit_code": proc.returncode, "stderr": proc.stderr.strip()}
+
+
+def _run_p1_replay_check() -> dict[str, Any]:
+    src = str(PROJECT_ROOT / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    from dataclasses import replace
+    import numpy as np
+    from manga_remake.domain import ConfigV2, CropRegion, OutputFormat, PageRef, VersionGuard
+    from manga_remake.pipeline import BoundedMemoryCache, FakeMatchStage, SerialPipelineRunner, build_fake_page_graph
+
+    rng = np.random.default_rng(2026)
+    base = rng.integers(0, 256, size=(16, 16, 3), dtype=np.uint8)
+    top = base.copy()
+    top[2:8, 2:8, :] = 255
+    raw_ref = PageRef("raw", "001.png", "001.png", "fp_r", CropRegion.FULL)
+    top_ref = PageRef("top", "001.png", "001.png", "fp_t", CropRegion.FULL)
+    cache = BoundedMemoryCache(max_entries=16, max_bytes=10 * 1024 * 1024)
+    runner = SerialPipelineRunner(ConfigV2(), cache=cache, simulated=True)
+    decisions, r_match1 = runner.run_batch_match([raw_ref], [top_ref], FakeMatchStage())
+    runner_jpg = SerialPipelineRunner(replace(ConfigV2(), output=replace(ConfigV2().output, output_format=OutputFormat.JPG)), cache=cache, simulated=True)
+    _, r_match2 = runner_jpg.run_batch_match([raw_ref], [top_ref], FakeMatchStage())
+    graph = build_fake_page_graph()
+    out1 = runner.run_page(graph, raw_ref, decisions[0], {"base_rgb": base, "top_rgb": top}, VersionGuard("j1", 1, 0))
+    out2 = runner.run_page(graph, raw_ref, decisions[0], {"base_rgb": base, "top_rgb": top}, VersionGuard("j2", 1, 0))
+    ok = (
+        out1.layers is not None and out2.layers is not None
+        and out1.layers.flattened is not None and out2.layers.flattened is not None
+        and bool(np.array_equal(out1.layers.flattened, out2.layers.flattened))
+        and r_match1.simulated and r_match2.cache_hit
+    )
+    return {"passed": ok, "export_change_kept_match_cache": r_match2.cache_hit}
+
+
+def _run_p1_fast(run_dir: Path) -> tuple[int, dict[str, Any]]:
+    iso = _run_p1_isolation_check()
+    pytest_res = _run_pytest_files(("tests/test_contracts.py", "tests/test_pipeline.py"))
+    replay = _run_p1_replay_check()
+    checks = {"import_isolation": iso, "pytest": pytest_res, "synthetic_replay": replay}
+    executed = int(pytest_res.get("executed", 0))
+    ok = all(bool(c.get("passed")) for c in checks.values()) and executed > 0
+    exit_code = EXIT_PASS if ok else EXIT_FAIL
+    report = {
+        "phase": "P1",
+        "profile": "fast",
+        "exit_code": exit_code,
+        "executed_test_count": executed,
+        "checks": checks,
+    }
+    _write_outputs(run_dir, report)
+    return exit_code, report
+
+
+def _run_phase_p1(args: argparse.Namespace, run_dir: Path) -> tuple[int, dict[str, Any]]:
+    code, report = _run_p1_fast(run_dir)
+    if args.profile == "fast" or code != EXIT_PASS:
+        return code, report
+    rs_root = Path(args.rs_root)
+    if not rs_root.is_dir():
+        report["profile"] = "full"
+        report["exit_code"] = EXIT_ENV_MISSING
+        report["reason"] = "rs_root_missing"
+        _write_outputs(run_dir, report)
+        return EXIT_ENV_MISSING, report
+    p0_code, p0_report = _run_p0_fast(rs_root, run_dir)
+    report["profile"] = "full"
+    report["p0_regression"] = p0_report
+    report["executed_test_count"] = int(report.get("executed_test_count", 0)) + int(p0_report.get("executed_test_count", 0))
+    report["exit_code"] = EXIT_PASS if (code == EXIT_PASS and p0_code == EXIT_PASS) else EXIT_FAIL
+    _write_outputs(run_dir, report)
+    return report["exit_code"], report
+
+
 PHASE_HANDLERS: dict[str, Callable[[argparse.Namespace, Path], tuple[int, dict[str, Any]]]] = {
     "P0": _run_phase_p0,
+    "P1": _run_phase_p1,
 }
 
 

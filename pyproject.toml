@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "manga-remake"
+version = "2.0.0a0"
+description = "Manga Remake 2.0 pure-Python pipeline contracts and desktop application"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+]
+
+[project.optional-dependencies]
+inference = [
+    "onnxruntime>=1.18",
+    "opencv-python-headless>=4.9",
+    "Pillow>=10.0",
+    "torch>=2.2",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
