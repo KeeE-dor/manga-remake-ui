@@ -1,0 +1,236 @@
+"""Assemble and audit a reproducible Windows x64 portable Manga Remake 2.0 package."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from importlib.metadata import distributions
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import sysconfig
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+_PKG_DIR = Path(__file__).resolve().parent
+if str(_PKG_DIR) not in sys.path:
+    sys.path.insert(0, str(_PKG_DIR))
+
+from audit import audit_release_dir, sha256_file
+
+IGNORE = shutil.ignore_patterns(
+    "__pycache__",
+    "*.pyc",
+    "*.pyo",
+    "*.whl",
+    "*.log",
+    "*.jsonl",
+    "direct_url.json",
+    ".git",
+    "*.pdb",
+    "Scripts",
+    "PORTABLE_MANIFEST.json",
+    "*.mrp",
+    "*.psd",
+    "*.bat",
+)
+OVERLAY_PATTERNS = (
+    ("PyQt6", ("PyQt6", "pyqt6-*.dist-info", "pyqt6_qt6-*.dist-info", "pyqt6_sip-*.dist-info")),
+    ("onnxruntime", ("onnxruntime", "onnxruntime_gpu-*.dist-info", "onnxruntime-*.dist-info")),
+)
+
+
+def _copy_tree_filtered(src: Path, dst: Path) -> None:
+    if sys.platform == "win32":
+        robocopy = shutil.which("robocopy")
+        if robocopy:
+            dst.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                robocopy, str(src), str(dst), "/E", "/MT:16", "/NFL", "/NDL", "/NJH", "/NJS", "/NP",
+                "/XD", "__pycache__", ".git", "Scripts",
+                "/XF", "*.pyc", "*.pyo", "*.whl", "*.log", "*.jsonl", "direct_url.json",
+                "*.pdb", "PORTABLE_MANIFEST.json", "*.mrp", "*.psd", "*.bat",
+            ]
+            proc = subprocess.run(cmd, capture_output=True)
+            if proc.returncode >= 8:
+                raise OSError(f"robocopy failed ({proc.returncode}): {src} -> {dst}")
+            return
+    shutil.copytree(src, dst, ignore=IGNORE)
+
+
+def _write_checksums(dest: Path) -> tuple[str, int]:
+    files = [p for p in sorted(dest.rglob("*")) if p.is_file() and p != dest / "SHA256SUMS.txt"]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        hashes = list(pool.map(sha256_file, files))
+    rows = [f"{digest}  {path.relative_to(dest).as_posix()}" for path, digest in zip(files, hashes)]
+    manifest = dest / "SHA256SUMS.txt"
+    manifest.write_text("\n".join(rows) + "\n", encoding="utf-8", newline="\n")
+    return sha256_file(manifest), len(rows)
+
+
+def _overlay_missing_packages(site: Path) -> None:
+    source = Path(sysconfig.get_path("purelib"))
+    for sentinel, patterns in OVERLAY_PATTERNS:
+        if (site / sentinel).is_dir():
+            continue
+        copied = False
+        for pattern in patterns:
+            matches = list(source.glob(pattern))
+            if not matches:
+                continue
+            if len(matches) != 1:
+                raise ValueError(f"Ambiguous package overlay for {pattern}: {matches}")
+            shutil.copytree(matches[0], site / matches[0].name, ignore=IGNORE)
+            copied = True
+        if not copied or not (site / sentinel).is_dir():
+            raise ValueError(f"Required package {sentinel} missing in runtime and host purelib")
+
+
+def _validate_and_write_lock(dest: Path, site: Path, *, update_lock: bool) -> tuple[dict[str, str], str]:
+    packages = {d.metadata["Name"]: d.version for d in distributions(path=[str(site)]) if d.metadata["Name"]}
+    cv = [k for k in packages if k.lower().startswith("opencv")]
+    if len(cv) != 1 or not packages[cv[0]].startswith("4."):
+        raise ValueError(f"Require exactly one OpenCV 4.x distribution, found {cv}")
+    lock_text = json.dumps(packages, sort_keys=True, indent=2) + "\n"
+    pin = ROOT / "packaging" / "runtime-lock.json"
+    if pin.is_file() and not update_lock:
+        if json.loads(pin.read_text(encoding="utf-8")) != packages:
+            raise ValueError("Installed runtime packages differ from packaging/runtime-lock.json")
+    elif update_lock:
+        pin.write_text(lock_text, encoding="utf-8", newline="\n")
+    dest_lock = dest / "runtime-lock.json"
+    dest_lock.write_text(lock_text, encoding="utf-8", newline="\n")
+    return packages, sha256_file(dest_lock)
+
+
+def _ship_weights(dest: Path, models_dir: Path) -> list[dict[str, object]]:
+    manifest = dest / "src" / "manga_remake" / "inference" / "models_manifest.json"
+    shipped = []
+    for name, entry in sorted(json.loads(manifest.read_text(encoding="utf-8"))["models"].items()):
+        if Path(name).name != name:
+            raise ValueError(f"Invalid manifest model name: {name}")
+        src = models_dir / name
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing model weight: {src}")
+        copy = dest / "models" / name
+        shutil.copyfile(src, copy)
+        actual_sha = sha256_file(copy)
+        if actual_sha != str(entry["sha256"]).lower() or copy.stat().st_size != int(entry["size"]):
+            raise ValueError(f"Model verification failed for {name}")
+        shipped.append({"name": name, "size": int(entry["size"]), "sha256": actual_sha})
+    return shipped
+
+
+def _copy_top_level_files(dest: Path) -> None:
+    for rel in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        src = ROOT / rel
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing required notice file: {src}")
+        shutil.copyfile(src, dest / src.name)
+    shutil.copyfile(ROOT / "packaging" / "boot.py", dest / "boot.py")
+    launcher_text = (ROOT / "packaging" / "start.cmd").read_text(encoding="utf-8")
+    (dest / "start.cmd").write_bytes(launcher_text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"))
+
+
+def _make_archive(dest: Path, kind: str) -> Path:
+    archive = dest.parent / f"{dest.name}.{kind}"
+    if kind == "zip":
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in sorted(dest.rglob("*")):
+                if item.is_file():
+                    zf.write(item, f"{dest.name}/{item.relative_to(dest).as_posix()}")
+        return archive
+    seven_zip = shutil.which("7z") or r"C:\Program Files\7-Zip\7z.exe"
+    subprocess.run([seven_zip, "a", "-t7z", str(archive), str(dest)], check=True)
+    return archive
+
+
+def assemble(
+    dest: Path,
+    runtime_dir: Path,
+    models_dir: Path | None = None,
+    *,
+    backend: str = "cu130",
+    update_lock: bool = False,
+    archive: str = "none",
+    verify_sums: bool = True,
+) -> dict[str, object]:
+    """Assemble and self-audit a standalone Windows x64 portable directory."""
+    if sys.version_info[:2] != (3, 12) or not (runtime_dir / "python312.dll").is_file():
+        raise ValueError("Expected Windows CPython 3.12 x64 runtime directory")
+    dest.mkdir(parents=True, exist_ok=False)
+    runtime_dest = dest / "python"
+    _copy_tree_filtered(runtime_dir, runtime_dest)
+    site = runtime_dest / "Lib" / "site-packages"
+    _overlay_missing_packages(site)
+    packages, lock_sha = _validate_and_write_lock(dest, site, update_lock=update_lock)
+    _copy_tree_filtered(ROOT / "src" / "manga_remake", dest / "src" / "manga_remake")
+    for folder in ("models", "config", "logs"):
+        (dest / folder).mkdir()
+    shipped_models = _ship_weights(dest, models_dir) if models_dir else []
+    _copy_top_level_files(dest)
+    pkg_manifest = {
+        "schema_version": 1,
+        "product": "Manga Remake 2.0",
+        "platform": "win-x64",
+        "python_version": "3.12",
+        "backend": backend,
+        "models_included": bool(models_dir),
+        "models": shipped_models,
+        "package_count": len(packages),
+        "runtime_lock_sha256": lock_sha,
+        "built_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    (dest / "PACKAGE_MANIFEST.json").write_text(
+        json.dumps(pkg_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+    sums_sha, indexed_files = _write_checksums(dest)
+    audit = audit_release_dir(
+        dest,
+        expect_models=bool(models_dir),
+        runtime_lock_path=ROOT / "packaging" / "runtime-lock.json",
+        verify_sums=verify_sums,
+    )
+    if not audit["passed"]:
+        raise RuntimeError(f"Release audit failed: {audit['issues']}")
+    archive_path = _make_archive(dest, archive) if archive != "none" else None
+    return {
+        "dest": str(dest),
+        "backend": backend,
+        "models_included": bool(models_dir),
+        "packages": len(packages),
+        "indexed_files": indexed_files,
+        "total_bytes": audit["total_bytes"],
+        "sha256sums_sha256": sums_sha,
+        "runtime_lock_sha256": lock_sha,
+        "archive": str(archive_path) if archive_path else None,
+        "audit": audit,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    cli = argparse.ArgumentParser(description="Build a standalone Windows x64 portable Manga Remake 2.0 package.")
+    cli.add_argument("--dest", type=Path, required=True)
+    cli.add_argument("--runtime", type=Path, required=True)
+    cli.add_argument("--models", type=Path, default=None)
+    cli.add_argument("--backend", default="cu130", choices=("cu130", "cu128", "cu126", "cpu"))
+    cli.add_argument("--archive", default="none", choices=("none", "zip", "7z"))
+    cli.add_argument("--update-lock", action="store_true")
+    args = cli.parse_args(argv)
+    summary = assemble(
+        args.dest.resolve(),
+        args.runtime.resolve(),
+        args.models.resolve() if args.models else None,
+        backend=args.backend,
+        update_lock=args.update_lock,
+        archive=args.archive,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

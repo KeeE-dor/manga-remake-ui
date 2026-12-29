@@ -19,4 +19,4 @@
 | P7 | Qt 主界面与配置 | ☑ PASS | `python tools/verify.py --phase P7 --profile fast\|full` | `docs/migration/handoff/P7.md` | 57 项，Windows 三档缩放、两种模式与 CLI 像素一致，全仓 315 项通过 |
 | P7.1 | 预览身份、输入保护、断点复核和单页隔离 | ☑ PASS | `python -m tools.verify --phase P7 --profile full` | `docs/migration/handoff/P7.1.md` | 329 项测试，复验 P5、P6、P7，CLI 142 页单点故障与双模式差异检查 |
 | P8 | 编辑器、批处理与阶段复用 | ☑ PASS | `python tools/verify.py --phase P8 --profile fast\|full` | `docs/migration/handoff/P8.md` | 88 项，全 7 类竞态 + 缓存调用计数 + Windows 三档缩放/画笔/批处理/断点复用通过 |
-| P9 | 发布验收与 Rust 退役 | ☐ | `python tools/verify.py --phase P9 --profile fast\|full` | — | 待注册 |
+| P9 | 发布验收与 Rust 退役 | ☑ PASS | `python tools/verify.py --phase P9 --profile fast\|full` | `docs/migration/handoff/P9.md` | 104 项（全仓 382 通过），无模型/含模型独立包、纯净中文路径沙箱、CPU/CUDA 设备矩阵、原生 Qt E2E、Rust/Python 基准与 0 px 回滚演练通过；待负责人决定切换默认入口 |

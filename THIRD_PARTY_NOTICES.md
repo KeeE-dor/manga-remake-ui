@@ -1,63 +1,54 @@
-# Third-Party Notices
+# Third-Party Notices (Manga Remake 2.0 · Python Distribution)
 
-This document distinguishes between original code authored in this repository and third-party source code, runtimes, dependencies, and model weights.
+This document distinguishes between original code authored in this repository and third-party source code, Python runtimes, native libraries, and model weights bundled or referenced by the standalone Python 2.0 distribution.
 
 ## 1. Repository-Owned Code
 
-All original Rust, PowerShell, Batch, Python integration scripts, and documentation authored in **manga-remake-ui** are licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
+All original Python source code, packaging scripts, Windows launchers, verification tooling, and documentation authored in **Manga Remake 2.0** (`python-modular`) are licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
 
 - Copyright (c) 2026 KeeE-dor / manga-remake-ui contributors
-- Scope: `crates/manga-core`, `crates/manga-gui`, `scripts/package_release.ps1`, `scripts/koharu_layout.py`, `scripts/export_models.py`, `scripts/verify_onnx.py`, `start-rust.bat`, `docs/`, and repository assets authored specifically for this project.
+- Scope: `src/manga_remake/` (excluding `src/manga_remake/vendor_vision/`), `packaging/`, `tools/`, `tests/`, and `docs/`.
 
-The MIT License does **not** cover any third-party inference code, pretrained/fine-tuned model weights, datasets, or binary runtimes listed below.
+The MIT License does **not** cover any third-party inference code, pretrained/fine-tuned model weights, datasets, or binary runtimes listed below. Note that the legacy Rust binary (`manga-remake-ui.exe`), GPUI, and `DirectML.dll` are **retired** from the Python 2.0 runtime.
 
 ---
 
-## 2. Third-Party Vision Code & Model Weights
+## 2. Third-Party Python Runtime & Core Libraries
 
-The local model references below correspond to `scripts/vision/VERSIONS.txt` and `scripts/models.sha256`. Because public GitHub Release packages default to **excluding ~1.45 GB of third-party model weights**, users supplying or redistributing `models/` must review the license obligations for each component independently.
+Exact pinned versions for the Windows x64 portable package are recorded in `packaging/runtime-lock.json` (and copied into each distribution as `runtime-lock.json`).
 
-| Component / Model | File(s) & Approx. Size | Upstream Version / Commit | License | Local License / Notice Path | SHA-256 (`scripts/models.sha256`) | Redistribution Notes |
+| Component | License | Role in Python 2.0 Distribution | Redistribution Notes |
+|---|---|---|---|
+| **CPython 3.12 (`python-build-standalone`)** | PSF-2.0 / MIT | Embedded standalone Windows x64 interpreter (`python/`) | Include PSF license terms; no dependency on host Python/Conda. |
+| **PyQt6 / PyQt6-Qt6 / PyQt6_sip** | **GPL-3.0** (or Riverbank / Qt Commercial) | Desktop GUI workbench, editor canvas, native file dialogs | **Important copyleft notice**: redistributing bundled PyQt6 binaries is governed by GPL-3.0 unless a commercial PyQt6/Qt license is obtained. |
+| **PyTorch & TorchVision** | BSD-3-Clause (plus NVIDIA CUDA Toolkit EULA for `cu130` wheels) | Koharu RF-DETR layout detection & RoMa V2 refinement | Follow BSD-3-Clause and NVIDIA CUDA redistribution terms for GPU builds. |
+| **ONNX Runtime (`onnxruntime-gpu` / `onnxruntime`)** | MIT | Local ONNX inference (DINOv2, ResNet50, XFeat, CTD) | MIT licensed; CUDA EP uses bundled PyTorch CUDA runtime DLLs on Windows. |
+| **OpenCV (`opencv-python-headless` 4.x)** | Apache-2.0 | Deterministic homography/warp/morphology/canvas stroke ops | Pinned to a **single** OpenCV 4.x distribution (`opencv-python-headless`) to keep `warpAffine` boundary parity. |
+| **Pillow** | MIT-CMU | Image decoding/encoding and `PIL.Image.Resampling.BILINEAR` CTD scaling | Retain Pillow license notice. |
+| **NumPy / SciPy** | BSD-3-Clause | Numerical arrays, Hungarian assignment (`linear_sum_assignment`), geometry | Retain BSD-3-Clause notices. |
+| **RF-DETR / Supervision / SafeTensors / Einops / Rich** | Apache-2.0 / MIT | Koharu layout detector backbone and weight loading | Retain upstream Apache-2.0 / MIT notices. |
+| **MSVC App-Local CRT DLLs** | Microsoft Visual C++ Redistributable License | `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll`, etc. | Bundled for clean-machine execution without separate VC++ install. |
+
+---
+
+## 3. Third-Party Vision Code & Model Weights
+
+The model hashes below match `src/manga_remake/inference/models_manifest.json`. Distributions are built in two explicit variants: **without-models** (recommended for public release) and **with-models** (offline complete candidate; requires independent compliance review for every model below).
+
+| Component / Model | File(s) & Approx. Size | Upstream Version / Commit | License | Local Notice Path | SHA-256 | Redistribution Notes |
 |---|---|---|---|---|---|---|
-| **Koharu Layout HighRes** | `models/koharu.safetensors` (~178 MB) | `68077eb09401a46e548190ff2786bd405113ea8b` (fine-tuned from RF-DETR 1.7.0 / RF-DETR Seg 2XL) | Apache-2.0 | `scripts/vision/koharu/LICENSE`, `scripts/vision/koharu/NOTICE` | `03de2f77281974f5084cdd8652ace2b55dc15ac0378aed66654e62537cdda255` | Must include Apache-2.0 license and NOTICE. Trained on Manga109 images (dataset not distributed; subject to Manga109 terms). |
-| **RoMa V2** | `models/roma.pt` (~1,045 MB) | `95c9968145c8906b7b59383258e9f73b02853d89` | Code: MIT; **Weights depend on DINOv3 backbone** | `scripts/vision/roma/LICENSE` | `1557dec0d21b62366465f7ff4d5fdf228cc695d0582e196ad2b80e05230828b7` | Inference code is MIT, **but weights incorporate/depend on Meta DINOv3**. Confirm compliance with DINOv3 License before redistributing weights. |
-| **DINOv3** | `scripts/vision/dino/` | `adc254450203739c8149213a7a69d8d905b4fcfa` | **Meta DINOv3 License (custom, non-OSI)** | `scripts/vision/dino/LICENSE.md` | N/A (source code) | **Special restrictions apply**: distribution of DINO Materials or derivative works must include the full DINOv3 License text, comply with Trade Controls / export regulations, and prohibit military/warfare/nuclear/espionage/illegal-weapons end uses. Different from MIT/Apache-2.0. |
-| **XFeat** | `models/xfeat_backbone.onnx` + `models/xfeat_backbone.onnx.data` (~2.7 MB) | Verlab XFeat | Apache-2.0 | Obtain from upstream project | `86D7D549B380405F208933EFB5202E1584D9762F3A72E06E7ED81CA1436972E0` (`.onnx`) / `D4498528D37BF7C737CCE9C135F9B0340D828BAB7DC808339E50553AC8C1B7D9` (`.data`) | Apache-2.0 compliant; include Apache-2.0 license and attribution if redistributing. |
-| **Comic Text Detector (CTD)** | `models/ctd.onnx` (~90 MB) | Upstream `comic-text-detector` | GPL-3.0 (code) / verify upstream weight origin | Obtain from upstream project | `1A86ACE74961413CBD650002E7BB4DCEC4980FFA21B2F19B86933372071D718F` | Strong copyleft (GPL-3.0) considerations apply to upstream code; verify exact weight provenance and license compatibility before redistribution. |
-| **ResNet50 Matcher** | `models/matcher_resnet50.onnx` (~89.6 MB) | Exported via `scripts/export_models.py` | Verify upstream training weights & license | Obtain from upstream project | `5A3B21B18FEFFE13AB2E939C16EAE694236E9699E64046F3EA606EE017214BDB` | Verify upstream model/checkpoint license and attribution before public distribution. |
-| **DINOv2 ViT-S/14** | `models/dinov2_vits14.onnx` (~84.4 MB) | Meta DINOv2 | Apache-2.0 | Obtain from upstream project | `6266C3CD72DB6953CECDCBFEAB9422A9F783D96F1A4E296BA70FFBAC43B54A18` | Apache-2.0 compliant; include Apache-2.0 license and attribution if redistributing. |
+| **Koharu Layout HighRes** | `models/koharu.safetensors` (~178 MB) | `68077eb09401a46e548190ff2786bd405113ea8b` (RF-DETR Seg 2XL fine-tune) | Apache-2.0 | `src/manga_remake/vendor_vision/koharu/LICENSE`, `NOTICE` | `03de2f77281974f5084cdd8652ace2b55dc15ac0378aed66654e62537cdda255` | Include Apache-2.0 license and NOTICE; trained on Manga109 (dataset not bundled). |
+| **RoMa V2** | `models/roma.pt` (~1,045 MB) | `95c9968145c8906b7b59383258e9f73b02853d89` | Code: MIT; **Weights depend on DINOv3** | `src/manga_remake/vendor_vision/roma/LICENSE` | `1557dec0d21b62366465f7ff4d5fdf228cc695d0582e196ad2b80e05230828b7` | Confirm Meta DINOv3 License compliance before redistributing weights. |
+| **DINOv3** | `src/manga_remake/vendor_vision/dino/` | `adc254450203739c8149213a7a69d8d905b4fcfa` | **Meta DINOv3 License (custom, non-OSI)** | `src/manga_remake/vendor_vision/dino/LICENSE.md` | N/A (source code) | Must include full DINOv3 License text and comply with Trade Controls / prohibited end-use restrictions. |
+| **XFeat** | `models/xfeat_backbone.onnx` + `models/xfeat_backbone.onnx.data` (~2.7 MB) | Verlab XFeat | Apache-2.0 | Upstream project | `86d7d549b380405f208933efb5202e1584d9762f3a72e06e7ed81ca1436972e0` / `d4498528d37bf7c737cce9c135f9b0340d828bab7dc808339e50553ac8c1b7d9` | External data file `.onnx.data` MUST stay beside `.onnx`. |
+| **Comic Text Detector (CTD)** | `models/ctd.onnx` (~90 MB) | Upstream `comic-text-detector` | GPL-3.0 (code) / verify weight origin | Upstream project | `1a86ace74961413cbd650002e7bb4dcec4980ffa21b2f19b86933372071d718f` | Strong copyleft (GPL-3.0); user-fetched recommended for public releases. |
+| **ResNet50 Matcher** | `models/matcher_resnet50.onnx` (~89.6 MB) | Exported ResNet50 feature extractor | Verify upstream checkpoint license | Upstream project | `5a3b21b18feffe13ab2e939c16eae694236e9699e64046f3ea606ee017214bdb` | Verify upstream weights license before public redistribution. |
+| **DINOv2 ViT-S/14** | `models/dinov2_vits14.onnx` (~84.4 MB) | Meta DINOv2 | Apache-2.0 | Upstream project | `6266c3cd72db6953cecdcbfeab9422a9f783d96f1a4e296ba70ffbac43b54a18` | Apache-2.0; retain attribution and license text. |
 
 ---
 
-## 3. Major Rust Crates & Binary Runtimes
+## 4. Pre-Distribution Checklist
 
-The application links against open-source Rust crates (resolved in `Cargo.lock`) and optionally loads the DirectML runtime on Windows:
-
-| Component | Typical License | Role in This Project |
-|---|---|---|
-| **GPUI** (`gpui 0.2`) | Apache-2.0 | Hardware-accelerated desktop UI framework |
-| **ONNX Runtime** (`ort 2.0.0-rc.9`) | MIT | Local ONNX model inference bindings |
-| **DirectML Redistributable** (`DirectML.dll`) | Microsoft DirectML Redistributable License | Optional GPU acceleration backend on Windows (follow Microsoft redistribution terms when bundling `DirectML.dll`) |
-| **image** | MIT / Apache-2.0 | Image decoding, pixel buffers, and mask processing |
-| **fast_image_resize** | MIT / Apache-2.0 | SIMD-accelerated image resizing |
-| **ndarray / nalgebra** | MIT / Apache-2.0 | Tensor and linear algebra operations |
-| **rayon** | MIT / Apache-2.0 | Parallel CPU processing |
-| **serde / serde_json** | MIT / Apache-2.0 | Configuration and project serialization |
-| **thiserror / sha2 / rfd / flume / pathfinding** | MIT / Apache-2.0 | Error handling, SHA-256 verification, native file dialogs, channels, and graph matching |
-
----
-
-## 4. Pre-Distribution Model Weight Checklist
-
-Use this checklist before publishing any archive containing `models/`:
-
-| Asset | Suggested Action for Public Releases | Reason / Compliance Requirement |
-|---|---|---|
-| `koharu.safetensors` | **Check & Include Notice** | Apache-2.0 (`scripts/vision/koharu/LICENSE` + `NOTICE` required). Note Manga109 training dataset disclaimer. |
-| `dinov2_vits14.onnx` | **Check & Include Notice** | Apache-2.0; retain attribution and license text. |
-| `xfeat_backbone.onnx` + `.data` | **Check & Include Notice** | Apache-2.0; retain attribution and license text. |
-| `roma.pt` | **User-Fetched Recommended** | Code is MIT, **but weights depend on DINOv3**. Must attach `scripts/vision/dino/LICENSE.md` and satisfy Meta DINOv3 export/end-use clauses if redistributed. |
-| `scripts/vision/dino/` | **Review Carefully** | Governed by **Meta DINOv3 License** (custom non-OSI terms). Must include full `LICENSE.md` and comply with Trade Controls / prohibited end-use clauses. |
-| `ctd.onnx` | **User-Fetched Recommended** | Upstream `comic-text-detector` uses GPL-3.0; verify exact weight provenance and copyleft obligations before bundling. |
-| `matcher_resnet50.onnx` | **User-Fetched Recommended** | Verify upstream checkpoint origin and redistribution license before bundling. |
-| `DirectML.dll` | **Verify Redistribution Terms** | Subject to Microsoft DirectML Redistributable License terms. |
+- Prefer distributing the **without-models** archive (`packaging/build.py` without `--models`) for public channels; instruct users to place verified weights in `models/` (SHA-256 checked automatically on startup and before inference).
+- Review **PyQt6 GPL-3.0** and **Meta DINOv3 License** obligations before publishing any binary bundle.
+- Verify `SHA256SUMS.txt` and `PACKAGE_MANIFEST.json` before release publication.

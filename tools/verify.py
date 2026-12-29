@@ -688,6 +688,53 @@ def _run_application_phase(args, run_dir):
     return code, report
 
 
+def _run_phase_p9(args, run_dir):
+    import time
+    from tools.reference.release_checks import audit_production_sources, evaluate_p9_report, verify_release_full
+
+    start = time.monotonic()
+    report = dict(
+        phase="P9",
+        profile=args.profile,
+        python=sys.version.split()[0],
+        inputs="synthetic",
+        **_source_identity(PROJECT_ROOT),
+    )
+    try:
+        targets = (
+            "tests/test_release.py",
+            "tests/test_editor.py",
+            "tests/test_ui.py",
+            "tests/test_storage.py",
+            "tests/test_page_reliability.py",
+        )
+        tests = _run_pytest_files(targets)
+        src_audit = audit_production_sources(PROJECT_ROOT / "src")
+        report.update(
+            tests=tests,
+            source_audit=src_audit,
+            executed_test_count=tests["executed"],
+            skips="skipped" in tests.get("summary_line", ""),
+        )
+        if args.profile == "full":
+            rs_root = Path(args.rs_root)
+            if not rs_root.is_dir():
+                raise FileNotFoundError(f"rs_root missing: {rs_root}")
+            report.update(verify_release_full(PROJECT_ROOT, rs_root, run_dir))
+        else:
+            report["deferred"] = "Standalone build, clean-room, device matrix, E2E, benchmark, and rollback require full"
+        if _source_identity(PROJECT_ROOT)["source_sha256"] != report["source_sha256"]:
+            raise ValueError("Source changed during verification")
+        code, failures = evaluate_p9_report(report, profile=args.profile)
+        report["gate_failures"] = failures
+    except Exception as exc:
+        report.update(error=str(exc), failure=type(exc).__name__)
+        code = EXIT_ENV_MISSING if isinstance(exc, (FileNotFoundError, ImportError)) else EXIT_FAIL
+    report.update(exit_code=code, elapsed_s=round(time.monotonic() - start, 3))
+    _write_outputs(run_dir, report)
+    return code, report
+
+
 PHASE_HANDLERS: dict[str, Callable[[argparse.Namespace, Path], tuple[int, dict[str, Any]]]] = {
     "P0": _run_phase_p0,
     "P1": _run_phase_p1,
@@ -698,6 +745,7 @@ PHASE_HANDLERS: dict[str, Callable[[argparse.Namespace, Path], tuple[int, dict[s
     "P6": _run_application_phase,
     "P7": _run_application_phase,
     "P8": _run_application_phase,
+    "P9": _run_phase_p9,
 }
 
 
