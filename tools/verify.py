@@ -601,12 +601,34 @@ def _run_phase_p4(args, run_dir):
     return verify_engine(args, run_dir, tests, check_alignment)
 
 
+def _run_phase_p5(args, run_dir):
+    from tools.reference.engine_checks import verify_engine
+    from tools.reference.mask_checks import check_masks
+    from tools.reference.khl_capture import _git_head_sha
+    tests = ("tests/test_mask.py", "tests/test_blend.py", "tests/test_mask_ctd.py",
+             "tests/test_mask_policy.py", "tests/test_align.py",
+             "tests/test_match.py", "tests/test_pipeline.py", "tests/test_inference_policy.py")
+    if args.profile == "full" and not (args.raw_dir or args.top_dir):
+        private = PROJECT_ROOT / ".local" / "p5-samples.json"
+        if private.is_file():
+            locations = json.loads(private.read_text(encoding="utf8"))
+            args.raw_dir, args.top_dir = locations.get("raw_dir"), locations.get("top_dir")
+    code, report = verify_engine(args, run_dir, tests, check_masks)
+    report["revision"] = _git_head_sha(PROJECT_ROOT)
+    report["skips"] = "skipped" in report["tests"].get("summary_line", "")
+    if report["skips"] or not report["executed_test_count"]:
+        code = report["exit_code"] = EXIT_ENV_MISSING
+    _write_outputs(run_dir, report)
+    return code, report
+
+
 PHASE_HANDLERS: dict[str, Callable[[argparse.Namespace, Path], tuple[int, dict[str, Any]]]] = {
     "P0": _run_phase_p0,
     "P1": _run_phase_p1,
     "P2": _run_phase_p2,
     "P3": _run_phase_p3,
     "P4": _run_phase_p4,
+    "P5": _run_phase_p5,
 }
 
 

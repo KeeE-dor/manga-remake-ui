@@ -27,6 +27,7 @@ class Prepared:
     details: dict
     device: str
     failure: str | None = None
+    backup: tuple | None = None
 
 
 def _ctd(manager, rgb, cfg, token):
@@ -77,8 +78,8 @@ class AlignmentEngine:
             manifest = load_models_manifest()
             hashes = "".join(v.sha256 for k, v in manifest.items() if k.startswith(("ctd.", "xfeat_", "roma.", "koharu.")))
             model_digest = sha256(hashes.encode()).hexdigest()
-        self.spec = StageSpec("align.geometry", "1:" + model_digest, STAGE, ("base_rgb", "top_rgb"),
-                              ("align_result", "raw_layout"), device_requirement=layout.requested_device)
+        self.spec = StageSpec("align.geometry", "2:" + model_digest, STAGE, ("base_rgb", "top_rgb"),
+                              ("align_result", "raw_layout", "ctd_backup"), device_requirement=layout.requested_device)
 
     def _refine(self, base, selected, prior, native_prior, manual, ctx):
         cfg, token = ctx.config, ctx.cancel_token
@@ -112,7 +113,10 @@ class AlignmentEngine:
         if not cfg.koharu_layout:
             return _local(processed, prior, "ctd_direct")
         try:
-            return self._refine(base, selected, prior, second, manual, ctx)
+            prepared = self._refine(base, selected, prior, second, manual, ctx)
+            if not manual:
+                prepared.backup = (processed, prior)
+            return prepared
         except (EngineError, RuntimeError, FileNotFoundError) as error:
             if isinstance(error, EngineError) and error.code != ErrorCode.EXTERNAL_TOOL_FAILED:
                 raise
@@ -144,5 +148,5 @@ class AlignmentEngine:
                              warped_prior=prepared.prior, metrics=metrics, report=report)
         emit_inference_log("info", "alignment_complete", coarse=coarse.route, route=route,
                            elapsed_ms=elapsed, warning_codes=report.warning_codes)
-        return dict(align_result=result, raw_layout=prepared.raw, report=report,
+        return dict(align_result=result, raw_layout=prepared.raw, ctd_backup=prepared.backup, report=report,
                     cacheable=prepared.failure is None)

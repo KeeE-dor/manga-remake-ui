@@ -9,7 +9,7 @@ import json
 from typing import Any, Protocol
 
 from ..domain.config import ConfigV2
-from ..domain.types import AlignResult
+from ..domain.types import AlignResult, MaskResult, PageLayers
 
 
 def _stable_hash(payload: dict[str, Any]) -> str:
@@ -48,7 +48,7 @@ def align_params_fingerprint(config: ConfigV2) -> str:
             "roma_nonrigid_strength": int(a.roma_nonrigid_strength),
             "align_resample_filter": int(a.align_resample_filter),
             "top_tone_match": int(a.top_tone_match),
-            "top_sharpen": int(a.top_sharpen),
+            "fallback": config.resource.allow_cpu_fallback,
         }
     )
 
@@ -121,6 +121,10 @@ class StageCacheKey:
 def _estimate_bytes(value: Any) -> int:
     if isinstance(value, AlignResult):
         return _estimate_bytes((value.aligned_top, value.valid_mask, value.warped_prior))
+    if isinstance(value, MaskResult):
+        return _estimate_bytes((value.coverage_mask, value.text_mask, value.oob_mask))
+    if isinstance(value, PageLayers):
+        return _estimate_bytes((value.base, value.top, value.mask, value.review_text, value.flattened))
     nbytes = getattr(value, "nbytes", None)
     if isinstance(nbytes, int):
         return nbytes

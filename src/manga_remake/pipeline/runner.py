@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import time
 from typing import Any
 
@@ -57,6 +58,8 @@ def _params_hash_for_stage(stage: PipelineStage, config: ConfigV2) -> str:
         return align_params_fingerprint(config)
     if stage == PipelineStage.SEGMENT:
         return mask_params_fingerprint(config)
+    if stage == PipelineStage.ENHANCE:
+        return str(int(config.align.top_sharpen))
     return export_params_fingerprint(config)
 
 
@@ -200,8 +203,7 @@ class SerialPipelineRunner:
             )
 
         layers = state.get("layers")
-        if not isinstance(layers, PageLayers):
-            layers = None
+        layers = replace(layers, reports=tuple(reports)) if isinstance(layers, PageLayers) else None
         needs_review = any(warning_requires_review(w) for w in warnings)
         status = PageBusinessStatus.NEEDS_REVIEW if needs_review else PageBusinessStatus.COMPLETED
         return self._finish(
@@ -219,6 +221,8 @@ class SerialPipelineRunner:
         ctx: StageContext,
         upstream_keys: tuple[str, ...],
     ) -> tuple[dict[str, Any], StageReport, str]:
+        stage = graph.stages[spec.stage_id]
+        fingerprint = getattr(stage, "params_fingerprint", None)
         key = StageCacheKey(
             stage_id=spec.stage_id,
             stage_version=spec.version,
@@ -226,12 +230,12 @@ class SerialPipelineRunner:
             crop_region=page_ref.region.value,
             coord_space="base_aligned",
             model_digest=spec.stage_id,
-            params_hash=_params_hash_for_stage(spec.pipeline_stage, self.config),
+            params_hash=fingerprint(self.config) if fingerprint else _params_hash_for_stage(spec.pipeline_stage, self.config),
             upstream_keys=upstream_keys,
             device_key=spec.device_requirement,
         )
         key_digest = key.digest()
-        cached = self.cache.get(key)
+        cached = ctx.cache.get(key)
         if cached is not None:
             outputs, report = cached
             ctx.cache_hits += 1
@@ -251,7 +255,6 @@ class SerialPipelineRunner:
             return outputs, hit_report, key_digest
 
         t0 = time.perf_counter()
-        stage = graph.stages[spec.stage_id]
         raw_out = stage.run({k: state[k] for k in spec.inputs if k in state}, ctx)
         elapsed = (time.perf_counter() - t0) * 1000.0
         report = raw_out.get("report")
@@ -266,9 +269,14 @@ class SerialPipelineRunner:
                 cache_hit=False,
                 simulated=self.simulated,
             )
+        elif report.page_id is None:
+            report = replace(report, page_id=page_ref.page_id)
         filtered = {k: raw_out[k] for k in spec.outputs if k in raw_out}
         if raw_out.get("cacheable", True):
-            self.cache.put(key, (filtered, report))
+            ctx.cache.put(key, (filtered, report))
+        else:
+            # All downstream keys describe the healthy path, never a transient fallback.
+            ctx.cache = NoopCache()
         return filtered, report, key_digest
 
     @staticmethod

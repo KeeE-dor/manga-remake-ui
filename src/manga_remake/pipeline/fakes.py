@@ -20,19 +20,6 @@ from ..domain.types import (
 from .stage import PipelineGraph, StageContext, StageSpec
 
 
-def _exact_soft_alpha_blend(
-    base: np.ndarray,
-    top: np.ndarray,
-    mask: np.ndarray,
-) -> np.ndarray:
-    """Exact integer soft-alpha blend: `(base * (255 - a) + top * a + 127) // 255`."""
-    b = base.astype(np.uint32)
-    t = top.astype(np.uint32)
-    a = mask[:, :, None].astype(np.uint32)
-    out = (b * (255 - a) + t * a + 127) // 255
-    return out.astype(np.uint8)
-
-
 class FakeMatchStage:
     spec = StageSpec(
         stage_id="fake.match",
@@ -162,7 +149,8 @@ class FakeBlendStage:
         align_result: AlignResult = inputs["align_result"]
         mask_result: MaskResult = inputs["mask_result"]
         mask = mask_result.coverage_mask
-        flattened = _exact_soft_alpha_blend(base_rgb, align_result.aligned_top, mask) if mask is not None else base_rgb.copy()
+        from ..engines.blend import blend_soft_alpha
+        flattened = blend_soft_alpha(base_rgb, align_result.aligned_top, mask) if mask is not None else base_rgb.copy()
         report = StageReport(
             page_id=None,
             stage=PipelineStage.BLEND,

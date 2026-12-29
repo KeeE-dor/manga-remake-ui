@@ -12,7 +12,7 @@ from .preprocess import preprocess_ctd_1024_rgb
 def _predict(session, img_rgb):
     buf, ((h, w, rh, rw),) = preprocess_ctd_1024_rgb(img_rgb)
     seg = session.run(["seg"], {session.get_inputs()[0].name: buf})[0]
-    if seg.ndim != 4 or seg.shape[0] != 1 or seg.shape[2:] != (1024, 1024) or not np.isfinite(seg).all():
+    if seg.shape != (1, 1, 1024, 1024) or not np.isfinite(seg).all():
         raise ValueError(f"Invalid CTD probability map: {seg.shape}")
     prob = np.clip(seg[0, 0, :rh, :rw], 0.0, 1.0)
     mask = np.floor(prob * 255.0 + 0.5).astype(np.uint8)
