@@ -1,21 +1,52 @@
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
+import os
 from threading import Event
-from concurrent.futures import ThreadPoolExecutor
+from time import monotonic
 
 import numpy as np
 import pytest
 from PIL import Image
+from PyQt6.QtCore import QEvent
+from PyQt6.QtGui import QImage
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication
 
 from manga_remake.application.batch import preflight
 from manga_remake.application.flow import Flow
 from manga_remake.application.workflow import Workspace
-from manga_remake.domain.config import ConfigV2
-from manga_remake.domain.types import PageLayers, PageRef
+from manga_remake.domain.config import ConfigV2, MaskCoverageMode
+from manga_remake.domain.errors import PipelineStage
+from manga_remake.domain.types import (
+    CropRegion,
+    PageBusinessStatus,
+    PageLayers,
+    PageOutcome,
+    PageRef,
+    PairDecision,
+    StageReport,
+    VersionGuard,
+)
 from manga_remake.editor import Document
 from manga_remake.editor.saves import Saves
-from manga_remake.pipeline import CancelToken
+from manga_remake.pipeline import BoundedMemoryCache, CancelToken, PipelineGraph, SerialPipelineRunner, StageSpec
 from manga_remake.storage.files import digest, open_project
+from manga_remake.ui.cache import Thumbnails
+from manga_remake.ui.window import Window
 from tools.reference.cli_checks import fixture
+
+
+@pytest.fixture(scope="module")
+def qt_app():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    return QApplication.instance() or QApplication([])
+
+
+def _wait_window(window, timeout=8.0):
+    deadline = monotonic() + timeout
+    while window.tasks.current:
+        assert monotonic() < deadline, window.message
+        QTest.qWait(15)
 
 
 @pytest.fixture
@@ -58,19 +89,33 @@ def settle(q):
     q.poll(lambda message:None)
 
 
-def test_late_save(doc,tmp_path):
+def test_late_save(doc,tmp_path,monkeypatch):
+    started, release = Event(), Event()
+    from manga_remake.editor import saves as saves_mod
+    real_write = saves_mod.Save.write
+
+    def gated_write(self, token):
+        if self.layers.edit_version == 1:
+            started.set()
+            assert release.wait(5)
+        return real_write(self, token)
+
+    monkeypatch.setattr(saves_mod.Save, "write", gated_write)
     q = Saves(tmp_path/"recovery")
     brush(doc)
     q.submit(doc)
     q.submit(doc)
     assert len(q.pending)==1
+    assert started.wait(5)
     brush(doc,40)
+    release.set()
     settle(q)
-    assert doc.dirty and doc.saved==1
+    assert doc.dirty and doc.saved==1 and doc.version==2
     assert open_project(q.last_path)[1].mask[40,40]==0
     q.submit(doc)
     settle(q)
     assert not doc.dirty
+    assert open_project(q.last_path)[1].mask[40,40]==255
     q.pool.shutdown()
 
 
@@ -132,3 +177,263 @@ def test_edited_receipt_and_manual(tmp_path):
     assert plan()[0].status=="conflict"
     work.runner.config = replace(cfg,mask=replace(cfg.mask,manual_mode=True))
     assert preflight(work,pairs,tmp_path/"out")[0].status=="conflict"
+
+
+def test_race_slow_preview_a_superseded_by_b_preserves_b_edits(tmp_path, qt_app, monkeypatch):
+    raw, top = fixture(tmp_path)
+    for folder in (raw, top):
+        Image.new("RGB", (64, 64), (20, 40, 60)).save(folder / "002.png")
+    win = Window(tmp_path / "config" / "settings.json", tmp_path)
+    try:
+        for field, path in zip(win.paths, (raw, top, tmp_path / "out")):
+            field.setText(str(path))
+        win.match()
+        _wait_window(win)
+        page_a, page_b = win.pairs.rows[0].raw.page_id, win.pairs.rows[1].raw.page_id
+        a_started, a_release = Event(), Event()
+
+        def fake_render(pair, token):
+            img = np.asarray(Image.open(pair.raw.path))
+            mask = np.zeros(img.shape[:2], np.uint8)
+            layers = PageLayers(img, 255 - img, mask, None, img)
+            if pair.raw.page_id == page_a:
+                a_started.set()
+                a_release.wait(3)
+            return PageOutcome(pair.raw.page_id, PageBusinessStatus.COMPLETED, VersionGuard("r", 1, 0), (), layers)
+
+        monkeypatch.setattr(win.tasks.work, "render", fake_render)
+        win.table.selectRow(0)
+        win.preview()
+        assert a_started.wait(2)
+        win.table.selectRow(1)
+        win.preview()
+        a_release.set()
+        _wait_window(win)
+        assert win.identity == page_b and win.canvas.doc is not None
+        assert win.canvas.doc.raw.page_id == page_b
+        win.canvas.doc.paint((10, 10), (20, 10), 4, 255)
+        win.canvas.doc.finish()
+        snap = win.canvas.doc.mask.copy()
+        win.tick()
+        assert win.identity == page_b and win.canvas.doc.raw.page_id == page_b
+        np.testing.assert_array_equal(win.canvas.doc.mask, snap)
+    finally:
+        win.close()
+        win.tasks.pool.shutdown(wait=True)
+        win.model.pool.shutdown(wait=True)
+        win.deleteLater()
+        qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qt_app.processEvents()
+
+
+def test_race_save_failure_does_not_block_batch_queue(doc, tmp_path):
+    raw, top = fixture(tmp_path)
+    work = Workspace(ConfigV2(), tmp_path)
+    pairs, _ = work.match(raw, top, "name")
+    base_b = np.asarray(Image.open(pairs[0].raw.path))
+    layers_b = PageLayers(base_b, 255 - base_b, np.full(base_b.shape[:2], 255, np.uint8), None, 255 - base_b)
+    occupied = tmp_path / "a_occupied.mrp"
+    occupied.write_bytes(b"original-a")
+    saves = Saves(tmp_path / "recovery")
+    try:
+        brush(doc)
+        saves.submit(doc, occupied)
+        settle(saves)
+        assert saves.failed and occupied.read_bytes() == b"original-a"
+        jobs = preflight(work, pairs, tmp_path / "out", edits={pairs[0].raw.page_id: layers_b})
+        res = Flow().run(work, jobs, "fail", CancelToken(), lambda *a: None)
+        assert res["ok"] and res["summary"]["processed"] == 1
+        assert open_project(jobs[0].paths["project"])[1].mask.min() == 255
+        occupied.unlink()
+        saves.retry()
+        settle(saves)
+        assert not saves.failed and open_project(occupied)[1].mask[256, 256] == 255
+    finally:
+        saves.pool.shutdown()
+
+
+def test_race_stale_preview_failure_during_active_batch(tmp_path, qt_app):
+    raw, top = fixture(tmp_path)
+    win = Window(tmp_path / "config" / "settings.json", tmp_path)
+    try:
+        for field, path in zip(win.paths, (raw, top, tmp_path / "out")):
+            field.setText(str(path))
+        win.match()
+        _wait_window(win)
+        stale_future = Future()
+        win.tasks.stale.append(("preview", stale_future))
+        batch_started, batch_release = Event(), Event()
+
+        def fake_batch(w, t, n, u, p):
+            batch_started.set()
+            assert batch_release.wait(3)
+            return dict(ok=True, rows=[dict(status="completed", name="001")])
+
+        win.submit("export", fake_batch, win.finished)
+        assert batch_started.wait(2)
+        stale_future.set_exception(RuntimeError("stale preview boom"))
+        win.tick()
+        assert win.tasks.current is not None and win.tasks.current[0] == "export"
+        assert win.last is None
+        assert isinstance(win.task_errors.get("preview"), RuntimeError)
+        batch_release.set()
+        _wait_window(win)
+        assert win.result and win.result["ok"] is True
+        assert "export" not in win.task_errors
+    finally:
+        win.close()
+        win.tasks.pool.shutdown(wait=True)
+        win.model.pool.shutdown(wait=True)
+        win.deleteLater()
+        qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qt_app.processEvents()
+
+
+def test_race_cancel_restart_and_model_change_selective_reuse(tmp_path):
+    raw, top = fixture(tmp_path)
+    for folder in (raw, top):
+        Image.new("RGB", (64, 64), (10, 20, 30)).save(folder / "002.png")
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    model_file = models_dir / "ctd.onnx"
+    model_file.write_bytes(b"model-v1")
+    work1 = Workspace(ConfigV2(), models_dir)
+    pairs, _ = work1.match(raw, top, "name")
+    token = CancelToken()
+    done_pages = []
+
+    def fake_render_inputs(pair, cancel, inputs):
+        cancel.check_cancelled(PipelineStage.ALIGN)
+        base = inputs["base_rgb"]
+        layers = PageLayers(base, 255 - base, np.zeros(base.shape[:2], np.uint8), None, base)
+        done_pages.append(pair.raw.display_name)
+        if len(done_pages) == 1:
+            return PageOutcome(pair.raw.page_id, PageBusinessStatus.COMPLETED, VersionGuard("j", 1, 0), (), layers)
+        token.cancel()
+        cancel.check_cancelled(PipelineStage.SEGMENT)
+        raise AssertionError("unreachable")
+
+    work1.render_inputs = fake_render_inputs
+    jobs = preflight(work1, pairs, tmp_path / "out")
+    res = Flow().run(work1, jobs, "fail", token, lambda *a: None)
+    assert res["summary"]["processed"] == 1 and res["summary"]["cancelled"] == 1
+
+    work2 = Workspace(ConfigV2(), models_dir)
+    pairs2, _ = work2.match(raw, top, "name")
+    replanned_same = preflight(work2, pairs2, tmp_path / "out")
+    assert [j.status for j in replanned_same] == ["reused", "ready"]
+
+    model_file.write_bytes(b"model-v2-changed")
+    work3 = Workspace(ConfigV2(), models_dir)
+    pairs3, _ = work3.match(raw, top, "name")
+    replanned_changed = preflight(work3, pairs3, tmp_path / "out")
+    assert [j.status for j in replanned_changed] == ["conflict", "ready"]
+
+
+def test_race_conflict_batch_retry_zero_inference_and_no_overwrite_escalation(tmp_path):
+    raw, top = fixture(tmp_path)
+    out = tmp_path / "out"
+    work = Workspace(ConfigV2(), tmp_path)
+    pairs, _ = work.match(raw, top, "name")
+    render_calls = 0
+
+    def counting_render(pair, cancel, inputs):
+        nonlocal render_calls
+        render_calls += 1
+        base = inputs["base_rgb"]
+        return PageOutcome(
+            pair.raw.page_id,
+            PageBusinessStatus.COMPLETED,
+            VersionGuard("j", 1, 0),
+            (),
+            PageLayers(base, base, np.zeros(base.shape[:2], np.uint8), None, base),
+        )
+
+    work.render_inputs = counting_render
+    target = out / "remake" / "remake_output" / "001.png"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"existing-user-art")
+
+    for _ in range(2):
+        jobs = preflight(work, pairs, out, policy="fail")
+        assert jobs[0].status == "conflict"
+        result = Flow().run(work, jobs, "fail", CancelToken(), lambda *a: None)
+        assert not result["ok"] and result["summary"]["conflict"] == 1
+        assert render_calls == 0
+        assert target.read_bytes() == b"existing-user-art"
+
+
+def test_stage_cache_mode_switch_call_counts_and_recompute():
+    counts = {"align": 0, "layout": 0, "mask": 0, "blend": 0}
+
+    class CountStage:
+        def __init__(self, spec, key, fn, fp=None):
+            self.spec = spec
+            self._key = key
+            self._fn = fn
+            if fp is not None:
+                self.params_fingerprint = fp
+
+        def run(self, inputs, ctx):
+            counts[self._key] += 1
+            return self._fn(inputs, ctx)
+
+    base = np.full((16, 16, 3), 20, np.uint8)
+    top = np.full((16, 16, 3), 220, np.uint8)
+    raw = PageRef("raw", "001.png", "001", "fp_r", CropRegion.FULL)
+    matched = PageRef("top", "001.png", "001", "fp_t", CropRegion.FULL)
+    dec = PairDecision.auto(raw.page_id, matched.page_id, 0.99)
+    graph = PipelineGraph([
+        CountStage(StageSpec("align.geometry", "1", PipelineStage.ALIGN, ("base_rgb", "top_rgb"), ("aligned_top",)),
+                   "align", lambda inp, ctx: {"aligned_top": inp["top_rgb"]}),
+        CountStage(StageSpec("layout.detect", "1", PipelineStage.ALIGN, ("base_rgb", "aligned_top"), ("layout_ok",)),
+                   "layout", lambda inp, ctx: {"layout_ok": True}, fp=lambda cfg: "layout_fixed"),
+        CountStage(StageSpec("mask.coverage", "1", PipelineStage.SEGMENT, ("base_rgb", "layout_ok"), ("mask",)),
+                   "mask", lambda inp, ctx: {"mask": np.full((16, 16), 255 if ctx.config.mask.mask_coverage == MaskCoverageMode.PLAIN_BUBBLE else 128, np.uint8)}),
+        CountStage(StageSpec("blend.soft_alpha", "1", PipelineStage.BLEND, ("base_rgb", "aligned_top", "mask"), ("layers",)),
+                   "blend", lambda inp, ctx: {"layers": PageLayers(inp["base_rgb"], inp["aligned_top"], inp["mask"], None, inp["base_rgb"])}),
+    ], initial_inputs=("base_rgb", "top_rgb"))
+    runner = SerialPipelineRunner(ConfigV2(), cache=BoundedMemoryCache(max_entries=32))
+    out1 = runner.run_page(graph, raw, dec, {"base_rgb": base, "top_rgb": top}, VersionGuard("g", 1, 0), matched_ref=matched)
+    assert counts == {"align": 1, "layout": 1, "mask": 1, "blend": 1}
+    assert out1.layers.mask[0, 0] == 128
+
+    runner.config = replace(runner.config, mask=replace(runner.config.mask, mask_coverage=MaskCoverageMode.PLAIN_BUBBLE))
+    out2 = runner.run_page(graph, raw, dec, {"base_rgb": base, "top_rgb": top}, VersionGuard("g", 1, 0), matched_ref=matched)
+    assert counts == {"align": 1, "layout": 1, "mask": 2, "blend": 2}
+    assert out2.reports[0].cache_hit and out2.reports[1].cache_hit
+    assert not out2.reports[2].cache_hit and out2.layers.mask[0, 0] == 255
+
+    runner.recompute = "blend.soft_alpha"
+    runner.run_page(graph, raw, dec, {"base_rgb": base, "top_rgb": top}, VersionGuard("g", 1, 0), matched_ref=matched)
+    assert counts == {"align": 1, "layout": 1, "mask": 2, "blend": 3}
+
+    runner.recompute = "mask.coverage"
+    runner.run_page(graph, raw, dec, {"base_rgb": base, "top_rgb": top}, VersionGuard("g", 1, 0), matched_ref=matched)
+    assert counts == {"align": 1, "layout": 1, "mask": 3, "blend": 4}
+
+    runner.recompute = "align.geometry"
+    runner.run_page(graph, raw, dec, {"base_rgb": base, "top_rgb": top}, VersionGuard("g", 1, 0), matched_ref=matched)
+    assert counts == {"align": 2, "layout": 2, "mask": 4, "blend": 5}
+
+
+def test_thumbnail_cache_eviction_and_safe_clear(tmp_path, qt_app):
+    cache_dir = tmp_path / "config" / "cache"
+    recovery = tmp_path / "config" / "recovery" / "keep.mrp"
+    models = tmp_path / "models" / "keep.onnx"
+    for p in (recovery, models):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"precious-user-data")
+    thumbs = Thumbnails(cache_dir, limit=256)
+    for i in range(40):
+        page = PageRef("raw", f"{i:03d}.png", f"{i:03d}", f"fp-{i}", CropRegion.FULL)
+        img = thumbs.lookup(page, 32, lambda p, s: QImage(s, s, QImage.Format.Format_RGB888))
+        assert not img.isNull()
+    with thumbs.open() as db:
+        total_bytes = db.execute("SELECT sum(length(png)) FROM thumbnails").fetchone()[0] or 0
+        assert total_bytes <= 256
+    thumbs.clear()
+    with thumbs.open() as db:
+        assert db.execute("SELECT count(*) FROM thumbnails").fetchone()[0] == 0
+    assert recovery.read_bytes() == b"precious-user-data"
+    assert models.read_bytes() == b"precious-user-data"

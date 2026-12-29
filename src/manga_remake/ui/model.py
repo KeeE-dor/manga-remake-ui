@@ -75,12 +75,14 @@ class Tasks:
         self.pool = ThreadPoolExecutor(1, "pipeline")
         self.models = models
         self.work = self.current = None
+        self.stale = []
         self.progress = ""
 
     def submit(self, name, cfg, run, done):
         if self.current:
             if self.current[0] != "preview" or name != "preview":
                 return False
+            self.stale.append((self.current[0], self.current[1]))
             self.cancel()
         token = CancelToken()
         self.progress = f"{name}  1/1"
@@ -103,6 +105,22 @@ class Tasks:
         self.current = (name, self.pool.submit(task), token, done, monotonic())
         return True
 
+    def drain_stale(self):
+        """Release completed superseded futures without altering active task state."""
+        errors = []
+        still_running = []
+        for name, future in self.stale:
+            if not future.done():
+                still_running.append((name, future))
+                continue
+            if future.cancelled():
+                continue
+            exc = future.exception()
+            if exc is not None:
+                errors.append((name, exc))
+        self.stale = still_running
+        return errors
+
     def cancel(self):
         if self.current:
             self.current[2].cancel()
@@ -110,5 +128,6 @@ class Tasks:
 
     def close(self):
         self.cancel()
+        self.stale.clear()
         self.pool.submit(lambda: self.work.close() if self.work else None)
         self.pool.shutdown(wait=False)

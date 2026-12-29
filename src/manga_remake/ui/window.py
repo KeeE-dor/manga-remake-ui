@@ -68,6 +68,7 @@ class Window(Editor,QMainWindow):
         self.flow = Flow()
         self.pairs = Pairs()
         self.last = self.frame = self.result = None
+        self.task_errors = {}
         self.identity = self.preview_key = None
         self.inspecting = False
         self.setWindowTitle("Manga Remake   /   Studio")
@@ -372,13 +373,17 @@ class Window(Editor,QMainWindow):
         except Exception as exc:
             self.fail(exc)
 
-    def fail(self,exc):
-        log("error","desktop_error",reason=type(exc).__name__)
+    def fail(self,exc,task="ui"):
+        log("error","desktop_error",task=task,reason=type(exc).__name__)
+        self.task_errors[task] = exc
         self.last = exc
-        self.say(f"{self.state_text('failed')} · {exc}")
+        self.say(f"{self.state_text('failed')} ({task}) · {exc}")
 
     def tick(self):
         self.saves.poll(self.say)
+        for stale_name, stale_exc in self.tasks.drain_stale():
+            self.task_errors[stale_name] = stale_exc
+            log("warning","stale_task_failed",task=stale_name,reason=type(stale_exc).__name__)
         if not self.tasks.current:
             if self.queue:
                 self.start_next()
@@ -406,7 +411,7 @@ class Window(Editor,QMainWindow):
             self.say(f"{name}  ·  {elapsed:.2f} s")
             done(result)
         except Exception as exc:
-            self.fail(exc)
+            self.fail(exc,task=name)
 
     def save(self):
         self.submit("save",lambda w,t,n,u,p:self.prefs.save(w.runner.config,u),

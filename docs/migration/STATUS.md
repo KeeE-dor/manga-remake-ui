@@ -18,5 +18,5 @@
 | P6 | 工程、导出与纯 Python CLI | ☑ PASS | `python tools/verify.py --phase P6 --profile fast\|full` | `docs/migration/handoff/P6.md` | 46 项，MRP 双向、PSD 独立解析、两种模式及 142 个冲突通过 |
 | P7 | Qt 主界面与配置 | ☑ PASS | `python tools/verify.py --phase P7 --profile fast\|full` | `docs/migration/handoff/P7.md` | 57 项，Windows 三档缩放、两种模式与 CLI 像素一致，全仓 315 项通过 |
 | P7.1 | 预览身份、输入保护、断点复核和单页隔离 | ☑ PASS | `python -m tools.verify --phase P7 --profile full` | `docs/migration/handoff/P7.1.md` | 329 项测试，复验 P5、P6、P7，CLI 142 页单点故障与双模式差异检查 |
-| P8 | 编辑器、批处理与阶段复用 | ☑ PASS | `python tools/verify.py --phase P8 --profile fast\|full` | `docs/migration/handoff/P8.md` | 81 项，Windows 画笔、自动保存、两页批处理及断点复用通过 |
+| P8 | 编辑器、批处理与阶段复用 | ☑ PASS | `python tools/verify.py --phase P8 --profile fast\|full` | `docs/migration/handoff/P8.md` | 88 项，全 7 类竞态 + 缓存调用计数 + Windows 三档缩放/画笔/批处理/断点复用通过 |
 | P9 | 发布验收与 Rust 退役 | ☐ | `python tools/verify.py --phase P9 --profile fast\|full` | — | 待注册 |
