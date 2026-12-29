@@ -109,6 +109,10 @@ class _CachedSession:
 def _default_session_factory(model_path: Path, providers: list[str]) -> Any:
     import onnxruntime as ort
 
+    # Load the existing PyTorch CUDA DLLs before ORT resolves its CUDA provider.
+    import sys
+    if sys.platform == "win32" and "CUDAExecutionProvider" in providers:
+        import torch
     return ort.InferenceSession(str(model_path), providers=providers)
 
 

@@ -10,7 +10,7 @@
 | P2 | 推理服务与现有 Python 算法接入 | ☑ PASS | `python tools/verify.py --phase P2 --profile fast\|full` | `docs/migration/handoff/P2.md` | 初版 `dc24fa6`，P2.2 补强（153 项）：指纹核验 `005`/`006` + Rust 等价 CTD 4 组 `0 px`、严格子测试 `passed` 汇总、实例级 OOM/设备隔离 |
 | P2.1 | P0/P2 首轮复审修复与基线重冻 | ☑ PASS | `python tools/verify.py --phase P0\|P2 --profile full` | `docs/migration/handoff/P2.1.md` | 提交 `0785620`；Rust 匹配探针、黑边+Lanczos3+CLS、强制 CPU、统一 RoMa 生命周期、88 组灰度、缺项退出码 2 |
 | P2.2 | 二次复审全项收口（CTD 真先验与全指标门禁） | ☑ PASS | `python tools/verify.py --phase P0\|P1\|P2 --profile full` | `docs/migration/handoff/P2.2.md` | Rust 原版 CTD `global∪local(1024,192)`、`PIL.BILINEAR`（`max_mae=0.20`, `min_iou=0.9928`）、4 组完整套件、19 区段全门禁、79 项单测含全指标反向故障注入、独立非冻结 P0 全通 |
-| P3 | 匹配引擎与人工配对 | ☐ | `python tools/verify.py --phase P3 --profile fast\|full` | — | 待确认后启动 |
+| P3 | 匹配引擎与人工配对 | ☑ PASS | `python tools/verify.py --phase P3 --profile fast\|full` | `docs/migration/handoff/P3.md` | 双模型 CPU / CUDA 各 9 对，人工状态与缓存测试通过 |
 | P4 | 对齐引擎与坐标系统 | ☐ | `python tools/verify.py --phase P4 --profile fast\|full` | — | 待注册 |
 | P5 | 蒙版、图像增强与合成 | ☐ | `python tools/verify.py --phase P5 --profile fast\|full` | — | 待注册 |
 | P6 | 工程、导出与纯 Python CLI | ☐ | `python tools/verify.py --phase P6 --profile fast\|full` | — | 待注册 |

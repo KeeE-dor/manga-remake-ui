@@ -494,7 +494,7 @@ def _count_threshold_and_review_crossings(
     threshold: float,
     review_gap: float = 0.03,
 ) -> tuple[int, int]:
-    rs_arr = np.array([[0.0 if v is None else float(v) for v in row] for row in rs_matrix], dtype=np.float32)
+    rs_arr = np.asarray(rs_matrix, dtype=np.float32)
     if py_sim.size == 0 or rs_arr.size == 0 or py_sim.shape != rs_arr.shape:
         raise ValueError("empty or mismatched similarity matrices")
     if not np.isfinite(py_sim).all() or not np.isfinite(rs_arr).all():

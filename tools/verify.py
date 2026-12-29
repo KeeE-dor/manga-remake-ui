@@ -588,10 +588,17 @@ def _run_phase_p2(args: argparse.Namespace, run_dir: Path) -> tuple[int, dict[st
     return _run_p2_fast(rs_root, run_dir)
 
 
+def _run_phase_p3(args, run_dir):
+    from tools.reference.engine_checks import check_matching, verify_engine
+    tests = ("tests/test_match.py", "tests/test_migration_guards.py", "tests/test_pipeline.py")
+    return verify_engine(args, run_dir, tests, check_matching)
+
+
 PHASE_HANDLERS: dict[str, Callable[[argparse.Namespace, Path], tuple[int, dict[str, Any]]]] = {
     "P0": _run_phase_p0,
     "P1": _run_phase_p1,
     "P2": _run_phase_p2,
+    "P3": _run_phase_p3,
 }
 
 

@@ -112,7 +112,8 @@ class SerialPipelineRunner:
             params_hash=match_params_fingerprint(self.config),
             device_key="cpu",
         )
-        cached = self.cache.get(key)
+        cache_decisions = getattr(match_stage, "cache_decisions", True)
+        cached = self.cache.get(key) if cache_decisions else None
         if cached is not None:
             decisions, cached_report = cached
             return decisions, StageReport(
@@ -141,7 +142,8 @@ class SerialPipelineRunner:
             cache_hit=False,
             simulated=self.simulated,
         )
-        self.cache.put(key, (decisions, report))
+        if cache_decisions:
+            self.cache.put(key, (decisions, report))
         return decisions, report
 
     def run_page(
