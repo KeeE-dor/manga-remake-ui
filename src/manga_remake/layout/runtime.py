@@ -84,9 +84,22 @@ def _mps_available():
     return hasattr(torch.backends, 'mps') and torch.backends.mps.is_available()
 
 
-def _resolve_device():
+def _resolve_device(requested_device=None, *, allow_cpu_fallback=True):
     """推理设备选型优先级：强制 CPU 环境变量 > CUDA > MPS > CPU。"""
-    if os.environ.get('MANGA_LAYOUT_FORCE_CPU') == '1':
+    req = (requested_device or 'auto').strip().lower()
+    if req == 'cuda':
+        if torch.cuda.is_available():
+            return 'cuda'
+        if not allow_cpu_fallback:
+            raise RuntimeError('requested cuda device unavailable and cpu fallback is disabled')
+        return 'cpu'
+    if req == 'mps':
+        if _mps_available():
+            return 'mps'
+        if not allow_cpu_fallback:
+            raise RuntimeError('requested mps device unavailable and cpu fallback is disabled')
+        return 'cpu'
+    if req == 'cpu' or os.environ.get('MANGA_LAYOUT_FORCE_CPU') == '1':
         return 'cpu'
     if torch.cuda.is_available():
         return 'cuda'
@@ -180,11 +193,11 @@ def _load_koharu_weights(net, weights):
 
 class Detector:
     """RF-DETR 分割检测器封装，支持按需在 GPU/CPU 间迁移以配合 RoMa 共享显存。"""
-    def __init__(self, weights):
+    def __init__(self, weights, *, device=None, allow_cpu_fallback=True):
         t0 = time.perf_counter()
         verify_file_integrity(weights, WEIGHT_SIZE, WEIGHT_SHA)
 
-        self.device = _resolve_device()
+        self.device = _resolve_device(device, allow_cpu_fallback=allow_cpu_fallback)
         self._on_device = self.device
         cfg = RFDETRSeg2XLargeConfig(
             resolution=SIDE, positional_encoding_size=160, num_classes=4, pretrain_weights=None
@@ -264,17 +277,18 @@ def _set_roma_device(target_device):
             mod.device = dev
 
 
-def load_roma(root):
+def create_roma_instance(root, *, target_device=None, allow_cpu_fallback=True):
     """懒加载全局单例 RoMaV2；劫持 torch.hub 以完全离线地从本地仓库加载 DINOv3 与权重。"""
     global _ROMA, _ROMA_DEVICE
-    if _ROMA is None:
+    if True:
         t0 = time.perf_counter()
         from unittest.mock import patch
         vision_override = os.environ.get('MANGA_VISION_DIR', '').strip()
         lib = Path(vision_override) if vision_override else Path(__file__).resolve().parents[1] / 'vendor_vision'
         sys.path.insert(0, str(lib / 'roma/src'))
         from romav2 import RoMaV2
-        _set_roma_device(_resolve_device())
+        resolved_dev = _resolve_device(target_device, allow_cpu_fallback=allow_cpu_fallback)
+        _set_roma_device(resolved_dev)
         path = _resolve_model_path(root, 'MANGA_ROMA_WEIGHTS', 'roma.pt')
         verify_file_integrity(path, ROMA_WEIGHT_SIZE, ROMA_WEIGHT_SHA)
         hub_load = torch.hub.load
@@ -285,16 +299,26 @@ def load_roma(root):
         with patch.object(torch.hub, 'load', local_backbone), patch.object(
             torch.hub, 'load_state_dict_from_url', lambda *a, **kw: torch.load(path, map_location='cpu', weights_only=True)
         ):
-            _ROMA = RoMaV2(RoMaV2.Cfg(setting="base")).eval()
-        param = next(_ROMA.parameters(), None)
-        _ROMA_DEVICE = param.device.type if param is not None else _resolve_device()
+            roma_model = RoMaV2(RoMaV2.Cfg(setting="base")).eval()
+        param = next(roma_model.parameters(), None)
+        actual_dev = param.device.type if param is not None else resolved_dev
         free_mb, total_mb = _cuda_vram_mb()
         _log(
             'info',
             'roma_loaded',
-            device=_ROMA_DEVICE,
+            device=actual_dev,
             elapsed_ms=round((time.perf_counter() - t0) * 1000),
             vram_free_mb=free_mb,
             vram_total_mb=total_mb,
         )
+    return roma_model
+
+
+def load_roma(root):
+    """懒加载全局单例 RoMaV2；复用 create_roma_instance 保持与服务隔离实例一致。"""
+    global _ROMA, _ROMA_DEVICE
+    if _ROMA is None:
+        _ROMA = create_roma_instance(root)
+        param = next(_ROMA.parameters(), None)
+        _ROMA_DEVICE = param.device.type if param is not None else _resolve_device()
     return _ROMA

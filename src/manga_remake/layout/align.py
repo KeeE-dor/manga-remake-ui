@@ -563,10 +563,12 @@ def _resize_prior_fallback(top_prior, w, h):
     return cv2.resize(top_prior, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
-def _invoke_roma_on_device(model, base, top, root, dev):
+def _invoke_roma_on_device(model, base, top, root, dev, roma_loader=None):
     if model is None:
-        model = runtime.load_roma(root)
-    if runtime._ROMA_DEVICE != dev:
+        model = roma_loader(root) if roma_loader is not None else runtime.load_roma(root)
+    if roma_loader is not None and hasattr(model, 'to'):
+        model.to(dev)
+    elif runtime._ROMA_DEVICE != dev:
         model.to(dev)
         runtime._ROMA_DEVICE = dev
     runtime._set_roma_device(dev)
@@ -583,7 +585,7 @@ def _offload_roma_to_cpu(model):
     runtime._release_cuda()
 
 
-def _run_roma_match(base, top, root, detector, target_device, keep_both):
+def _run_roma_match(base, top, root, detector, target_device, keep_both, roma_loader=None):
     """执行 RoMa 推理并协作管理双模型显存：CUDA OOM 时永久降级并卸载 Detector；MPS 异常时回退 CPU。"""
     use_gpu = target_device in ('cuda', 'mps')
     model = None
@@ -591,7 +593,7 @@ def _run_roma_match(base, top, root, detector, target_device, keep_both):
         if hasattr(torch, 'set_float32_matmul_precision'):
             torch.set_float32_matmul_precision("highest")
         try:
-            model, pred = _invoke_roma_on_device(model, base, top, root, target_device)
+            model, pred = _invoke_roma_on_device(model, base, top, root, target_device, roma_loader=roma_loader)
         except torch.cuda.OutOfMemoryError:
             if not keep_both:
                 raise
@@ -601,7 +603,7 @@ def _run_roma_match(base, top, root, detector, target_device, keep_both):
             if detector is not None and detector.device == 'cuda':
                 detector.move_to('cpu')
             runtime._release_cuda()
-            model, pred = _invoke_roma_on_device(model, base, top, root, target_device)
+            model, pred = _invoke_roma_on_device(model, base, top, root, target_device, roma_loader=roma_loader)
         except (RuntimeError, TypeError, NotImplementedError) as _exc:
             if target_device != 'mps':
                 raise
@@ -609,7 +611,7 @@ def _run_roma_match(base, top, root, detector, target_device, keep_both):
             if detector is not None and getattr(detector, '_on_device', detector.device) == 'mps':
                 detector.move_to('cpu')
             _offload_roma_to_cpu(model)
-            model, pred = _invoke_roma_on_device(model, base, top, root, 'cpu')
+            model, pred = _invoke_roma_on_device(model, base, top, root, 'cpu', roma_loader=roma_loader)
         warp = pred['warp_AB'].float().cpu().numpy().squeeze()
         confidence = pred['overlap_AB'].float().cpu().numpy().squeeze()
         del pred
@@ -620,15 +622,15 @@ def _run_roma_match(base, top, root, detector, target_device, keep_both):
 
 
 @torch.inference_mode()
-def refine(base, top, raw, root, detector=None, options=None, return_bounds=False, top_prior=None):
+def refine(base, top, raw, root, detector=None, options=None, return_bounds=False, top_prior=None, *, device_override=None, allow_cpu_fallback=True, roma_loader=None):
     """对外配准入口：调度 Detector/RoMa 显存卸载策略，完成稠密匹配、分层几何变形与指标日志上报。"""
     t_roma = time.perf_counter()
     opts = _DEFAULT_ALIGN_OPTS if options is None else options
-    target_device = runtime._resolve_device()
+    target_device = runtime._resolve_device(device_override, allow_cpu_fallback=allow_cpu_fallback)
     keep_both = (target_device == 'cuda') and runtime._should_keep_both_on_cuda()
     if not keep_both and detector is not None and detector.device in ('cuda', 'mps'):
         detector.move_to('cpu')
-    warp, confidence, keep_both = _run_roma_match(base, top, root, detector, target_device, keep_both)
+    warp, confidence, keep_both = _run_roma_match(base, top, root, detector, target_device, keep_both, roma_loader=roma_loader)
     if warp.ndim != 3 or warp.shape[-1] != 2 or confidence.shape != warp.shape[:2]:
         raise ValueError('unexpected RoMa shape')
     roma_ms = round((time.perf_counter() - t_roma) * 1000)

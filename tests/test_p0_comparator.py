@@ -16,12 +16,15 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from tools.reference.comparator import (
     blend_soft_alpha_exact,
+    compare_against_frozen_baseline,
     compare_stage_summaries,
     decode_mrp1,
     encode_mrp1,
     run_fault_injection_calibration,
 )
 from tools.reference.khl_capture import (
+    classify_sample_identities,
+    evaluate_calibration_diffs,
     parse_khl_response_frames,
     run_grayscale_matrix_reference,
     run_synthetic_replay_determinism,
@@ -160,3 +163,106 @@ def test_khl1_response_frame_parsing_and_errors():
         parse_khl_response_frames(frame[:8], [base])
     with pytest.raises(ValueError, match="khl_payload_truncated"):
         parse_khl_response_frames(frame[:-5], [base])
+
+
+def test_calibration_diffs_fails_on_1px_error():
+    assert evaluate_calibration_diffs([1, 0, 1], error_budget_px=0)["passed"] is False
+    assert evaluate_calibration_diffs([0, 0, 0], error_budget_px=0)["passed"] is True
+    assert evaluate_calibration_diffs([], error_budget_px=0)["passed"] is False
+
+
+def _make_sample_frozen_report() -> dict:
+    row = {
+        "anon_id": "real_01",
+        "raw_objs": 3,
+        "top_objs": 2,
+        "route": "roma",
+        "mask_nonzero_px": 100,
+        "mask_sha16": "0123456789abcdef",
+        "blended_sha16": "fedcba9876543210",
+    }
+    return {
+        "models_verified": {"models": {"ctd.onnx": {"sha256": "abc"}}},
+        "checks": {
+            "grayscale_matrix": {"core_passed": 76, "boundary_results": []},
+            "synthetic_replay": {
+                "modes": {
+                    "TextOnly": {"mask_nonzero_px": 42, "max_mask_diff_px": 0},
+                    "PlainBubble": {"mask_nonzero_px": 50, "max_mask_diff_px": 0},
+                }
+            },
+        },
+        "real_dual_mode": {
+            "cold_warm_calibration": {"passed": True, "text_only_mask_diff_max_px": 0},
+            "rust_reference": {
+                "suite1_dinov2": {"decisions": [{"raw_idx": 0, "matched_idx": 0, "status": "Confirmed"}]},
+                "suite2_resnet50": {"decisions": [{"raw_idx": 0, "matched_idx": 0, "status": "Confirmed"}]},
+            },
+            "suite1_rows": [dict(row)],
+            "suite2_text_rows": [dict(row)],
+            "suite2_plain_rows": [dict(row)],
+        },
+    }
+
+
+def test_frozen_baseline_comparator_rejects_1px_and_pair_drift():
+    import copy
+
+    base = _make_sample_frozen_report()
+    assert compare_against_frozen_baseline(base, copy.deepcopy(base), max_mask_diff_px=0)["passed"] is True
+
+    px_drift = copy.deepcopy(base)
+    px_drift["real_dual_mode"]["suite1_rows"][0]["mask_nonzero_px"] = 101
+    res_px = compare_against_frozen_baseline(base, px_drift, max_mask_diff_px=0)
+    assert res_px["passed"] is False
+    assert res_px["first_diff"]["section"] == "real_dual_mode.suite1_rows"
+
+    sha_drift = copy.deepcopy(base)
+    sha_drift["real_dual_mode"]["suite2_plain_rows"][0]["mask_sha16"] = "ffffffffffffffff"
+    res_sha = compare_against_frozen_baseline(base, sha_drift, max_mask_diff_px=0)
+    assert res_sha["passed"] is False
+    assert res_sha["first_diff"]["section"] == "real_dual_mode.suite2_plain_rows"
+
+    pair_drift = copy.deepcopy(base)
+    pair_drift["real_dual_mode"]["rust_reference"]["suite2_resnet50"]["decisions"][0]["matched_idx"] = 1
+    res_pair = compare_against_frozen_baseline(base, pair_drift, max_mask_diff_px=0)
+    assert res_pair["passed"] is False
+    assert res_pair["first_diff"]["section"] == "real_dual_mode.rust_reference.suite2_resnet50"
+
+
+def test_sample_identity_rejects_ambiguous_substring_025(tmp_path: Path):
+    f1 = tmp_path / "005.jpg"
+    f2 = tmp_path / "006.jpg"
+    f3 = tmp_path / "image_0025.jpg"
+    f1.write_bytes(b"aaa")
+    f2.write_bytes(b"bbb")
+    f3.write_bytes(b"ccc")
+    res = classify_sample_identities([f1, f2, f3], source_root_id="test_root")
+    assert "005" in res["exact_stem_unverified_ids"]
+    assert "006" in res["exact_stem_unverified_ids"]
+    assert "025" in res["missing_ids"]
+    assert "025" not in res["available_ids"]
+    assert res["files"][2]["status"] == "ambiguous_filename_unverified"
+    assert res["files"][2]["target_id"] is None
+
+
+def test_p2_full_returns_exit_code_2_when_real_fixtures_missing(tmp_path: Path):
+    raw_empty = tmp_path / "raw"
+    top_empty = tmp_path / "top"
+    raw_empty.mkdir()
+    top_empty.mkdir()
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "tools/verify.py",
+            "--phase", "P2",
+            "--profile", "full",
+            "--raw-dir", str(raw_empty),
+            "--top-dir", str(top_empty),
+        ],
+        cwd=str(PROJECT_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 2

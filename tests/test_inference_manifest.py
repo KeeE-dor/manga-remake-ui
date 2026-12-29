@@ -29,6 +29,10 @@ from manga_remake.inference.manifest import (
 )
 from manga_remake.inference.onnx_service import ONNX_MODEL_SPECS
 from manga_remake.inference.preprocess import (
+    IMAGENET_MEAN,
+    IMAGENET_STD,
+    extract_dinov2_cls_embedding,
+    l2_normalize_embeddings,
     preprocess_ctd_1024_rgb,
     preprocess_imagenet_letterbox_rgb,
     preprocess_xfeat_rgb,
@@ -194,3 +198,39 @@ def test_onnx_model_specs_and_preprocessing_contracts() -> None:
     assert b_ctd.shape == (1, 3, 1024, 1024) and b_ctd.dtype == np.float32
     assert meta[0][:2] == (60, 80)
     assert meta[0][3] == 1024
+
+
+def test_imagenet_letterbox_black_pad_lanczos_half_up_and_dinov2_l2() -> None:
+    # Rectangular image guarantees top/bottom letterbox border rows are padded.
+    img = np.full((10, 20, 3), 255, dtype=np.uint8)
+    tensor = preprocess_imagenet_letterbox_rgb(img, size=224)
+    expected_fill = -IMAGENET_MEAN / IMAGENET_STD
+    np.testing.assert_allclose(tensor[0, :, 0, 0], expected_fill, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(tensor[0, :, -1, -1], expected_fill, rtol=0, atol=1e-6)
+    # Center pixel is white (255 -> 1.0 normalized).
+    expected_white = (1.0 - IMAGENET_MEAN) / IMAGENET_STD
+    np.testing.assert_allclose(tensor[0, :, 112, 112], expected_white, rtol=0, atol=1e-5)
+
+    # Half-up rounding check: 100x49 scaled to 224 => h*scale = 49 * 2.24 = 109.76 -> 110;
+    # and 100x50 scaled to 15 => 50 * 0.15 = 7.5 (banker round -> 8, half-up -> 8),
+    # 100x30 scaled to 15 => 30 * 0.15 = 4.5 (banker round -> 4, half-up -> 5!).
+    img_half = np.full((30, 100, 3), 128, dtype=np.uint8)
+    t_half = preprocess_imagenet_letterbox_rgb(img_half, size=15)
+    # nh = floor(4.5 + 0.5) = 5, y0 = (15 - 5) // 2 = 5 => rows 5..9 are filled, row 4 is pad.
+    np.testing.assert_allclose(t_half[0, :, 4, 7], expected_fill, rtol=0, atol=1e-6)
+    assert not np.allclose(t_half[0, :, 5, 7], expected_fill, atol=1e-3)
+
+    # DINOv2 CLS token extraction (384-dim) and L2 normalization.
+    hidden = np.zeros((2, 257, 384), dtype=np.float32)
+    hidden[0, 0, :] = 3.0
+    hidden[1, 0, 0] = 4.0
+    cls_emb = extract_dinov2_cls_embedding(hidden)
+    assert cls_emb.shape == (2, 384)
+    normed = l2_normalize_embeddings(cls_emb)
+    assert normed.dtype == np.float32
+    np.testing.assert_allclose(np.linalg.norm(normed.astype(np.float64), axis=1), [1.0, 1.0], atol=1e-6)
+
+    with pytest.raises(ValueError, match="zero norm"):
+        l2_normalize_embeddings(np.zeros((1, 4), dtype=np.float32))
+    with pytest.raises(ValueError, match="non-finite"):
+        l2_normalize_embeddings(np.array([[1.0, np.nan]], dtype=np.float32))

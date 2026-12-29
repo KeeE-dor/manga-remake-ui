@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from tools.reference.comparator import compare_masks
+from tools.reference.comparator import blend_soft_alpha_exact, compare_masks
 from tools.reference.khl_capture import (
     FLAG_ALIGN_OPTIONS,
     FLAG_NATIVE_TOP,
@@ -74,7 +74,7 @@ def run_function_level_replay_diff(rs_root: Path) -> dict[str, Any]:
                     {"case": f"{name}:{mode_name}", "mask_diff_px": md, "text_diff_px": td}
                 )
 
-    for idx, case in enumerate(gray_cases[:16]):
+    for idx, case in enumerate(gray_cases):
         checked += 1
         m_old, t_old = old_mask.compose(
             case.base, case.top, case.raw_objs, case.top_objs, case.prior, mask_coverage=case.mode
@@ -125,8 +125,11 @@ def run_khl1_vs_direct_diff(
     *,
     use_roma: bool = True,
     py_exe: str | None = None,
+    service: Any | None = None,
 ) -> dict[str, Any]:
     """Send identical request to legacy KHL1 worker and direct `LayoutInferenceService`."""
+    import os
+
     src_dir = str(Path(__file__).resolve().parents[2] / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
@@ -140,8 +143,11 @@ def run_khl1_vs_direct_diff(
 
     payload = _pack_khl_request(base_rgb, top_rgb, prior, options_bytes, use_roma=use_roma, top_prior=top_prior)
     worker_script = rs_root / "scripts" / "koharu_layout.py"
-    env = dict(**__import__("os").environ)
+    env = dict(**os.environ)
     env["MANGA_MODELS_DIR"] = str(models_dir)
+    env["MANGA_KOHARU_WEIGHTS"] = str(models_dir / "koharu.safetensors")
+    env["MANGA_ROMA_WEIGHTS"] = str(models_dir / "roma.pt")
+    env["PYTHONUTF8"] = "1"
     proc = subprocess.run(
         [py_exe or sys.executable, str(worker_script)],
         input=payload,
@@ -157,17 +163,25 @@ def run_khl1_vs_direct_diff(
         }
     khl_gpu, khl_raw_objs, khl_top_objs, khl_top, khl_mask, khl_text = _decode_khl_response(proc.stdout, w, h)
 
-    service = LayoutInferenceService(models_dir=models_dir)
-    direct = service.run_layout_page(
-        base_rgb,
-        top_rgb,
-        prior,
-        top_prior=top_prior,
-        flags=flags,
-        options_bytes=options_bytes,
-    )
-    service.release_all()
+    own_service = service is None
+    active_service = LayoutInferenceService(models_dir=models_dir) if own_service else service
+    try:
+        direct = active_service.run_layout_page(
+            base_rgb,
+            top_rgb,
+            prior,
+            top_prior=top_prior,
+            flags=flags,
+            options_bytes=options_bytes,
+        )
+        detector_load_count = int(active_service.detector_load_count)
+        roma_load_count = int(active_service.roma_load_count)
+    finally:
+        if own_service:
+            active_service.release_all()
 
+    blended = blend_soft_alpha_exact(base_rgb, direct.top, direct.mask)
+    changed_px = int(np.count_nonzero(np.any(blended != base_rgb, axis=2)))
     top_diff_px = int(np.count_nonzero(np.any(khl_top != direct.top, axis=2)))
     mask_diff_px = int(compare_masks(khl_mask, direct.mask)["diff_pixels"])
     text_diff_px = int(compare_masks(khl_text, direct.text)["diff_pixels"])
@@ -190,6 +204,9 @@ def run_khl1_vs_direct_diff(
         "top_diff_px": top_diff_px,
         "mask_diff_px": mask_diff_px,
         "text_diff_px": text_diff_px,
+        "changed_px": changed_px,
+        "detector_load_count": detector_load_count,
+        "roma_load_count": roma_load_count,
         "direct_route": direct.route,
         "direct_device": direct.actual_device,
     }

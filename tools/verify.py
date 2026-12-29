@@ -20,7 +20,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from tools.reference.comparator import run_fault_injection_calibration
+from tools.reference.comparator import compare_against_frozen_baseline, run_fault_injection_calibration
 from tools.reference.env_probe import collect_env_probe, probe_models
 from tools.reference.khl_capture import (
     run_grayscale_matrix_reference,
@@ -118,7 +118,19 @@ def _run_p0_fast(rs_root: Path, run_dir: Path) -> tuple[int, dict[str, Any]]:
     return exit_code, report
 
 
-def _run_p0_full(rs_root: Path, run_dir: Path, freeze_baseline: bool) -> tuple[int, dict[str, Any]]:
+def _resolve_fixture_dirs(args: argparse.Namespace, rs_root: Path) -> tuple[Path, Path]:
+    raw_dir = Path(args.raw_dir) if args.raw_dir else (rs_root / "测试图集" / "底图")
+    top_dir = Path(args.top_dir) if args.top_dir else (rs_root / "测试图集" / "顶图")
+    return raw_dir, top_dir
+
+
+def _run_p0_full(
+    rs_root: Path,
+    run_dir: Path,
+    freeze_baseline: bool,
+    raw_dir: Path,
+    top_dir: Path,
+) -> tuple[int, dict[str, Any]]:
     fast_code, report = _run_p0_fast(rs_root, run_dir)
     if fast_code != EXIT_PASS:
         return fast_code, report
@@ -134,8 +146,8 @@ def _run_p0_full(rs_root: Path, run_dir: Path, freeze_baseline: bool) -> tuple[i
     real_capture = run_real_dual_mode_capture(
         rs_root=rs_root,
         models_dir=rs_root / "models",
-        raw_dir=rs_root / "测试图集" / "底图",
-        top_dir=rs_root / "测试图集" / "顶图",
+        raw_dir=raw_dir,
+        top_dir=top_dir,
         private_out_dir=run_dir,
     )
     report["profile"] = "full"
@@ -146,10 +158,22 @@ def _run_p0_full(rs_root: Path, run_dir: Path, freeze_baseline: bool) -> tuple[i
     real_passed = bool(real_capture.get("passed"))
     ok = legacy["passed"] and real_available and real_passed
     exit_code = EXIT_PASS if ok else (EXIT_ENV_MISSING if not real_available else EXIT_FAIL)
+
+    baseline_path = PROJECT_ROOT / "docs" / "migration" / "baseline.json"
+    if not freeze_baseline and exit_code == EXIT_PASS:
+        if not baseline_path.is_file():
+            report["baseline_regression"] = {"passed": False, "reason": "baseline_missing"}
+            exit_code = EXIT_ENV_MISSING
+        else:
+            frozen = json.loads(baseline_path.read_text(encoding="utf-8"))
+            reg = compare_against_frozen_baseline(frozen, report, max_mask_diff_px=0)
+            report["baseline_regression"] = reg
+            if not reg["passed"]:
+                exit_code = EXIT_FAIL
+
     report["exit_code"] = exit_code
     _write_outputs(run_dir, report)
     if freeze_baseline and exit_code == EXIT_PASS:
-        baseline_path = PROJECT_ROOT / "docs" / "migration" / "baseline.json"
         baseline_path.parent.mkdir(parents=True, exist_ok=True)
         baseline_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return exit_code, report
@@ -162,7 +186,8 @@ def _run_phase_p0(args: argparse.Namespace, run_dir: Path) -> tuple[int, dict[st
         _write_outputs(run_dir, report)
         return EXIT_ENV_MISSING, report
     if args.profile == "full":
-        return _run_p0_full(rs_root, run_dir, freeze_baseline=args.freeze_baseline)
+        raw_dir, top_dir = _resolve_fixture_dirs(args, rs_root)
+        return _run_p0_full(rs_root, run_dir, freeze_baseline=args.freeze_baseline, raw_dir=raw_dir, top_dir=top_dir)
     return _run_p0_fast(rs_root, run_dir)
 
 
@@ -348,11 +373,70 @@ def _run_p2_full_onnx_smoke(models_dir: Path) -> dict[str, Any]:
     return {"passed": all_ok, "models": details, "diagnostics": diag}
 
 
-def _run_p2_full(rs_root: Path, run_dir: Path) -> tuple[int, dict[str, Any]]:
-    from tools.reference.khl_capture import _read_rgb_in_memory, _scan_dir_images
+def _locate_required_pair(raw_imgs: list[Path], top_imgs: list[Path], target_id: str) -> tuple[Path, Path] | None:
+    raw_match = next((p for p in raw_imgs if p.stem == target_id), None)
+    top_match = next((p for p in top_imgs if p.stem == target_id), None)
+    if raw_match is None or top_match is None:
+        return None
+    return raw_match, top_match
+
+
+def _run_p2_real_dual_prior_diff(
+    rs_root: Path,
+    models_dir: Path,
+    pairs: dict[str, tuple[Path, Path]],
+    opts_text: bytes,
+    opts_plain: bytes,
+) -> dict[str, Any]:
+    from tools.reference.khl_capture import _ctd_predict_prob, _read_rgb_in_memory
+    from tools.reference.p2_khl_diff import run_khl1_vs_direct_diff
+    from manga_remake.inference.layout_service import LayoutInferenceService
+    from manga_remake.inference.onnx_service import OnnxSessionManager
+
+    mgr = OnnxSessionManager(models_dir=models_dir, requested_device="auto", allow_cpu_fallback=True)
+    svc = LayoutInferenceService(models_dir=models_dir)
+    results: dict[str, Any] = {}
+    all_ok = True
+    try:
+        ctd_sess = mgr.get_session("ctd.onnx").session
+        for tid in ("005", "006"):
+            raw_path, top_path = pairs[tid]
+            base_rgb = _read_rgb_in_memory(raw_path)
+            top_rgb = _read_rgb_in_memory(top_path)
+            base_prior = _ctd_predict_prob(ctd_sess, base_rgb)
+            top_prior = _ctd_predict_prob(ctd_sess, top_rgb)
+            for mode_name, opts in (("TextOnly", opts_text), ("PlainBubble", opts_plain)):
+                res = run_khl1_vs_direct_diff(
+                    rs_root, models_dir, base_rgb, top_rgb, base_prior, top_prior, opts,
+                    use_roma=True, service=svc,
+                )
+                ok = (
+                    res.get("top_diff_px") == 0
+                    and res.get("mask_diff_px") == 0
+                    and res.get("text_diff_px") == 0
+                    and int(res.get("changed_px", 0)) > 0
+                )
+                all_ok = all_ok and ok
+                results[f"{tid}_{mode_name}"] = res
+        det_loads = int(svc.detector_load_count)
+        roma_loads = int(svc.roma_load_count)
+    finally:
+        svc.release_all()
+        mgr.release_all()
+    cache_ok = det_loads == 1 and roma_loads == 1
+    return {
+        "available": True,
+        "passed": all_ok and cache_ok,
+        "detector_load_count": det_loads,
+        "roma_load_count": roma_loads,
+        "cases": results,
+    }
+
+
+def _run_p2_full(rs_root: Path, run_dir: Path, raw_dir: Path, top_dir: Path) -> tuple[int, dict[str, Any]]:
+    from tools.reference.khl_capture import _scan_dir_images
     from tools.reference.p2_khl_diff import run_khl1_vs_direct_diff
     from tools.reference.synthetic_gen import build_synthetic_scenarios
-    import numpy as np
 
     fast_code, report = _run_p2_fast(rs_root, run_dir)
     if fast_code != EXIT_PASS:
@@ -376,6 +460,16 @@ def _run_p2_full(rs_root: Path, run_dir: Path) -> tuple[int, dict[str, Any]]:
         _write_outputs(run_dir, report)
         return EXIT_ENV_MISSING, report
 
+    raw_imgs = _scan_dir_images(raw_dir)
+    top_imgs = _scan_dir_images(top_dir)
+    p005 = _locate_required_pair(raw_imgs, top_imgs, "005")
+    p006 = _locate_required_pair(raw_imgs, top_imgs, "006")
+    if not raw_imgs or not top_imgs or p005 is None or p006 is None:
+        report["khl1_diff_real_in_memory"] = {"available": False, "reason": "missing_required_real_pairs_005_006"}
+        report["exit_code"] = EXIT_ENV_MISSING
+        _write_outputs(run_dir, report)
+        return EXIT_ENV_MISSING, report
+
     onnx_smoke = _run_p2_full_onnx_smoke(models_dir)
     synth = build_synthetic_scenarios()["text_shift"]
     opts_text = bytes([0, 1, 0, 0, 0, 1, 0, 0])
@@ -386,26 +480,9 @@ def _run_p2_full(rs_root: Path, run_dir: Path) -> tuple[int, dict[str, Any]]:
     diff_synth_plain = run_khl1_vs_direct_diff(
         rs_root, models_dir, synth.base, synth.top, synth.prior, None, opts_plain, use_roma=False
     )
-
-    real_diff: dict[str, Any] = {"available": False}
-    raw_imgs = _scan_dir_images(rs_root / "测试图集" / "底图")
-    top_imgs = _scan_dir_images(rs_root / "测试图集" / "顶图")
-    if raw_imgs and top_imgs:
-        base_rgb = _read_rgb_in_memory(raw_imgs[0])
-        top_rgb = _read_rgb_in_memory(top_imgs[0])
-        prior = np.zeros(base_rgb.shape[:2], dtype=np.uint8)
-        real_text = run_khl1_vs_direct_diff(
-            rs_root, models_dir, base_rgb, top_rgb, prior, None, opts_text, use_roma=True
-        )
-        real_plain = run_khl1_vs_direct_diff(
-            rs_root, models_dir, base_rgb, top_rgb, prior, None, opts_plain, use_roma=True
-        )
-        real_diff = {
-            "available": True,
-            "passed": bool(real_text.get("passed")) and bool(real_plain.get("passed")),
-            "text_only": real_text,
-            "plain_bubble": real_plain,
-        }
+    real_diff = _run_p2_real_dual_prior_diff(
+        rs_root, models_dir, {"005": p005, "006": p006}, opts_text, opts_plain
+    )
 
     report["onnx_smoke"] = onnx_smoke
     report["khl1_diff_synthetic"] = {"text_only": diff_synth_text, "plain_bubble": diff_synth_plain}
@@ -416,7 +493,7 @@ def _run_p2_full(rs_root: Path, run_dir: Path) -> tuple[int, dict[str, Any]]:
         and bool(onnx_smoke.get("passed"))
         and bool(diff_synth_text.get("passed"))
         and bool(diff_synth_plain.get("passed"))
-        and (not real_diff.get("available") or bool(real_diff.get("passed")))
+        and bool(real_diff.get("passed"))
     )
     report["exit_code"] = EXIT_PASS if ok else EXIT_FAIL
     _write_outputs(run_dir, report)
@@ -430,7 +507,8 @@ def _run_phase_p2(args: argparse.Namespace, run_dir: Path) -> tuple[int, dict[st
             report = {"phase": "P2", "profile": "full", "exit_code": EXIT_ENV_MISSING, "reason": "rs_root_missing"}
             _write_outputs(run_dir, report)
             return EXIT_ENV_MISSING, report
-        return _run_p2_full(rs_root, run_dir)
+        raw_dir, top_dir = _resolve_fixture_dirs(args, rs_root)
+        return _run_p2_full(rs_root, run_dir, raw_dir, top_dir)
     return _run_p2_fast(rs_root, run_dir)
 
 
@@ -459,6 +537,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--phase", required=True, choices=sorted(PHASE_HANDLERS.keys()))
     parser.add_argument("--profile", required=True, choices=("fast", "full"))
     parser.add_argument("--rs-root", default=str(PROJECT_ROOT.parent / "manga-remake-rs"))
+    parser.add_argument("--raw-dir", default=None)
+    parser.add_argument("--top-dir", default=None)
     parser.add_argument("--freeze-baseline", action="store_true")
     return parser
 

@@ -147,10 +147,20 @@ def run_synthetic_replay_determinism(rs_root: Path, repeats: int = 3) -> dict[st
     return {"passed": all_ok, "scenario": "text_shift", "modes": results}
 
 
+def _natural_sort_key(path: Path) -> list[tuple[int, int | str]]:
+    import re
+
+    parts = re.split(r"(\d+)", path.name.lower())
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in parts if p]
+
+
 def _scan_dir_images(folder: Path) -> list[Path]:
     if not folder.is_dir():
         return []
-    return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
+    return sorted(
+        (p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS),
+        key=_natural_sort_key,
+    )
 
 
 def _sha256_prefix(path: Path, n: int = 12) -> str:
@@ -275,7 +285,7 @@ def _run_khl_worker_once(
     py_exe: str,
     requests: list[bytes],
     base_rgbs: list[np.ndarray],
-    timeout_sec: int = 300,
+    timeout_sec: int = 600,
     return_masks: bool = False,
 ) -> dict[str, Any]:
     script = rs_root / "scripts" / "koharu_layout.py"
@@ -328,41 +338,189 @@ def _ctd_predict_prob(session: Any, img_rgb: np.ndarray) -> np.ndarray:
     return cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
-def _extract_embedding(session: Any, img_rgb: np.ndarray) -> np.ndarray:
-    resized = cv2.resize(img_rgb, (224, 224), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
-    norm = (resized - IMAGENET_MEAN) / IMAGENET_STD
-    tensor = np.transpose(norm, (2, 0, 1))[None, ...]
-    inp_name = session.get_inputs()[0].name
-    vec = np.asarray(session.run(None, {inp_name: tensor})[0], dtype=np.float32).reshape(-1)
-    denom = float(np.linalg.norm(vec))
-    return vec / denom if denom > 1e-12 else vec
+def _ctd_predict_prob_tiled(
+    session: Any,
+    img_rgb: np.ndarray,
+    tile_size: int = 1024,
+    tile_overlap: int = 128,
+) -> np.ndarray:
+    """Tiled CTD inference for Suite 1 (tiled_inference=True)."""
+    h, w = img_rgb.shape[:2]
+    if h <= tile_size and w <= tile_size:
+        return _ctd_predict_prob(session, img_rgb)
+    stride = max(1, tile_size - tile_overlap)
+    prob_sum = np.zeros((h, w), dtype=np.float32)
+    weight = np.zeros((h, w), dtype=np.float32)
+    ys = list(range(0, max(1, h - tile_size + 1), stride))
+    if ys[-1] != h - tile_size:
+        ys.append(max(0, h - tile_size))
+    xs = list(range(0, max(1, w - tile_size + 1), stride))
+    if xs[-1] != w - tile_size:
+        xs.append(max(0, w - tile_size))
+    for y0 in ys:
+        for x0 in xs:
+            tile = img_rgb[y0:y0 + tile_size, x0:x0 + tile_size]
+            tile_mask = _ctd_predict_prob(session, tile).astype(np.float32) / 255.0
+            th, tw = tile_mask.shape[:2]
+            prob_sum[y0:y0 + th, x0:x0 + tw] += tile_mask
+            weight[y0:y0 + th, x0:x0 + tw] += 1.0
+    blended = np.clip(prob_sum / np.maximum(weight, 1.0), 0.0, 1.0)
+    return np.rint(blended * 255.0).astype(np.uint8)
 
 
-def _compute_anon_pairing(
+def _sha256_file_hex(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            buf = fh.read(1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def evaluate_calibration_diffs(diffs: list[int], error_budget_px: int = 0) -> dict[str, Any]:
+    """Validate cold/warm mask diff list against strict pixel error budget."""
+    has_diffs = bool(diffs)
+    max_diff = max(diffs) if has_diffs else None
+    min_diff = min(diffs) if has_diffs else None
+    passed = has_diffs and max_diff is not None and max_diff <= error_budget_px
+    return {
+        "passed": passed,
+        "min_px": min_diff,
+        "max_px": max_diff,
+        "error_budget_px": error_budget_px,
+        "diff_count": len(diffs),
+    }
+
+
+def _build_synthetic_matcher_rgb() -> np.ndarray:
+    y, x = np.mgrid[0:100, 0:140]
+    r = ((y * 3 + x) % 256).astype(np.uint8)
+    g = ((y + x * 2) % 256).astype(np.uint8)
+    b = ((y * 5 + x * 3) % 256).astype(np.uint8)
+    return np.stack([r, g, b], axis=-1)
+
+
+def run_rust_reference_probe(
+    rs_root: Path,
     models_dir: Path,
-    model_name: str,
-    threshold: float,
+    raw_dir: Path,
+    top_dir: Path,
+    run_dir: Path,
+    *,
+    use_gpu: bool = False,
+) -> tuple[dict[str, Any], Path]:
+    """Invoke standalone read-only Rust reference probe and return (json_dict, tensor_bin_path)."""
+    del rs_root
+    py_root = Path(__file__).resolve().parents[2]
+    manifest_path = py_root / "tools" / "reference" / "rust_ref_probe" / "Cargo.toml"
+    target_dir = py_root / ".local" / "rust_ref_target"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    tensor_bin = run_dir / "rust_synthetic_tensor.bin"
+    cmd = [
+        "cargo",
+        "run",
+        "--release",
+        "--manifest-path",
+        str(manifest_path),
+        "--",
+        "--models-dir",
+        str(models_dir),
+        "--raw-dir",
+        str(raw_dir),
+        "--top-dir",
+        str(top_dir),
+        "--out-tensor-bin",
+        str(tensor_bin),
+    ]
+    if use_gpu:
+        cmd.append("--use-gpu")
+    env = dict(os.environ)
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=300)
+    if proc.returncode != 0:
+        raise RuntimeError(f"rust_ref_probe failed rc={proc.returncode}: {proc.stderr[-800:]}")
+    return json.loads(proc.stdout), tensor_bin
+
+
+def _compute_py_sim_matrix(
+    mgr: Any,
+    model_id: str,
     raw_rgbs: list[np.ndarray],
     top_rgbs: list[np.ndarray],
+    preprocess_fn: Any,
+    cls_fn: Any,
+    norm_fn: Any,
+) -> np.ndarray:
+    raw_t = preprocess_fn(raw_rgbs, size=224)
+    top_t = preprocess_fn(top_rgbs, size=224)
+    raw_out = next(iter(mgr.run_batch(model_id, raw_t).values()))
+    top_out = next(iter(mgr.run_batch(model_id, top_t).values()))
+    if model_id == "dinov2_vits14.onnx":
+        raw_out = cls_fn(raw_out)
+        top_out = cls_fn(top_out)
+    raw_emb = norm_fn(raw_out)
+    top_emb = norm_fn(top_out)
+    return raw_emb @ top_emb.T
+
+
+def _compare_sim_matrices(py_sim: np.ndarray, rs_matrix: list[list[float | None]]) -> tuple[float, bool]:
+    rs_arr = np.array([[0.0 if v is None else float(v) for v in row] for row in rs_matrix], dtype=np.float32)
+    max_diff = float(np.max(np.abs(py_sim - rs_arr))) if py_sim.size else 0.0
+    py_top1 = np.argmax(py_sim, axis=1).tolist() if py_sim.size else []
+    rs_top1 = np.argmax(rs_arr, axis=1).tolist() if rs_arr.size else []
+    return round(max_diff, 6), py_top1 == rs_top1
+
+
+def compare_python_vs_rust_matcher(
+    models_dir: Path,
+    raw_rgbs: list[np.ndarray],
+    top_rgbs: list[np.ndarray],
+    rust_probe: dict[str, Any],
+    tensor_bin_path: Path,
 ) -> dict[str, Any]:
-    ort = importlib.import_module("onnxruntime")
-    providers = list(ort.get_available_providers())
-    sess = ort.InferenceSession(str(models_dir / model_name), providers=providers)
-    raw_emb = np.stack([_extract_embedding(sess, img) for img in raw_rgbs], axis=0)
-    top_emb = np.stack([_extract_embedding(sess, img) for img in top_rgbs], axis=0)
-    sim = raw_emb @ top_emb.T
-    used_top: set[int] = set()
-    pairs: list[dict[str, Any]] = []
-    for ri in range(len(raw_rgbs)):
-        best_ti = max((ti for ti in range(len(top_rgbs)) if ti not in used_top), key=lambda t: float(sim[ri, t]))
-        score = float(sim[ri, best_ti])
-        used_top.add(best_ti)
-        pairs.append({"raw_idx": ri, "top_idx": best_ti, "score": round(score, 4), "accepted": score >= threshold})
+    """Compare Python preprocessing tensor and DINOv2/ResNet50 similarity matrices against Rust probe."""
+    src_dir = str(Path(__file__).resolve().parents[2] / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from manga_remake.inference.onnx_service import OnnxSessionManager
+    from manga_remake.inference.preprocess import (
+        extract_dinov2_cls_embedding,
+        l2_normalize_embeddings,
+        preprocess_imagenet_letterbox_rgb,
+    )
+
+    synth = _build_synthetic_matcher_rgb()
+    py_tensor = preprocess_imagenet_letterbox_rgb(synth, size=224)
+    rs_tensor = np.fromfile(tensor_bin_path, dtype="<f4").reshape(1, 3, 224, 224)
+    tensor_diff = np.abs(py_tensor - rs_tensor)
+    rs_pad = np.asarray(rust_probe["synthetic_preprocess"]["pad_top_left_rgb"], dtype=np.float32)
+    pad_exact = bool(np.allclose(py_tensor[0, :, 0, 0], rs_pad, atol=1e-5))
+
+    mgr = OnnxSessionManager(models_dir=models_dir, requested_device="auto", allow_cpu_fallback=True)
+    try:
+        py_dino = _compute_py_sim_matrix(
+            mgr, "dinov2_vits14.onnx", raw_rgbs, top_rgbs,
+            preprocess_imagenet_letterbox_rgb, extract_dinov2_cls_embedding, l2_normalize_embeddings,
+        )
+        py_r50 = _compute_py_sim_matrix(
+            mgr, "matcher_resnet50.onnx", raw_rgbs, top_rgbs,
+            preprocess_imagenet_letterbox_rgb, extract_dinov2_cls_embedding, l2_normalize_embeddings,
+        )
+    finally:
+        mgr.release_all()
+
+    dino_diff, dino_top1 = _compare_sim_matrices(py_dino, rust_probe["suite1_dinov2"]["sim_matrix"])
+    r50_diff, r50_top1 = _compare_sim_matrices(py_r50, rust_probe["suite2_resnet50"]["sim_matrix"])
     return {
-        "model": model_name,
-        "threshold": threshold,
-        "providers": list(sess.get_providers()),
-        "pairs": pairs,
+        "tensor_max_abs_diff": round(float(np.max(tensor_diff)), 6),
+        "tensor_mae": round(float(np.mean(tensor_diff)), 6),
+        "pad_exact_match": pad_exact,
+        "dinov2_sim_max_abs_diff": dino_diff,
+        "dinov2_top1_exact_match": dino_top1,
+        "resnet50_sim_max_abs_diff": r50_diff,
+        "resnet50_top1_exact_match": r50_top1,
     }
 
 
@@ -432,34 +590,108 @@ def _run_cold_warm_calibration(
             compare_masks(m_cold, m_w2)["diff_pixels"],
             compare_masks(m_w1, m_w2)["diff_pixels"],
         ]
+    eval_res = evaluate_calibration_diffs(diffs, error_budget_px=0)
     warm_ms = [lg.get("total_ms") for lg in warm["page_logs"][:2]]
     return {
-        "passed": ok,
+        "passed": bool(ok and eval_res["passed"]),
         "cold_ms": cold["elapsed_ms"],
         "warm_ms_list": warm_ms,
-        "text_only_mask_diff_min_px": min(diffs) if diffs else None,
-        "text_only_mask_diff_max_px": max(diffs) if diffs else None,
+        "text_only_mask_diff_min_px": eval_res["min_px"],
+        "text_only_mask_diff_max_px": eval_res["max_px"],
         "algorithm_replay_error_budget_px": 0,
         "cold_run": _strip_internal_masks(cold),
         "warm_run": _strip_internal_masks(warm),
     }
 
 
-def _check_target_availability(raw_files: list[Path]) -> dict[str, Any]:
-    present_ids: list[str] = []
-    missing_ids: list[str] = []
-    stems = [p.stem for p in raw_files]
-    for tid in TARGET_PAGE_IDS:
-        if any(tid in stem for stem in stems):
-            present_ids.append(tid)
+def classify_sample_identities(
+    raw_files: list[Path],
+    source_root_id: str = "default_raw",
+    verified_fingerprints: dict[tuple[str, str], str] | None = None,
+) -> dict[str, Any]:
+    """Classify sample files strictly by (source_root_id, sha256) or exact stem; reject substrings."""
+    fp_map = verified_fingerprints or {}
+    file_entries: list[dict[str, Any]] = []
+    for idx, path in enumerate(raw_files):
+        sha256 = _sha256_file_hex(path)
+        anon_id = f"real_{idx + 1:02d}"
+        stem = path.stem
+        fp_tid = fp_map.get((source_root_id, sha256))
+        if fp_tid is not None:
+            status = "verified_by_fingerprint"
+            matched_id = fp_tid
+        elif stem in TARGET_PAGE_IDS:
+            status = "exact_stem_unverified_fingerprint"
+            matched_id = stem
+        elif any(tid in stem for tid in TARGET_PAGE_IDS):
+            status = "ambiguous_filename_unverified"
+            matched_id = None
         else:
-            missing_ids.append(tid)
+            status = "unmapped"
+            matched_id = None
+        file_entries.append({
+            "anon_id": anon_id,
+            "sha256_prefix": sha256[:12],
+            "status": status,
+            "target_id": matched_id,
+        })
+
+    by_target: dict[str, str] = {}
+    for tid in TARGET_PAGE_IDS:
+        if any(e["target_id"] == tid and e["status"] == "verified_by_fingerprint" for e in file_entries):
+            by_target[tid] = "verified_by_fingerprint"
+        elif any(e["target_id"] == tid and e["status"] == "exact_stem_unverified_fingerprint" for e in file_entries):
+            by_target[tid] = "exact_stem_unverified_fingerprint"
+        else:
+            by_target[tid] = "missing"
+
     return {
         "target_ids": list(TARGET_PAGE_IDS),
-        "available_ids": present_ids,
-        "missing_ids": missing_ids,
+        "available_ids": [t for t, s in by_target.items() if s != "missing"],
+        "verified_ids": [t for t, s in by_target.items() if s == "verified_by_fingerprint"],
+        "exact_stem_unverified_ids": [t for t, s in by_target.items() if s == "exact_stem_unverified_fingerprint"],
+        "missing_ids": [t for t, s in by_target.items() if s == "missing"],
+        "target_status": by_target,
+        "files": file_entries,
         "blind_test_status": "no_independent_blind_test",
     }
+
+
+def _run_suite_worker(
+    rs_root: Path,
+    models_dir: Path,
+    interpreter: str,
+    decisions: list[dict[str, Any]],
+    base_rgbs: list[np.ndarray],
+    top_rgbs: list[np.ndarray],
+    base_priors: list[np.ndarray],
+    top_priors: list[np.ndarray],
+    opts_bytes: bytes,
+) -> tuple[list[dict[str, str]], list[np.ndarray], list[np.ndarray], dict[str, Any]]:
+    matched = [d for d in decisions if d.get("matched_idx") is not None]
+    s_anon = [{"anon_id": f"real_{d['raw_idx'] + 1:02d}"} for d in matched]
+    s_bases = [base_rgbs[d["raw_idx"]] for d in matched]
+    s_tops = [top_rgbs[d["matched_idx"]] for d in matched]
+    reqs = [
+        _pack_khl_request(
+            base_rgbs[d["raw_idx"]],
+            top_rgbs[d["matched_idx"]],
+            base_priors[d["raw_idx"]],
+            opts_bytes,
+            top_prior=top_priors[d["matched_idx"]],
+        )
+        for d in matched
+    ]
+    worker_res = _run_khl_worker_once(rs_root, models_dir, interpreter, reqs, s_bases)
+    return s_anon, s_bases, s_tops, worker_res
+
+
+def _attach_coarse_align(rows: list[dict[str, Any]], aligns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_raw = {f"real_{a['raw_idx'] + 1:02d}": a for a in aligns}
+    for row in rows:
+        if row["anon_id"] in by_raw:
+            row["rust_coarse_align"] = by_raw[row["anon_id"]]
+    return rows
 
 
 def run_real_dual_mode_capture(
@@ -471,7 +703,7 @@ def run_real_dual_mode_capture(
     py_exe: str | None = None,
     max_pages: int = 9,
 ) -> dict[str, Any]:
-    """In-memory dual-mode capture on local manga pairs; no real images are written to disk."""
+    """In-memory dual-mode capture backed by real Rust reference probe; no real images written."""
     raw_files = _scan_dir_images(raw_dir)[:max_pages]
     top_files = _scan_dir_images(top_dir)[:max_pages]
     if not raw_files or not top_files or not models_dir.is_dir():
@@ -495,39 +727,84 @@ def run_real_dual_mode_capture(
     interpreter = py_exe or sys.executable
     base_rgbs = [_read_rgb_in_memory(raw_files[i]) for i in range(pair_count)]
     top_rgbs = [_read_rgb_in_memory(top_files[i]) for i in range(pair_count)]
+    rust_probe, tensor_bin = run_rust_reference_probe(rs_root, models_dir, raw_dir, top_dir, private_out_dir)
+    rust_pages = rust_probe.get("pages", [])
+    raw_by_sha = {_sha256_file_hex(p): p for p in raw_files}
+    top_by_sha = {_sha256_file_hex(p): p for p in top_files}
+    if len(rust_pages) == pair_count and all(
+        rp["raw_sha256"] in raw_by_sha and rp["top_sha256"] in top_by_sha for rp in rust_pages
+    ):
+        raw_files = [raw_by_sha[rp["raw_sha256"]] for rp in rust_pages]
+        top_files = [top_by_sha[rp["top_sha256"]] for rp in rust_pages]
+        base_rgbs = [_read_rgb_in_memory(p) for p in raw_files]
+        top_rgbs = [_read_rgb_in_memory(p) for p in top_files]
+        anon_map = [
+            {"anon_id": rp["anon_id"], "raw_sha12": rp["raw_sha256"][:12], "top_sha12": rp["top_sha256"][:12]}
+            for rp in rust_pages
+        ]
+    py_vs_rs = compare_python_vs_rust_matcher(models_dir, base_rgbs, top_rgbs, rust_probe, tensor_bin)
+
     ort = importlib.import_module("onnxruntime")
-    ctd_sess = ort.InferenceSession(str(models_dir / "ctd.onnx"), providers=list(ort.get_available_providers()))
-    base_priors = [_ctd_predict_prob(ctd_sess, b) for b in base_rgbs]
-    top_priors = [_ctd_predict_prob(ctd_sess, t) for t in top_rgbs]
-    pair_suite1 = _compute_anon_pairing(models_dir, "dinov2_vits14.onnx", 0.70, base_rgbs, top_rgbs)
-    pair_suite2 = _compute_anon_pairing(models_dir, "matcher_resnet50.onnx", 0.75, base_rgbs, top_rgbs)
+    avail_eps = list(ort.get_available_providers())
+    ctd_eps = [ep for ep in ("CUDAExecutionProvider", "CPUExecutionProvider") if ep in avail_eps] or avail_eps
+    ctd_sess = ort.InferenceSession(str(models_dir / "ctd.onnx"), providers=ctd_eps)
+    base_priors_tiled = [_ctd_predict_prob_tiled(ctd_sess, b) for b in base_rgbs]
+    top_priors_tiled = [_ctd_predict_prob_tiled(ctd_sess, t) for t in top_rgbs]
+    base_priors_full = [_ctd_predict_prob(ctd_sess, b) for b in base_rgbs]
+    top_priors_full = [_ctd_predict_prob(ctd_sess, t) for t in top_rgbs]
+    del ctd_sess
+    import gc
+    gc.collect()
+    if "torch" in sys.modules and sys.modules["torch"].cuda.is_available():
+        sys.modules["torch"].cuda.empty_cache()
+
     opts_text = struct.pack("<BBBBBBBB", 0, 1, 0, 0, 0, 1, 0, 0)
     opts_plain = struct.pack("<BBBBBBBB", 0, 1, 0, 0, 0, 1, 1, 0)
-    reqs_text = [
-        _pack_khl_request(base_rgbs[i], top_rgbs[i], base_priors[i], opts_text, top_prior=top_priors[i])
-        for i in range(pair_count)
-    ]
-    reqs_plain = [
-        _pack_khl_request(base_rgbs[i], top_rgbs[i], base_priors[i], opts_plain, top_prior=top_priors[i])
-        for i in range(pair_count)
-    ]
-    run_text = _run_khl_worker_once(rs_root, models_dir, interpreter, reqs_text, base_rgbs)
-    run_plain = _run_khl_worker_once(rs_root, models_dir, interpreter, reqs_plain, base_rgbs)
-    calib = _run_cold_warm_calibration(
-        rs_root, models_dir, interpreter, base_rgbs[0], top_rgbs[0], base_priors[0], top_priors[0]
+
+    s1_anon, s1_bases, s1_tops, run_suite1_text = _run_suite_worker(
+        rs_root, models_dir, interpreter, rust_probe["suite1_dinov2"]["decisions"],
+        base_rgbs, top_rgbs, base_priors_tiled, top_priors_tiled, opts_text,
     )
-    all_passed = bool(run_text["passed"] and run_plain["passed"] and calib["passed"])
+    s2t_anon, s2t_bases, s2t_tops, run_suite2_text = _run_suite_worker(
+        rs_root, models_dir, interpreter, rust_probe["suite2_resnet50"]["decisions"],
+        base_rgbs, top_rgbs, base_priors_full, top_priors_full, opts_text,
+    )
+    s2p_anon, s2p_bases, s2p_tops, run_suite2_plain = _run_suite_worker(
+        rs_root, models_dir, interpreter, rust_probe["suite2_resnet50"]["decisions"],
+        base_rgbs, top_rgbs, base_priors_full, top_priors_full, opts_plain,
+    )
+    calib = _run_cold_warm_calibration(
+        rs_root, models_dir, interpreter, base_rgbs[0], top_rgbs[0], base_priors_full[0], top_priors_full[0]
+    )
+    s1_rows = _attach_coarse_align(
+        _build_page_rows(s1_anon, s1_bases, s1_tops, run_suite1_text, "TextOnly", "rust_dinov2_0.70_tiled"),
+        rust_probe["coarse_align_suite1_xfeat"],
+    )
+    s2t_rows = _attach_coarse_align(
+        _build_page_rows(s2t_anon, s2t_bases, s2t_tops, run_suite2_text, "TextOnly", "rust_resnet50_0.75_full"),
+        rust_probe["coarse_align_suite2_direct"],
+    )
+    s2p_rows = _attach_coarse_align(
+        _build_page_rows(s2p_anon, s2p_bases, s2p_tops, run_suite2_plain, "PlainBubble", "rust_resnet50_0.75_full"),
+        rust_probe["coarse_align_suite2_direct"],
+    )
+    all_passed = bool(
+        run_suite1_text["passed"]
+        and run_suite2_text["passed"]
+        and run_suite2_plain["passed"]
+        and calib["passed"]
+    )
     return {
         "available": True,
         "passed": all_passed,
         "pair_count": pair_count,
         "anon_pages": anon_map,
-        "target_availability": _check_target_availability(raw_files),
-        "pairing_suite1_dinov2": pair_suite1,
-        "pairing_suite2_resnet50": pair_suite2,
-        "suite1_rows": _build_page_rows(anon_map, base_rgbs, top_rgbs, run_text, "TextOnly", "dinov2_0.70"),
-        "suite2_text_rows": _build_page_rows(anon_map, base_rgbs, top_rgbs, run_text, "TextOnly", "resnet50_0.75"),
-        "suite2_plain_rows": _build_page_rows(anon_map, base_rgbs, top_rgbs, run_plain, "PlainBubble", "resnet50_0.75"),
+        "target_availability": classify_sample_identities(raw_files),
+        "rust_reference": rust_probe,
+        "python_vs_rust_matcher": py_vs_rs,
+        "suite1_rows": s1_rows,
+        "suite2_text_rows": s2t_rows,
+        "suite2_plain_rows": s2p_rows,
         "cold_warm_calibration": calib,
     }
 

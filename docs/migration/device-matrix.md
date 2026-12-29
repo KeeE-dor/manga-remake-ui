@@ -12,6 +12,7 @@ Recorded during Phase P2 migration verification (`verify_20261229T032357Z`). Non
   - `get_available_providers()`: `['TensorrtExecutionProvider', 'CUDAExecutionProvider', 'CPUExecutionProvider']`
   - Real `InferenceSession` active providers: `['CUDAExecutionProvider', 'CPUExecutionProvider']`
   - TensorRT probe: fails to load `onnxruntime_providers_tensorrt.dll` due to missing `nvinfer_10.dll` (`TensorrtExecutionProvider silently dropped`); `device.py` skips TensorRT and logs `tensorrt_skipped_unverified_runtime_dll`.
+  - **Windows CUDA 13 DLL preload observation (P2.1)**: `onnxruntime_providers_cuda.dll` depends on `cublasLt64_13.dll`. When `torch` (`2.13.0+cu130`) is imported in the same Python process first, `torch/lib` satisfies `cublasLt64_13.dll` and ORT initializes `CUDAExecutionProvider` normally; in a standalone process where `onnxruntime` loads without `torch` (or without CUDA 13 DLLs on `PATH`), ORT silently drops `CUDAExecutionProvider` to `CPUExecutionProvider` (or raises `EXTERNAL_TOOL_FAILED` when `allow_cpu_fallback=False`). P3/P9 packaging must bundle or register CUDA 13 shared libraries explicitly.
 
 ## Execution Provider & Hardware Status
 

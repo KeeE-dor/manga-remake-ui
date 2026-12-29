@@ -179,3 +179,119 @@ def test_layout_service_singleton_caching_and_device_separation(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "@INFER_LOG " in captured.err
+
+
+def test_layout_force_cpu_ignores_cuda_for_detector_and_roma(monkeypatch: pytest.MonkeyPatch) -> None:
+    import torch
+
+    monkeypatch.delenv("MANGA_LAYOUT_FORCE_CPU", raising=False)
+    seen_roma_devs: list[str] = []
+
+    class FakeGpuDetector:
+        device = "cuda"
+
+        def move_to(self, target: str) -> None:
+            self.device = target
+
+        def detect(self, _rgb: np.ndarray) -> list[list[object]]:
+            return [[], [], [], []]
+
+    class FakeRoma:
+        def to(self, dev: str) -> FakeRoma:
+            seen_roma_devs.append(str(dev))
+            return self
+
+        def match(self, _base: np.ndarray, _top: np.ndarray) -> dict[str, torch.Tensor]:
+            return {
+                "warp_AB": torch.zeros((4, 4, 2), dtype=torch.float32),
+                "overlap_AB": torch.ones((4, 4), dtype=torch.float32),
+            }
+
+    svc = LayoutInferenceService(
+        requested_device="cpu",
+        detector_factory=lambda _p: FakeGpuDetector(),
+        roma_loader=lambda _root: FakeRoma(),
+    )
+    base = np.full((16, 16, 3), 240, dtype=np.uint8)
+    top = np.full((16, 16, 3), 240, dtype=np.uint8)
+    prior = np.zeros((16, 16), dtype=np.uint8)
+
+    with (
+        patch.object(runtime.torch.cuda, "is_available", return_value=True),
+        patch.object(runtime, "_set_roma_device"),
+        patch.object(runtime, "_release_cuda"),
+    ):
+        res = svc.run_layout_page(base, top, prior, flags=protocol.FLAG_ROMA)
+        assert res.actual_device == "cpu"
+        assert res.gpu_flag == 0
+        assert svc.actual_device == "cpu"
+        assert seen_roma_devs and all(d == "cpu" for d in seen_roma_devs)
+
+        warp, conf = svc.predict_roma_correspondence(base, top)
+        assert warp.shape == (4, 4, 2)
+        assert conf.shape == (4, 4)
+        assert svc.actual_device == "cpu"
+        assert all(d == "cpu" for d in seen_roma_devs)
+
+
+def test_roma_lifecycle_ownership_and_service_isolation() -> None:
+    import torch
+
+    det_loads = {"n": 0}
+    roma_loads = {"n": 0}
+
+    class FakeDetector:
+        device = "cpu"
+
+        def detect(self, _rgb: np.ndarray) -> list[list[object]]:
+            return [[], [], [], []]
+
+    class FakeRoma:
+        def __init__(self, tag: int) -> None:
+            self.tag = tag
+
+        def to(self, _dev: str) -> FakeRoma:
+            return self
+
+        def match(self, _base: np.ndarray, _top: np.ndarray) -> dict[str, torch.Tensor]:
+            return {
+                "warp_AB": torch.zeros((4, 4, 2), dtype=torch.float32),
+                "overlap_AB": torch.ones((4, 4), dtype=torch.float32),
+            }
+
+    def make_det(_p: Path) -> FakeDetector:
+        det_loads["n"] += 1
+        return FakeDetector()
+
+    def make_roma(_root: Path) -> FakeRoma:
+        roma_loads["n"] += 1
+        return FakeRoma(roma_loads["n"])
+
+    base = np.full((16, 16, 3), 240, dtype=np.uint8)
+    top = np.full((16, 16, 3), 240, dtype=np.uint8)
+    prior = np.zeros((16, 16), dtype=np.uint8)
+
+    svc1 = LayoutInferenceService(requested_device="cpu", detector_factory=make_det, roma_loader=make_roma)
+    svc2 = LayoutInferenceService(requested_device="cpu", detector_factory=make_det, roma_loader=make_roma)
+
+    with patch.object(runtime, "_set_roma_device"), patch.object(runtime, "_release_cuda"):
+        svc1.run_layout_page(base, top, prior, flags=protocol.FLAG_ROMA)
+        svc1.run_layout_page(base, top, prior, flags=protocol.FLAG_ROMA)
+        assert svc1.detector_load_count == 1
+        assert svc1.roma_load_count == 1
+
+        roma2 = svc2.get_roma()
+        assert roma2 is not svc1._roma
+        svc1.release_all()
+        assert svc1._roma is None
+        assert svc2._roma is roma2
+
+
+def test_p2_function_level_replay_covers_all_88_grayscale_cases() -> None:
+    from tools.reference.p2_khl_diff import run_function_level_replay_diff
+
+    rs_root = Path(__file__).resolve().parents[2] / "manga-remake-rs"
+    report = run_function_level_replay_diff(rs_root)
+    assert report["passed"] is True
+    assert report["checked_cases"] == 110
+    assert report["mismatch_count"] == 0

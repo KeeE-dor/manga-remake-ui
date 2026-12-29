@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Sequence
 
 import numpy as np
@@ -26,28 +27,68 @@ def _as_rgb_batch(images: np.ndarray | Sequence[np.ndarray]) -> list[np.ndarray]
 def preprocess_imagenet_letterbox_rgb(
     images: np.ndarray | Sequence[np.ndarray],
     size: int = 224,
-    pad_value: int = 255,
+    pad_value: int = 0,
 ) -> np.ndarray:
-    """Letterbox RGB images to `(B, 3, size, size)` float32 normalized with ImageNet stats."""
-    import cv2
+    """Letterbox RGB images to `(B, 3, size, size)` float32 normalized with ImageNet stats.
+
+    Matches Rust `matcher.rs::preprocess_image_for_matcher`: Lanczos3 resize, half-up rounding,
+    centered placement, and ImageNet-normalized black (`pad_value=0`) background fill.
+    """
+    from PIL import Image
 
     batch = _as_rgb_batch(images)
+    fill = (float(pad_value) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
     out = np.empty((len(batch), 3, size, size), dtype=np.float32)
     for idx, rgb in enumerate(batch):
         if rgb.ndim != 3 or rgb.shape[2] != 3:
             raise ValueError(f"expected RGB HWC image, got shape={rgb.shape}")
         h, w = rgb.shape[:2]
-        scale = size / max(1, max(h, w))
-        nw = max(1, min(size, int(round(w * scale))))
-        nh = max(1, min(size, int(round(h * scale))))
-        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
-        resized = cv2.resize(rgb, (nw, nh), interpolation=interp)
-        canvas = np.full((size, size, 3), pad_value, dtype=np.uint8)
+        scale = min(size / max(1, w), size / max(1, h))
+        nw = max(1, min(size, int(math.floor(w * scale + 0.5))))
+        nh = max(1, min(size, int(math.floor(h * scale + 0.5))))
+        resized = np.asarray(
+            Image.fromarray(rgb).resize((nw, nh), resample=Image.Resampling.LANCZOS),
+            dtype=np.uint8,
+        )
+        out[idx] = fill[:, None, None]
         x0 = (size - nw) // 2
         y0 = (size - nh) // 2
-        canvas[y0:y0 + nh, x0:x0 + nw] = resized
-        norm = (canvas.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
-        out[idx] = np.transpose(norm, (2, 0, 1))
+        norm = (resized.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
+        out[idx, :, y0:y0 + nh, x0:x0 + nw] = np.transpose(norm, (2, 0, 1))
+    return out
+
+
+def extract_dinov2_cls_embedding(last_hidden_state: np.ndarray) -> np.ndarray:
+    """Extract the 0th CLS token (`[:, 0, :]`, 384-dim) from DINOv2 `last_hidden_state`."""
+    arr = np.asarray(last_hidden_state, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[1] < 1 or arr.shape[2] != 384:
+        raise ValueError(f"expected DINOv2 last_hidden_state (B, >=1, 384), got shape={arr.shape}")
+    return np.ascontiguousarray(arr[:, 0, :], dtype=np.float32)
+
+
+def l2_normalize_embeddings(vecs: np.ndarray, *, eps: float = 1e-12) -> np.ndarray:
+    """Validate finiteness and non-zero L2 norm (float64 accumulation), then normalize rows."""
+    arr = np.asarray(vecs, dtype=np.float32)
+    if arr.ndim == 1:
+        if arr.size == 0:
+            raise ValueError("embedding vector is empty")
+        if not np.isfinite(arr).all():
+            raise ValueError("embedding vector contains non-finite values")
+        norm = float(np.sqrt(np.sum(arr.astype(np.float64) ** 2, dtype=np.float64)))
+        if not math.isfinite(norm) or norm <= eps:
+            raise ValueError("embedding vector has zero norm")
+        return (arr.astype(np.float64) / norm).astype(np.float32)
+    if arr.ndim != 2 or arr.shape[1] == 0:
+        raise ValueError(f"expected non-empty 1D or 2D embeddings, got shape={arr.shape}")
+    out = np.empty_like(arr, dtype=np.float32)
+    for i in range(arr.shape[0]):
+        row = arr[i]
+        if not np.isfinite(row).all():
+            raise ValueError(f"embedding row {i} contains non-finite values")
+        norm = float(np.sqrt(np.sum(row.astype(np.float64) ** 2, dtype=np.float64)))
+        if not math.isfinite(norm) or norm <= eps:
+            raise ValueError(f"embedding row {i} has zero norm")
+        out[i] = (row.astype(np.float64) / norm).astype(np.float32)
     return out
 
 

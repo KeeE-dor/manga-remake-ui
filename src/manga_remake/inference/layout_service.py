@@ -98,6 +98,10 @@ def _align_page_top(
     w: int,
     h: int,
     top_prior: np.ndarray | None,
+    *,
+    device_override: str | None = None,
+    allow_cpu_fallback: bool = True,
+    roma_loader: Callable[[Path], Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any], int, np.ndarray | None]:
     if not run_roma:
         interp = align_mod._interp_flag(opts["resample_filter"])
@@ -119,14 +123,17 @@ def _align_page_top(
         return aligned, in_bounds, metrics, 0, warped_p
 
     t1 = time.perf_counter()
-    if top_prior is None:
-        ref_res = align_mod.refine(
-            base, top, raw, root, detector=detector, options=opts, return_bounds=True
-        )
-    else:
-        ref_res = align_mod.refine(
-            base, top, raw, root, detector=detector, options=opts, return_bounds=True, top_prior=top_prior
-        )
+    refine_kwargs: dict[str, Any] = {
+        "detector": detector,
+        "options": opts,
+        "return_bounds": True,
+        "device_override": device_override,
+        "allow_cpu_fallback": allow_cpu_fallback,
+        "roma_loader": roma_loader,
+    }
+    if top_prior is not None:
+        refine_kwargs["top_prior"] = top_prior
+    ref_res = align_mod.refine(base, top, raw, root, **refine_kwargs)
     roma_ms = round((time.perf_counter() - t1) * 1000)
     if isinstance(ref_res, tuple):
         aligned, in_bounds, metrics = ref_res[0], ref_res[1], ref_res[2]
@@ -177,15 +184,18 @@ class LayoutInferenceService:
         models_dir: Path | str | None = None,
         *,
         requested_device: str = "auto",
+        allow_cpu_fallback: bool = True,
         detector_factory: Callable[[Path], Any] | None = None,
         roma_loader: Callable[[Path], Any] | None = None,
     ) -> None:
         self._models_dir = resolve_models_dir(models_dir)
         self._requested_device = normalize_requested_device(requested_device)
+        self._allow_cpu_fallback = bool(allow_cpu_fallback)
         self._detector_factory = detector_factory
         self._roma_loader = roma_loader
         self._detector: Any | None = None
         self._roma: Any | None = None
+        self._roma_device = "cpu"
         self.detector_load_count = 0
         self.roma_load_count = 0
         self._actual_device = "cpu"
@@ -193,6 +203,10 @@ class LayoutInferenceService:
     @property
     def requested_device(self) -> str:
         return self._requested_device
+
+    @property
+    def allow_cpu_fallback(self) -> bool:
+        return self._allow_cpu_fallback
 
     @property
     def actual_device(self) -> str:
@@ -207,16 +221,43 @@ class LayoutInferenceService:
     def _root_for_layout(self) -> Path:
         return self._models_dir.parent if self._models_dir.name == "models" else self._models_dir
 
+    def _resolve_service_device(self, stage: PipelineStage) -> str:
+        from ..layout import runtime
+
+        try:
+            return str(
+                runtime._resolve_device(
+                    self._requested_device,
+                    allow_cpu_fallback=self._allow_cpu_fallback,
+                )
+            )
+        except RuntimeError as exc:
+            raise EngineError(stage, ErrorCode.EXTERNAL_TOOL_FAILED, str(exc)) from exc
+
     def get_detector(self) -> Any:
         if self._detector is not None:
             return self._detector
         weights = self._models_dir / "koharu.safetensors"
         if self._detector_factory is not None:
+            resolved_dev = self._resolve_service_device(PipelineStage.SEGMENT)
             self._detector = self._detector_factory(weights)
+            if resolved_dev == "cpu" and getattr(self._detector, "device", "cpu") != "cpu":
+                if hasattr(self._detector, "move_to"):
+                    self._detector.move_to("cpu")
+                self._detector.device = "cpu"
         else:
             from ..layout import runtime
 
-            self._detector = runtime.Detector(weights)
+            try:
+                self._detector = runtime.Detector(
+                    weights,
+                    device=self._requested_device,
+                    allow_cpu_fallback=self._allow_cpu_fallback,
+                )
+            except RuntimeError as exc:
+                raise EngineError(
+                    PipelineStage.SEGMENT, ErrorCode.EXTERNAL_TOOL_FAILED, str(exc)
+                ) from exc
         self.detector_load_count += 1
         self._actual_device = str(getattr(self._detector, "device", "cpu"))
         return self._detector
@@ -226,24 +267,40 @@ class LayoutInferenceService:
             return self._roma
         root = self._root_for_layout()
         if self._roma_loader is not None:
+            resolved_dev = self._resolve_service_device(PipelineStage.ALIGN)
             self._roma = self._roma_loader(root)
+            self._roma_device = resolved_dev
         else:
             from ..layout import runtime
 
-            self._roma = runtime.load_roma(root)
+            try:
+                self._roma = runtime.create_roma_instance(
+                    root,
+                    target_device=self._requested_device,
+                    allow_cpu_fallback=self._allow_cpu_fallback,
+                )
+            except RuntimeError as exc:
+                raise EngineError(
+                    PipelineStage.ALIGN, ErrorCode.EXTERNAL_TOOL_FAILED, str(exc)
+                ) from exc
+            param = next(self._roma.parameters(), None) if hasattr(self._roma, "parameters") else None
+            self._roma_device = (
+                param.device.type
+                if param is not None
+                else self._resolve_service_device(PipelineStage.ALIGN)
+            )
         self.roma_load_count += 1
         return self._roma
 
     def unload(self) -> None:
         self._detector = None
         self._roma = None
+        self._roma_device = "cpu"
 
     def release_all(self) -> None:
         self.unload()
         from ..layout import runtime
 
-        runtime._ROMA = None
-        runtime._ROMA_DEVICE = "cpu"
         if hasattr(runtime, "_release_cuda"):
             runtime._release_cuda()
 
@@ -274,15 +331,22 @@ class LayoutInferenceService:
         """Run RoMa correspondence and strictly validate `(H, W, 2)` warp & `(H, W)` confidence."""
         if cancel_token is not None:
             cancel_token.check_cancelled(PipelineStage.ALIGN)
-        from ..layout import align, runtime
+        from ..layout import align
 
-        model = self.get_roma()
-        dev = runtime._resolve_device()
-        _, pred = align._invoke_roma_on_device(model, base_rgb, top_rgb, self._root_for_layout(), dev)
+        dev = self._resolve_service_device(PipelineStage.ALIGN)
+        _, pred = align._invoke_roma_on_device(
+            None,
+            base_rgb,
+            top_rgb,
+            self._root_for_layout(),
+            dev,
+            roma_loader=lambda _root: self.get_roma(),
+        )
         warp = pred["warp_AB"].float().cpu().numpy().squeeze()
         confidence = pred["overlap_AB"].float().cpu().numpy().squeeze()
         del pred
         _validate_roma_outputs(warp, confidence)
+        self._roma_device = str(dev)
         self._actual_device = str(dev)
         if cancel_token is not None:
             cancel_token.check_cancelled(PipelineStage.ALIGN)
@@ -329,6 +393,9 @@ class LayoutInferenceService:
         aligned, in_bounds, metrics, roma_ms, warped_top_prior = _align_page_top(
             align, opts, base, top_in, raw, self._root_for_layout(),
             detector, run_roma, w, h, top_prior_copy,
+            device_override=self._requested_device,
+            allow_cpu_fallback=self._allow_cpu_fallback,
+            roma_loader=lambda _root: self.get_roma(),
         )
         if cancel_token is not None:
             cancel_token.check_cancelled(PipelineStage.SEGMENT)
@@ -361,7 +428,13 @@ class LayoutInferenceService:
         )
         runtime._trim_cuda_cache(detector)
         elapsed_ms = round((time.perf_counter() - t_page) * 1000)
-        actual_dev = str(getattr(detector, "device", "cpu"))
+        actual_dev = (
+            "cpu"
+            if self._requested_device == "cpu"
+            else str(getattr(detector, "device", "cpu"))
+        )
+        if runtime._resolve_device(self._requested_device, allow_cpu_fallback=self._allow_cpu_fallback) == "cpu":
+            actual_dev = "cpu"
         self._actual_device = actual_dev
         log_metrics: dict[str, Any] = {
             **metrics,

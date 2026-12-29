@@ -13,6 +13,7 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+tools/reference/rust_ref_probe/target/
 
 # Generated images, project files, and model weights
 *.png

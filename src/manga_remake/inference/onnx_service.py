@@ -250,11 +250,23 @@ class OnnxSessionManager:
             else _default_available_providers()
         )
         providers, expected_device, warnings = select_ort_providers(req_dev, avail)
+        if req_dev in ("cuda", "mps") and not self._allow_cpu_fallback and expected_device == "cpu":
+            raise EngineError(
+                spec.stage,
+                ErrorCode.EXTERNAL_TOOL_FAILED,
+                f"{spec.model_id}: requested {req_dev} provider unavailable and cpu fallback is disabled (available={avail})",
+            )
         try:
             session = self._session_factory(model_path, providers)
             active = _extract_active_providers(session, providers)
             actual = _device_from_providers(active)
             if expected_device != "cpu" and actual == "cpu":
+                if not self._allow_cpu_fallback:
+                    raise EngineError(
+                        spec.stage,
+                        ErrorCode.EXTERNAL_TOOL_FAILED,
+                        f"{spec.model_id}: requested {expected_device} provider silently fell back to cpu (active={active})",
+                    )
                 warnings.append("gpu_provider_fallback_cpu")
                 emit_inference_log(
                     "warn",
@@ -264,6 +276,8 @@ class OnnxSessionManager:
                     active=active,
                 )
             return session, actual, active, warnings
+        except EngineError:
+            raise
         except Exception as exc:
             if not self._allow_cpu_fallback or providers == ["CPUExecutionProvider"]:
                 raise EngineError(

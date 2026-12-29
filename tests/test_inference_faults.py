@@ -224,3 +224,41 @@ def test_fault_6_cancel_then_continue_next_page_without_state_leak() -> None:
     res_next = svc.run_layout_page(base, top, prior_clean, cancel_token=CancelToken())
     assert int(res_next.mask.sum()) == 0
     assert res_next.actual_device == "cpu"
+
+
+def test_onnx_disallow_cpu_fallback_rejects_missing_or_silent_drop(tmp_path: Path) -> None:
+    manifest = _make_manifest_with_file(tmp_path, "matcher_resnet50.onnx", b"valid-bytes")
+
+    # (a) GPU provider not available at all.
+    mgr_missing = OnnxSessionManager(
+        models_dir=tmp_path,
+        manifest=manifest,
+        requested_device="cuda",
+        allow_cpu_fallback=False,
+        available_providers=["CPUExecutionProvider"],
+        session_factory=lambda _p, _prov: _FakeOrtSession(
+            ["CPUExecutionProvider"],
+            ["embedding"],
+            lambda _n, f: [np.zeros((f["input"].shape[0], 2048), dtype=np.float32)],
+        ),
+    )
+    with pytest.raises(EngineError) as exc_a:
+        mgr_missing.get_session("matcher_resnet50.onnx")
+    assert exc_a.value.code == ErrorCode.EXTERNAL_TOOL_FAILED
+
+    # (b) CUDA provider offered, but ORT silently returns CPUExecutionProvider.
+    mgr_silent = OnnxSessionManager(
+        models_dir=tmp_path,
+        manifest=manifest,
+        requested_device="cuda",
+        allow_cpu_fallback=False,
+        available_providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        session_factory=lambda _p, _prov: _FakeOrtSession(
+            ["CPUExecutionProvider"],
+            ["embedding"],
+            lambda _n, f: [np.zeros((f["input"].shape[0], 2048), dtype=np.float32)],
+        ),
+    )
+    with pytest.raises(EngineError) as exc_b:
+        mgr_silent.get_session("matcher_resnet50.onnx")
+    assert exc_b.value.code == ErrorCode.EXTERNAL_TOOL_FAILED
