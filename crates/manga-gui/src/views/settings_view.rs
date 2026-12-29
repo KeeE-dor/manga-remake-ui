@@ -24,7 +24,7 @@ pub fn render_settings_view(
 ) -> AnyElement {
     let tabs = [
         (SettingsSection::Models, "常规"),
-        (SettingsSection::AlignSegment, "直覆与对齐"),
+        (SettingsSection::AlignSegment, "重嵌"),
         (SettingsSection::ExportRename, "导出与命名"),
         (SettingsSection::Shortcuts, "快捷键"),
     ];
@@ -461,14 +461,14 @@ fn render_koharu_align_section(
         .flex()
         .flex_col()
         .gap(px(20.0))
-        .child(render_match_coarse_align_group(
+        .child(render_image_preprocess_group(
             state,
             pal,
             anim,
             entity.clone(),
         ))
-        .child(render_roma_align_group(state, pal, anim, entity.clone()))
-        .child(render_top_enhance_group(state, pal, anim, entity))
+        .child(render_match_group(state, pal, anim, entity.clone()))
+        .child(render_align_group(state, pal, anim, entity))
         .into_any_element()
 }
 
@@ -505,104 +505,7 @@ fn matcher_model_options(current: MatcherModel) -> Vec<SelectOption> {
     ]
 }
 
-fn render_match_coarse_align_group(
-    state: &AppState,
-    pal: &ThemePalette,
-    anim: &UiAnimations,
-    entity: Entity<MangaRemakeApp>,
-) -> AnyElement {
-    let cfg = &state.config;
-    let matcher_label = match cfg.matcher_model {
-        MatcherModel::ResNet50 => "ResNet50",
-        MatcherModel::Dinov2 => "DINOv2",
-    };
-    let ent_dec = entity.clone();
-    let ent_inc = entity.clone();
-
-    setting_group(
-        pal,
-        "匹配与粗对齐",
-        vec![
-            setting_select_row(
-                state, pal, anim, "matcher_model", "匹配模型",
-                "ResNet50 较快（默认）；DINOv2 更耐裁边、水印和画质差异",
-                matcher_label, true, entity.clone(), matcher_model_options(cfg.matcher_model),
-            ),
-            setting_select_row(
-                state, pal, anim, "align_mode", "预对齐模式",
-                "有白边差异或歪斜选 XFeat 透视；局部形变选 XFeat TPS；裁切一致选 Resize",
-                enum_label(cfg.align_mode, &ALIGN_MODE_OPTIONS), true, entity.clone(),
-                enum_select_options("align_mode", cfg.align_mode, &ALIGN_MODE_OPTIONS, |t, v| {
-                    t.state.config.align_mode = v;
-                }),
-            ),
-            setting_row(
-                state, pal, anim, "align_review_mae", "对齐复核 MAE 阈值",
-                "误差超过此值会标记复核，严重错位时保留底图", true, entity.clone(),
-                stepper_control(
-                    pal,
-                    format!("{:.1}", cfg.align_review_mae_threshold),
-                    move |cx| {
-                        ent_dec.update(cx, |this, cx| {
-                            this.state.config.align_review_mae_threshold =
-                                (this.state.config.align_review_mae_threshold - 2.0).clamp(6.0, 60.0);
-                            tracing::info!(
-                                option = "align_review_mae_threshold",
-                                value = this.state.config.align_review_mae_threshold,
-                                "setting_align_option_changed"
-                            );
-                            this.save_config();
-                            cx.notify();
-                        });
-                    },
-                    move |cx| {
-                        ent_inc.update(cx, |this, cx| {
-                            this.state.config.align_review_mae_threshold =
-                                (this.state.config.align_review_mae_threshold + 2.0).clamp(6.0, 60.0);
-                            tracing::info!(
-                                option = "align_review_mae_threshold",
-                                value = this.state.config.align_review_mae_threshold,
-                                "setting_align_option_changed"
-                            );
-                            this.save_config();
-                            cx.notify();
-                        });
-                    },
-                ),
-            ),
-            setting_toggle_row(
-                state, pal, anim, "manual_mode", "手动模式",
-                "开启这个模式程序只做对齐不做自动蒙版",
-                cfg.manual_mode, true, entity.clone(),
-                |this| {
-                    this.state.config.manual_mode = !this.state.config.manual_mode;
-                    tracing::info!(
-                        manual_mode = this.state.config.manual_mode,
-                        "setting_manual_mode_changed"
-                    );
-                },
-            ),
-            setting_select_row(
-                state, pal, anim, "mask_coverage", "气泡蒙版策略",
-                "仅覆盖文字（推荐）：只盖变化字迹与紧贴边缘，最护画不带入纸面噪点；纯白气泡整框：对 AI 识别到的正规纯白气泡整框填充，可隐藏纸色差",
-                enum_label(cfg.mask_coverage, &MASK_COVERAGE_OPTIONS), true, entity.clone(),
-                enum_select_options("mask_coverage", cfg.mask_coverage, &MASK_COVERAGE_OPTIONS, |t, v| {
-                    t.state.config.mask_coverage = v;
-                }),
-            ),
-            setting_select_row(
-                state, pal, anim, "mask_expand", "蒙版外扩范围",
-                "控制自动文本/气泡蒙版边缘外扩幅度；低清糊边建议选宽松",
-                enum_label(cfg.mask_expand, &MASK_EXPAND_OPTIONS), false, entity,
-                enum_select_options("mask_expand", cfg.mask_expand, &MASK_EXPAND_OPTIONS, |t, v| {
-                    t.state.config.mask_expand = v;
-                }),
-            ),
-        ],
-    )
-}
-
-fn render_roma_align_group(
+fn render_image_preprocess_group(
     state: &AppState,
     pal: &ThemePalette,
     anim: &UiAnimations,
@@ -611,39 +514,23 @@ fn render_roma_align_group(
     let cfg = &state.config;
     setting_group(
         pal,
-        "RoMa 精细对齐",
+        "图像预处理",
         vec![
-            setting_toggle_row(
-                state, pal, anim, "roma_refine", "RoMa 精细对齐",
-                "使用 RoMa 稠密特征对顶图做亚像素精对齐，显著改善分镜偏移与弯曲扫图",
-                cfg.roma_refine, true, entity.clone(),
-                |this| {
-                    this.state.config.roma_refine = !this.state.config.roma_refine;
-                    tracing::info!(
-                        option = "roma_refine",
-                        value = this.state.config.roma_refine,
-                        "setting_align_option_changed"
-                    );
-                },
-            ),
             setting_select_row(
-                state, pal, anim, "roma_warp_mode", "形变策略",
-                "自动按页面几何自动选择；实体弯曲扫图可选平滑非刚性；严谨透视可选仅全局透视",
-                enum_label(cfg.roma_warp_mode, &ROMA_WARP_OPTIONS), true, entity.clone(),
-                enum_select_options("roma_warp_mode", cfg.roma_warp_mode, &ROMA_WARP_OPTIONS, |t, v| {
-                    t.state.config.roma_warp_mode = v;
+                state, pal, anim, "top_tone_match", "黑白页色阶对齐",
+                "自动将发灰、褪色顶图的黑场与白场校准至底图黑白阶，彩色页自动跳过",
+                enum_label(cfg.top_tone_match, &TONE_MATCH_OPTIONS), true, entity.clone(),
+                enum_select_options("top_tone_match", cfg.top_tone_match, &TONE_MATCH_OPTIONS, |t, v| {
+                    t.state.config.top_tone_match = v;
                 }),
             ),
             setting_select_row(
-                state, pal, anim, "roma_nonrigid_strength", "非刚性贴合强度",
-                "控制非刚性形变网格的局部贴合力度，强贴合更能消除重度弯曲",
-                enum_label(cfg.roma_nonrigid_strength, &NONRIGID_STRENGTH_OPTIONS), true, entity.clone(),
-                enum_select_options(
-                    "roma_nonrigid_strength",
-                    cfg.roma_nonrigid_strength,
-                    &NONRIGID_STRENGTH_OPTIONS,
-                    |t, v| t.state.config.roma_nonrigid_strength = v,
-                ),
+                state, pal, anim, "top_sharpen", "文字边缘锐化",
+                "对模糊或重压顶图的文字笔画做轻量锐化，关闭则保持原始像素",
+                enum_label(cfg.top_sharpen, &SHARPEN_LEVEL_OPTIONS), true, entity.clone(),
+                enum_select_options("top_sharpen", cfg.top_sharpen, &SHARPEN_LEVEL_OPTIONS, |t, v| {
+                    t.state.config.top_sharpen = v;
+                }),
             ),
             setting_select_row(
                 state, pal, anim, "align_resample_filter", "重采样插值",
@@ -660,35 +547,163 @@ fn render_roma_align_group(
     )
 }
 
-fn render_top_enhance_group(
+fn render_match_group(
     state: &AppState,
     pal: &ThemePalette,
     anim: &UiAnimations,
     entity: Entity<MangaRemakeApp>,
 ) -> AnyElement {
     let cfg = &state.config;
+    let matcher_label = match cfg.matcher_model {
+        MatcherModel::ResNet50 => "ResNet50",
+        MatcherModel::Dinov2 => "DINOv2",
+    };
     setting_group(
         pal,
-        "低清 / 褪色顶图增强",
-        vec![
-            setting_select_row(
-                state, pal, anim, "top_tone_match", "黑白页色阶对齐",
-                "自动将发灰、褪色顶图的黑场与白场校准至底图黑白阶，彩色页自动跳过",
-                enum_label(cfg.top_tone_match, &TONE_MATCH_OPTIONS), true, entity.clone(),
-                enum_select_options("top_tone_match", cfg.top_tone_match, &TONE_MATCH_OPTIONS, |t, v| {
-                    t.state.config.top_tone_match = v;
-                }),
-            ),
-            setting_select_row(
-                state, pal, anim, "top_sharpen", "文字边缘锐化",
-                "对模糊或重压顶图的文字笔画做轻量锐化，关闭则保持原始像素",
-                enum_label(cfg.top_sharpen, &SHARPEN_LEVEL_OPTIONS), false, entity,
-                enum_select_options("top_sharpen", cfg.top_sharpen, &SHARPEN_LEVEL_OPTIONS, |t, v| {
-                    t.state.config.top_sharpen = v;
-                }),
-            ),
-        ],
+        "匹配",
+        vec![setting_select_row(
+            state, pal, anim, "matcher_model", "匹配模型",
+            "ResNet50 较快（默认）；DINOv2 更耐裁边、水印和画质差异",
+            matcher_label, false, entity, matcher_model_options(cfg.matcher_model),
+        )],
     )
+}
+
+fn render_align_group(
+    state: &AppState,
+    pal: &ThemePalette,
+    anim: &UiAnimations,
+    entity: Entity<MangaRemakeApp>,
+) -> AnyElement {
+    let mut rows = render_align_registration_rows(state, pal, anim, entity.clone());
+    rows.extend(render_mask_rows(state, pal, anim, entity));
+    setting_group(pal, "对齐", rows)
+}
+
+fn render_align_registration_rows(
+    state: &AppState,
+    pal: &ThemePalette,
+    anim: &UiAnimations,
+    entity: Entity<MangaRemakeApp>,
+) -> Vec<AnyElement> {
+    let cfg = &state.config;
+    let ent_dec = entity.clone();
+    let ent_inc = entity.clone();
+    vec![
+        setting_select_row(
+            state, pal, anim, "align_mode", "预对齐模式",
+            "有白边差异或歪斜选 XFeat 透视；局部形变选 XFeat TPS；裁切一致选 Resize",
+            enum_label(cfg.align_mode, &ALIGN_MODE_OPTIONS), true, entity.clone(),
+            enum_select_options("align_mode", cfg.align_mode, &ALIGN_MODE_OPTIONS, |t, v| {
+                t.state.config.align_mode = v;
+            }),
+        ),
+        setting_row(
+            state, pal, anim, "align_review_mae", "对齐复核 MAE 阈值",
+            "误差超过此值会标记复核，严重错位时保留底图", true, entity.clone(),
+            stepper_control(
+                pal,
+                format!("{:.1}", cfg.align_review_mae_threshold),
+                move |cx| {
+                    ent_dec.update(cx, |this, cx| {
+                        this.state.config.align_review_mae_threshold =
+                            (this.state.config.align_review_mae_threshold - 2.0).clamp(6.0, 60.0);
+                        tracing::info!(
+                            option = "align_review_mae_threshold",
+                            value = this.state.config.align_review_mae_threshold,
+                            "setting_align_option_changed"
+                        );
+                        this.save_config();
+                        cx.notify();
+                    });
+                },
+                move |cx| {
+                    ent_inc.update(cx, |this, cx| {
+                        this.state.config.align_review_mae_threshold =
+                            (this.state.config.align_review_mae_threshold + 2.0).clamp(6.0, 60.0);
+                        tracing::info!(
+                            option = "align_review_mae_threshold",
+                            value = this.state.config.align_review_mae_threshold,
+                            "setting_align_option_changed"
+                        );
+                        this.save_config();
+                        cx.notify();
+                    });
+                },
+            ),
+        ),
+        setting_toggle_row(
+            state, pal, anim, "roma_refine", "RoMa 精细对齐",
+            "使用 RoMa 稠密特征对顶图做亚像素精对齐，显著改善分镜偏移与弯曲扫图",
+            cfg.roma_refine, true, entity.clone(),
+            |this| {
+                this.state.config.roma_refine = !this.state.config.roma_refine;
+                tracing::info!(
+                    option = "roma_refine",
+                    value = this.state.config.roma_refine,
+                    "setting_align_option_changed"
+                );
+            },
+        ),
+        setting_select_row(
+            state, pal, anim, "roma_warp_mode", "形变策略",
+            "自动按页面几何自动选择；实体弯曲扫图可选平滑非刚性；严谨透视可选仅全局透视",
+            enum_label(cfg.roma_warp_mode, &ROMA_WARP_OPTIONS), true, entity.clone(),
+            enum_select_options("roma_warp_mode", cfg.roma_warp_mode, &ROMA_WARP_OPTIONS, |t, v| {
+                t.state.config.roma_warp_mode = v;
+            }),
+        ),
+        setting_select_row(
+            state, pal, anim, "roma_nonrigid_strength", "非刚性贴合强度",
+            "控制非刚性形变网格的局部贴合力度，强贴合更能消除重度弯曲",
+            enum_label(cfg.roma_nonrigid_strength, &NONRIGID_STRENGTH_OPTIONS), false, entity,
+            enum_select_options(
+                "roma_nonrigid_strength",
+                cfg.roma_nonrigid_strength,
+                &NONRIGID_STRENGTH_OPTIONS,
+                |t, v| t.state.config.roma_nonrigid_strength = v,
+            ),
+        ),
+    ]
+}
+
+fn render_mask_rows(
+    state: &AppState,
+    pal: &ThemePalette,
+    anim: &UiAnimations,
+    entity: Entity<MangaRemakeApp>,
+) -> Vec<AnyElement> {
+    let cfg = &state.config;
+    vec![
+        setting_toggle_row(
+            state, pal, anim, "manual_mode", "手动模式",
+            "开启这个模式程序只做对齐不做自动蒙版",
+            cfg.manual_mode, true, entity.clone(),
+            |this| {
+                this.state.config.manual_mode = !this.state.config.manual_mode;
+                tracing::info!(
+                    manual_mode = this.state.config.manual_mode,
+                    "setting_manual_mode_changed"
+                );
+            },
+        ),
+        setting_select_row(
+            state, pal, anim, "mask_coverage", "气泡蒙版策略",
+            "仅覆盖文字（推荐）：只盖变化字迹与紧贴边缘，最护画不带入纸面噪点；纯白气泡整框：对 AI 识别到的正规纯白气泡整框填充，可隐藏纸色差",
+            enum_label(cfg.mask_coverage, &MASK_COVERAGE_OPTIONS), true, entity.clone(),
+            enum_select_options("mask_coverage", cfg.mask_coverage, &MASK_COVERAGE_OPTIONS, |t, v| {
+                t.state.config.mask_coverage = v;
+            }),
+        ),
+        setting_select_row(
+            state, pal, anim, "mask_expand", "蒙版外扩范围",
+            "控制自动文本/气泡蒙版边缘外扩幅度；低清糊边建议选宽松",
+            enum_label(cfg.mask_expand, &MASK_EXPAND_OPTIONS), false, entity,
+            enum_select_options("mask_expand", cfg.mask_expand, &MASK_EXPAND_OPTIONS, |t, v| {
+                t.state.config.mask_expand = v;
+            }),
+        ),
+    ]
 }
 
 fn render_export_rename_section(
