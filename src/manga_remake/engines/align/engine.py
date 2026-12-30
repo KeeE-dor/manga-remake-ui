@@ -38,36 +38,17 @@ def _run_coarse_timed(base, top, manager, ctx):
     return coarse, round((time.monotonic() - start) * 1000)
 
 
-def _drain_future(future) -> None:
-    if future.cancel():
-        return
-    try:
-        future.result()
-    except Exception:
-        pass
-
-
-def _submit_coarse(base, top, manager, ctx):
-    future = _get_coarse_pool().submit(_run_coarse_timed, base, top, manager, ctx)
-    joined = []
-
-    def join():
-        if not joined:
-            joined.append(future.result())
-        return joined[0]
-
-    def drain():
-        if not joined:
-            _drain_future(future)
-
-    return join, drain
-
-
 def _is_non_cpu_device(service) -> bool:
     if service is None or getattr(service, "requested_device", "cpu") == "cpu":
         return False
     if getattr(service, "detector_load_count", 1) == 0:
         return True
+    # ONNX tracks devices per session. A matcher session says nothing about CTD.
+    if hasattr(service, "diagnostics"):
+        sessions = service.diagnostics()["sessions"]
+        return any(entry["model_id"] == "ctd.onnx"
+                   and entry["requested_device"] == service.requested_device
+                   and entry["actual_device"] in ("cuda", "mps") for entry in sessions)
     return getattr(service, "actual_device", None) != "cpu"
 
 
@@ -179,13 +160,13 @@ class AlignmentEngine:
             check_provider_policy(self.manager, ctx.config, STAGE)
         if cfg.koharu_layout:
             check_provider_policy(self.layout, ctx.config, STAGE)
-        join_coarse, drain_coarse = _submit_coarse(base, top, self.manager, ctx)
+        future = _get_coarse_pool().submit(_run_coarse_timed, base, top, self.manager, ctx)
         try:
-            prepared = self._prepare(base, top, None, ctx, join_coarse=join_coarse)
-            coarse, coarse_ms = join_coarse()
-            return coarse, coarse_ms, prepared
+            prepared = self._prepare(base, top, None, ctx, join_coarse=future.result)
         finally:
-            drain_coarse()
+            # Join on cancellation and failure too. Serial execution reports coarse errors first.
+            coarse, coarse_ms = future.result()
+        return coarse, coarse_ms, prepared
 
     def _run_serial(self, base, top, start, ctx):
         result_coarse = coarse_align(base, top, self.manager, ctx)
@@ -223,11 +204,6 @@ class AlignmentEngine:
             return _local(processed, prior, "ctd_direct")
         try:
             prepared = self._refine(base, selected, prior, second, manual, ctx)
-            if join_coarse is not None:
-                processed = join_coarse()[0].image
-            if not manual:
-                prepared.backup = (processed, prior)
-            return prepared
         except (EngineError, RuntimeError, FileNotFoundError) as error:
             if isinstance(error, EngineError) and error.code != ErrorCode.EXTERNAL_TOOL_FAILED:
                 raise
@@ -243,6 +219,10 @@ class AlignmentEngine:
             reason = type(error).__name__
             emit_inference_log("warning", "alignment_layout_failed", error=reason, manual=manual)
             return _local(processed, prior, "align_only" if manual else "ctd_fallback", reason)
+
+        if not manual:
+            prepared.backup = (join_coarse()[0].image if join_coarse else processed, prior)
+        return prepared
 
     def run(self, inputs, ctx):
         start = time.monotonic()

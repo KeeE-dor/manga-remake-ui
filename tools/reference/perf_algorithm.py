@@ -615,6 +615,11 @@ def _load_supplemental_samples(
     if not manifest_path.is_file() or not raw_dir.is_dir() or not top_dir.is_dir():
         return [], [{"key": k, "reason": "supplemental_manifest_or_dir_missing"} for k in _SUPPLEMENTAL_TARGETS]
     extra = json.loads(manifest_path.read_text(encoding="utf-8"))
+    # The confirmed supplement may live outside the P0 fixture tree.
+    raw_dir = Path(extra.get("raw_dir") or raw_dir)
+    top_dir = Path(extra.get("top_dir") or top_dir)
+    if not raw_dir.is_dir() or not top_dir.is_dir():
+        return [], [{"key": k, "reason": "supplemental_dir_missing"} for k in _SUPPLEMENTAL_TARGETS]
     raw_files = _scan_dir_images(raw_dir)
     top_files = _scan_dir_images(top_dir)
     loaded: list[BenchmarkSample] = []
@@ -859,8 +864,8 @@ def _build_enriched_bundle(
     """Combine PageOutcome with cached AlignResult/MaskResult to cover all 7 output arrays."""
     bundle = dict(_extract_bundle(result))
     if align_result is not None:
-        if bundle.get("aligned_top") is None:
-            bundle["aligned_top"] = align_result.aligned_top
+        bundle["aligned_top"] = align_result.aligned_top
+        bundle["refine_route"] = align_result.route
         bundle["valid_mask"] = align_result.valid_mask
         bundle["warped_prior"] = align_result.warped_prior
         if align_result.valid_mask is not None:
@@ -1018,7 +1023,7 @@ def validate_effective_render(
     bundle = _extract_bundle(result)
     reasons: list[str] = []
     status = bundle.get("pair_status")
-    if status in ("failed", "cancelled", "unpaired", "excluded", "reused"):
+    if status not in ("completed", "needs_review"):
         reasons.append(f"invalid_status:{status}")
     flat = bundle.get("flattened")
     if flat is None or (isinstance(flat, np.ndarray) and flat.size == 0):
@@ -1044,6 +1049,11 @@ def validate_effective_render(
         if hit_stages:
             reasons.append(f"unexpected_cache_hit:{','.join(hit_stages)}")
     mode_name = expected_mode.name if isinstance(expected_mode, MaskCoverageMode) else str(expected_mode)
+    for rep in reports:
+        details = rep.get("details", {}) if isinstance(rep, dict) else rep.details
+        actual = (details or {}).get("coverage")
+        if actual is not None and MaskCoverageMode(actual).name != mode_name:
+            reasons.append("unexpected_coverage_mode")
     return {"passed": not reasons, "expected_mode": mode_name, "reasons": reasons}
 
 
@@ -1085,6 +1095,7 @@ def digest_render_result(result: Any, *, graph: Any = None) -> dict[str, Any]:
         "locked": bundle.get("locked"),
         "actual_algorithm": bundle.get("actual_algorithm"),
         "coarse_route": bundle.get("coarse_route"),
+        "refine_route": bundle.get("refine_route"),
         "valid_stats": bundle.get("valid_stats"),
         "inliers_digest": _canonical_inliers_digest(bundle.get("inliers")),
         "needs_review": bool(bundle.get("needs_review", False)),
@@ -1092,6 +1103,16 @@ def digest_render_result(result: Any, *, graph: Any = None) -> dict[str, Any]:
         "error_kind": bundle.get("error_kind"),
         "stages": stages,
     })
+
+
+def _stage_semantics(digest):
+    stages = []
+    for entry in digest.get("stages", []):
+        data = {k: v for k, v in entry.items() if k != "elapsed_ms"}
+        if "coarse" in data:
+            data["coarse"] = {k: v for k, v in data["coarse"].items() if k != "coarse_ms"}
+        stages.append(data)
+    return stages
 
 
 def compare_digests(expected: dict[str, Any], actual: dict[str, Any], *, page_id: str) -> dict[str, Any]:
@@ -1102,10 +1123,12 @@ def compare_digests(expected: dict[str, Any], actual: dict[str, Any], *, page_id
     for name, _, _ in _ARRAY_SPECS:
         if exp_arr.get(name) != act_arr.get(name):
             mismatches.append({"field": f"arrays.{name}", "expected": exp_arr.get(name), "actual": act_arr.get(name)})
-    for key in ("pair_status", "locked", "actual_algorithm", "coarse_route", "valid_stats",
+    for key in ("pair_status", "locked", "actual_algorithm", "coarse_route", "refine_route", "valid_stats",
                 "inliers_digest", "needs_review", "warning_codes", "error_kind"):
         if expected.get(key) != actual.get(key):
             mismatches.append({"field": key, "expected": expected.get(key), "actual": actual.get(key)})
+    if _stage_semantics(expected) != _stage_semantics(actual):
+        mismatches.append({"field": "stages"})
     return {"page_id": page_id, "passed": not mismatches, "mismatches": mismatches}
 
 
@@ -1228,7 +1251,8 @@ def _instrumented_patch_matches(a: np.ndarray, b: np.ndarray, sa: np.ndarray, sb
         "coarse_search_ms": round(coarse_ms, 4),
         "fine_search_ms": round(fine_ms, 4),
         "valid_anchors": valid_anchors,
-        "coarse_candidates": coarse_hits,
+        "coarse_candidates": valid_anchors * (2 * radius + 1)**2,
+        "coarse_matches": coarse_hits,
         "fine_matches": fine_hits,
         "discards": discards,
         "peak_temp_bytes": int(peak_bytes),
@@ -1237,20 +1261,22 @@ def _instrumented_patch_matches(a: np.ndarray, b: np.ndarray, sa: np.ndarray, sb
 
 def _micro_a2_patch(shape: tuple[int, int], iters: int) -> dict[str, Any]:
     h, w = shape
-    base = np.full((h, w, 3), 245, dtype=np.uint8)
-    base[40:h - 40:24, 40:w - 40] = 24
-    base[40:h - 40, 40:w - 40:24] = 24
-    top = np.roll(base, shift=(3, -4), axis=(0, 1))
+    # Four-pixel cells retain contrast after thumbnail reduction at both search scales.
+    cells = np.random.default_rng(72).integers(0, 2, ((h + 3)//4, (w + 3)//4, 1), np.uint8)
+    base = (cells * 255).repeat(4, 0).repeat(4, 1)[:h, :w].repeat(3, 2)
+    top = np.roll(base, shift=(4, -4), axis=(0, 1))
     gray_stats, a = _time_callable(lambda: patch.gray(base), iters)
     b = patch.gray(top)
     thumb_stats, sa = _time_callable(lambda: patch.thumbnail(a), iters)
     sb = patch.thumbnail(b)
     radius = min(56, max(5, min(shape) // 42))
-    matches_stats, _ = _time_callable(lambda: list(patch._matches(a, b, sa, sb, radius)), max(1, min(iters, 5)))
+    matches_stats, matches = _time_callable(lambda: list(patch._matches(a, b, sa, sb, radius)), iters)
     diag = _instrumented_patch_matches(a, b, sa, sb, radius)
-    reg_stats, _ = _time_callable(lambda: patch.register(base, top, {}), max(1, min(iters, 3)))
+    if len(matches) < 12 or diag["fine_matches"] != len(matches):
+        raise ValueError("Patch benchmark did not exercise both matching passes")
+    reg_stats, _ = _time_callable(lambda: patch.register(base, top, {}), iters)
     ctx = StageContext(ConfigV2())
-    coarse_stats, _ = _time_callable(lambda: coarse.coarse_align(base, top, None, ctx), max(1, min(iters, 3)))
+    coarse_stats, _ = _time_callable(lambda: coarse.coarse_align(base, top, None, ctx), iters)
     return {
         "shape": [h, w],
         "patch_gray": gray_stats,
@@ -1567,6 +1593,8 @@ def _run_hot_config(
     allow_full_top: bool = False,
     gpu_sync_diag: bool = False,
 ) -> dict[str, Any]:
+    if rounds < 1 or not samples or len({s.page_id for s in samples}) != len(samples):
+        raise ValueError("Hot benchmark requires distinct pages and at least one round")
     work.runner.config = replace(work.runner.config, mask=replace(work.runner.config.mask, mask_coverage=mode))
     pairs = [Pair(s.raw_ref, s.top_ref, s.decision) for s in samples]
     inputs_list = [{"base_rgb": s.base_rgb, "top_rgb": s.top_rgb} for s in samples]
@@ -1581,6 +1609,7 @@ def _run_hot_config(
     substage_overall: dict[str, list[float]] = {k: [] for k in _SUBSTAGE_KEYS}
     digests: dict[str, Any] = {}
     validations: dict[str, Any] = {}
+    trials = {s.page_id: [] for s in samples}
     all_ms: list[float] = []
     with SubstageTimer(work) as timer:
         for _ in range(rounds):
@@ -1613,10 +1642,16 @@ def _run_hot_config(
                     stage_ids=stage_ids,
                 )
                 digests[s.page_id] = digest_render_result(bundle, graph=getattr(work, "graph", None))
-                validations[s.page_id] = validate_effective_render(
+                validation = validate_effective_render(
                     bundle, expected_mode=mode, expect_all_miss=True,
                     allow_full_top=allow_full_top, require_non_empty=s.page_id in ("target_005", "target_006"),
                 )
+                if align_res is None or mask_res is None:
+                    validation["passed"] = False
+                    validation["reasons"].append("missing_stage_result")
+                trials[s.page_id].append(dict(digest=digests[s.page_id], validation=validation, elapsed_ms=dt_ms))
+                if s.page_id not in validations or validations[s.page_id]["passed"]:
+                    validations[s.page_id] = validation
     slowest = max(per_page_ms.items(), key=lambda kv: max(kv[1])) if per_page_ms else ("", [0.0])
     stages_out: dict[str, Any] = {st: compute_stats(vals) for st, vals in stage_totals.items() if vals}
     if "align.geometry" in stages_out and coarse_by_page:
@@ -1635,6 +1670,7 @@ def _run_hot_config(
                 for pid, page_map in substage_runs.items()
             },
         },
+        "trials": trials,
         "validations": validations,
         "digests": digests,
     }
@@ -1939,45 +1975,77 @@ def run_self_drift_check(*, repeats: int = 3) -> dict[str, Any]:
     })
 
 
-def compare_reports(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
-    """Compare candidate report against A0 baseline for speedup, P95, per-page delta, and digests."""
-    base_primary = baseline.get("primary", {})
-    cand_primary = candidate.get("primary", {})
-    sections: dict[str, Any] = {}
-    all_digest_ok = True
-    for key, b_sec in base_primary.items():
-        c_sec = cand_primary.get(key)
-        if not isinstance(c_sec, dict):
-            all_digest_ok = False
-            sections[key] = {"passed": False, "reason": "missing_candidate_section"}
-            continue
-        b_p50 = b_sec["overall"]["p50_ms"]
-        c_p50 = c_sec["overall"]["p50_ms"]
-        b_p95 = b_sec["overall"]["p95_ms"]
-        c_p95 = c_sec["overall"]["p95_ms"]
-        digest_checks = {}
-        for pid, b_dig in b_sec.get("digests", {}).items():
-            c_dig = c_sec.get("digests", {}).get(pid, {})
-            d_cmp = compare_digests(b_dig, c_dig, page_id=pid)
-            digest_checks[pid] = d_cmp
-            if not d_cmp["passed"]:
-                all_digest_ok = False
-        per_page_delta = {
+def _valid_trial(digest, validation):
+    arrays = digest.get("arrays", {})
+    stages = digest.get("stages", [])
+    return (validation.get("passed") is True
+            and digest.get("pair_status") in ("completed", "needs_review")
+            and digest.get("error_kind") is None
+            and all(name in arrays for name, _, _ in _ARRAY_SPECS)
+            and all((arrays.get(name) or {}).get("sha256") for name in ("aligned_top", "valid_mask", "flattened"))
+            and [s.get("stage_id") for s in stages] == list(_CANONICAL_STAGE_IDS)
+            and all(s.get("cache_hit") is False for s in stages))
+
+
+def _compare_page(b_sec, c_sec, pid):
+    ref, cur = (sec["digests"][pid] for sec in (b_sec, c_sec))
+    check = compare_digests(ref, cur, page_id=pid)
+    for side, sec, digest in (("baseline", b_sec, ref), ("candidate", c_sec, cur)):
+        validation = sec.get("validations", {}).get(pid, {})
+        if not _valid_trial(digest, validation):
+            check["mismatches"].append({"field": "invalid_render", "side": side})
+        trials = sec.get("trials", {}).get(pid, [])
+        count = sec["per_page"][pid].get("n", 1)
+        if count < 1 or (count > 1 or "trials" in sec) and len(trials) != count:
+            check["mismatches"].append({"field": "missing_trials", "side": side})
+        for index, trial in enumerate(trials, 1):
+            recorded = trial.get("digest", {})
+            match = compare_digests(ref, recorded, page_id=pid)
+            if not _valid_trial(recorded, trial.get("validation", {})) or not match["passed"]:
+                check["mismatches"].append({"field": "trial", "side": side, "round": index,
+                                            "differences": match["mismatches"]})
+    if b_sec["per_page"][pid].get("n") != c_sec["per_page"][pid].get("n"):
+        check["mismatches"].append({"field": "trial_count"})
+    check["passed"] = not check["mismatches"]
+    return check
+
+
+def _compare_section(b_sec, c_sec):
+    if not b_sec or not c_sec:
+        return {"passed": False, "reason": "missing_section"}
+    pages = set(b_sec.get("digests", {}))
+    for sec in (b_sec, c_sec):
+        if not pages or any(set(sec.get(k, {})) != pages for k in ("digests", "per_page", "validations")):
+            return {"passed": False, "reason": "missing_or_unexpected_pages"}
+        if "trials" in sec and set(sec["trials"]) != pages:
+            return {"passed": False, "reason": "missing_or_unexpected_trials"}
+        if not all(k in sec.get("overall", {}) for k in ("p50_ms", "p95_ms")):
+            return {"passed": False, "reason": "missing_stats"}
+    checks = {pid: _compare_page(b_sec, c_sec, pid) for pid in sorted(pages)}
+    b, c = b_sec["overall"], c_sec["overall"]
+    return {
+        "passed": all(d["passed"] for d in checks.values()),
+        "p50_speedup_ratio": round(compute_speedup_ratio(b["p50_ms"], c["p50_ms"]), 6) if b["p50_ms"] else None,
+        "p95_delta_ms": round(c["p95_ms"] - b["p95_ms"], 4),
+        "per_page_p50_delta_ms": {
             pid: round(c_sec["per_page"][pid]["p50_ms"] - b_sec["per_page"][pid]["p50_ms"], 4)
-            for pid in b_sec.get("per_page", {})
-            if pid in c_sec.get("per_page", {})
-        }
-        sections[key] = {
-            "passed": all(d["passed"] for d in digest_checks.values()),
-            "p50_speedup_ratio": round(compute_speedup_ratio(b_p50, c_p50), 6) if b_p50 else None,
-            "p95_delta_ms": round(c_p95 - b_p95, 4) if (b_p95 is not None and c_p95 is not None) else None,
-            "per_page_p50_delta_ms": per_page_delta,
-            "digests": digest_checks,
-        }
+            for pid in sorted(pages)
+        },
+        "digests": checks,
+    }
+
+
+def compare_reports(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    """Compare every measured trial, including secondary configurations."""
+    sections = {}
+    for group in ("primary", "matrix"):
+        base, cand = baseline.get(group, {}), candidate.get(group, {})
+        for key in sorted(base.keys() | cand.keys()):
+            label = key if group == "primary" else "matrix." + key
+            sections[label] = _compare_section(base.get(key), cand.get(key))
+    passed = bool(baseline.get("primary")) and all(s["passed"] for s in sections.values())
     return sanitize_report({
-        "mode": "compare",
-        "passed": all_digest_ok,
-        "sections": sections,
+        "mode": "compare", "passed": passed, "sections": sections,
         "resources": {
             "baseline_rss": baseline.get("peak_rss_bytes"),
             "candidate_rss": candidate.get("peak_rss_bytes"),
@@ -2138,7 +2206,7 @@ def main(argv: list[str] | None = None) -> int:
         body = run_hot_benchmark(selected, models_dir=args.models_dir, rounds=args.rounds, include_matrix=args.matrix, gpu_sync_diag=args.gpu_sync_diag)
         passed = all(
             v.get("passed", False)
-            for sec in body.get("primary", {}).values()
+            for sec in (*body["primary"].values(), *body["matrix"].values())
             for v in sec.get("validations", {}).values()
         )
         summary = {
@@ -2148,7 +2216,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         budgets = tuple(int(x.strip()) for x in args.budgets.split(",") if x.strip())
         body = run_sequence_benchmark(selected, models_dir=args.models_dir, budgets_mib=budgets)
-        passed = bool(body["repeat_preview"]["all_hit"] and body["repeat_preview"]["pixel_match"])
+        passed = bool(body["repeat_preview"]["all_hit"] and body["repeat_preview"]["pixel_match"]
+                      and body["pixel_mutation_invalidation_all_miss"])
         summary = {
             "sample_count": len(selected),
             "repeat_all_hit": body["repeat_preview"]["all_hit"],

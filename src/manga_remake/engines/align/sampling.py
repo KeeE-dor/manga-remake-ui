@@ -1,5 +1,6 @@
 """RGB resampling in (x,y) pixel coordinates. Sizes here are (height,width)."""
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 import os
 import threading
 
@@ -88,28 +89,9 @@ class _SampleWorkspace:
         )
 
 
-class _WarpState:
-    """Reusable per-worker coordinate template and sampling workspace."""
-
-    def __init__(self):
-        self.workspace = _SampleWorkspace()
-        self.xy_buf = None
-        self.xy_width = -1
-
-    def get_xy(self, strip_h: int, width: int) -> np.ndarray:
-        if self.xy_buf is None or self.xy_width != width or self.xy_buf.shape[0] < strip_h:
-            xs = np.arange(width)
-            buf = np.empty((strip_h, width, 2), dtype=xs.dtype)
-            buf[:, :, 0] = xs
-            self.xy_buf = buf
-            self.xy_width = width
-        return self.xy_buf[:strip_h]
-
-
 class _ThreadWarpState(threading.local):
     def __init__(self):
-        super().__init__()
-        self.state = _WarpState()
+        self.workspace = _SampleWorkspace()
 
 
 _THREAD_WARP_STATE = _ThreadWarpState()
@@ -227,12 +209,17 @@ def _get_warp_pool(workers: int) -> ThreadPoolExecutor:
         return pool
 
 
-def _warp_strip(flat, src_h, src_w, dst_w, rows, inverse, fill, out, state):
-    strip_h = rows.stop - rows.start
-    xy = state.get_xy(strip_h, dst_w)
-    xy[:, :, 1] = np.arange(rows.start, rows.stop, dtype=xy.dtype)[:, None]
+def _mapped_strip(rows, width, inverse):
+    # Callbacks may mutate or retain the grid. Give every call an independent strip.
+    xy = np.empty((rows.stop - rows.start, width, 2), dtype=np.intp)
+    xy[..., 0] = np.arange(width)
+    xy[..., 1] = np.arange(rows.start, rows.stop)[:, None]
+    return inverse(xy)
+
+
+def _warp_strip(flat, src_h, src_w, coords, rows, fill, out):
     strip_fill = 255 if fill is None else fill[rows]
-    _sample_into(flat, src_h, src_w, inverse(xy), strip_fill, out[rows], state.workspace)
+    _sample_into(flat, src_h, src_w, coords, strip_fill, out[rows], _THREAD_WARP_STATE.workspace)
 
 
 def _warp_blocks(rgb, shape, inverse, fill=None, *,
@@ -248,17 +235,27 @@ def _warp_blocks(rgb, shape, inverse, fill=None, *,
     req_workers = _DEFAULT_WARP_WORKERS if workers is None else int(workers)
     use_parallel = req_workers > 1 and len(strips) >= 2 and h * w >= _PARALLEL_MIN_PIXELS
     if not use_parallel:
-        state = _WarpState()
+        workspace = _SampleWorkspace()
         for rows in strips:
-            _warp_strip(flat, src_h, src_w, w, rows, inverse, fill, out, state)
+            coords = _mapped_strip(rows, w, inverse)
+            strip_fill = 255 if fill is None else fill[rows]
+            _sample_into(flat, src_h, src_w, coords, strip_fill, out[rows], workspace)
         return out
+
     pool_workers = min(req_workers, len(strips), _HARD_MAX_WARP_WORKERS)
     pool = _get_warp_pool(pool_workers)
-    for _ in pool.map(
-        lambda rows: _warp_strip(flat, src_h, src_w, w, rows, inverse, fill, out, _THREAD_WARP_STATE.state),
-        strips,
-    ):
-        pass
+    pending = deque()
+    try:
+        for rows in strips:
+            if len(pending) == pool_workers:
+                pending.popleft().result()
+            # Keep callback order and snapshot results before a callback reuses its output.
+            coords = _mapped_strip(rows, w, inverse).copy()
+            pending.append(pool.submit(_warp_strip, flat, src_h, src_w, coords, rows, fill, out))
+        for future in pending:
+            future.result()
+    finally:
+        wait(pending)
     return out
 
 

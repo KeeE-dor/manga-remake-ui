@@ -877,3 +877,63 @@ def test_should_overlap_coarse_cold_start_layout(load_count, expected):
     mgr = _gpu_manager()
     stage = AlignmentEngine(mgr, layout, overlap_coarse=None)
     assert stage._should_overlap_coarse(StageContext(cfg), False, True) is expected
+
+
+def test_warp_inplace_inverse_isolated_ordered_strips():
+    for shape in ((120, 48), (513, 512)):
+        rgb = np.random.default_rng(42).integers(0, 256, (*shape, 3), np.uint8)
+        calls = []
+
+        def shift(xy):
+            calls.append(int(xy[0, 0, 1]))
+            xy[..., 0] += 1
+            return xy
+
+        expected = np.full_like(rgb, 255)
+        expected[:, :-1] = rgb[:, 1:]
+        np.testing.assert_array_equal(sampling.warp(rgb, shape, shift), expected)
+        assert calls == list(range(0, shape[0], 48))
+
+
+def test_projection_preserves_input_precision():
+    rng = np.random.default_rng(72)
+    xy = rng.uniform(0, 98, (20000, 2)).astype(np.float32)
+    m = np.array([[1, .001, .5], [.002, 1, -.1], [.0003, -.0002, 1]], np.float32)
+    ref = (xy @ m[:2, :2].T + m[:2, 2]) / (xy @ m[2, :2] + m[2, 2])[:, None]
+    np.testing.assert_array_equal(geometry.project(m, xy), ref, strict=True)
+
+
+def test_overlap_failure_priority_and_strict_coarse_error(monkeypatch):
+    def fail_coarse(*args):
+        raise EngineError(PipelineStage.ALIGN, ErrorCode.INVALID_SHAPE, "coarse")
+
+    def fail_ctd(*args):
+        raise EngineError(PipelineStage.ALIGN, ErrorCode.MISSING_MODEL, "ctd")
+
+    monkeypatch.setattr(engine, "coarse_align", fail_coarse)
+    monkeypatch.setattr(engine, "_ctd", fail_ctd)
+    for overlap in (False, True):
+        with pytest.raises(EngineError) as exc:
+            AlignmentEngine(_gpu_manager(), GpuLayout(), overlap_coarse=overlap).run(_inputs(), _ctx())
+        assert exc.value.code == ErrorCode.INVALID_SHAPE
+
+    def runtime(*args):
+        raise RuntimeError("coarse failed")
+
+    monkeypatch.setattr(engine, "coarse_align", runtime)
+    monkeypatch.setattr(engine, "_ctd", lambda m, a, c, t: np.zeros(a.shape[:2], np.uint8))
+    layout = GpuLayout()
+    layout.allow_cpu_fallback = False
+    with pytest.raises(RuntimeError, match="^coarse failed$"):
+        AlignmentEngine(_gpu_manager(), layout, overlap_coarse=True).run(_inputs(), _ctx())
+
+
+def test_overlap_uses_ctd_session_device():
+    sessions = [{"model_id": "xfeat.onnx", "actual_device": "cuda"}]
+    mgr = SimpleNamespace(requested_device="auto", allow_cpu_fallback=True,
+                          diagnostics=lambda: {"sessions": sessions})
+    stage = AlignmentEngine(mgr, GpuLayout())
+    sessions.append({"model_id": "ctd.onnx", "requested_device": "auto", "actual_device": "cpu"})
+    assert not stage._should_overlap_coarse(_ctx(), False, True)
+    sessions[-1]["actual_device"] = "cuda"
+    assert stage._should_overlap_coarse(_ctx(), False, True)

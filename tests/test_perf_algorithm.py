@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 import numpy as np
 import pytest
@@ -167,7 +168,8 @@ def test_synthetic_micro_self_drift_and_stats_math() -> None:
 
     micro = pa.run_micro_benchmarks(iters=2, highres_shape=(128, 128), patch_shape=(420, 420))
     assert micro["a1_sampling_highres"]["sampling_warp_fill_none"]["n"] == 2
-    assert micro["a2_patch_matching"]["patch_matches_breakdown"]["valid_anchors"] >= 0
+    diag = micro["a2_patch_matching"]["patch_matches_breakdown"]
+    assert diag["valid_anchors"] > 0 and diag["coarse_candidates"] > 0 and diag["fine_matches"] >= 12
     assert micro["a5_and_io"]["mask_compose_text_only"]["n"] == 2
 
     stats = pa.compute_stats([10.0, 20.0, 30.0, 40.0, 50.0])
@@ -274,9 +276,10 @@ def test_five_stages_distinct_with_coarse_metrics_and_seven_cached_arrays() -> N
         _FakeHotWorkspace(),  # type: ignore[arg-type]
         [sample],
         MaskCoverageMode.TEXT_ONLY,
-        rounds=1,
+        rounds=2,
         use_render_inputs=True,
     )
+    assert len(res["trials"][sample.page_id]) == 2
     assert set(res["stages"].keys()) == {
         "align.geometry",
         "mask.detect_top",
@@ -356,6 +359,7 @@ def test_compare_reports_blocks_single_pixel_digest_change() -> None:
             "TEXT_ONLY_render_inputs": {
                 "overall": {"p50_ms": 100.0, "p95_ms": 120.0},
                 "per_page": {"target_005": {"p50_ms": 100.0}},
+                "validations": {"target_005": {"passed": True}},
                 "digests": {"target_005": pa.digest_render_result(base_bundle)},
             }
         }
@@ -365,6 +369,7 @@ def test_compare_reports_blocks_single_pixel_digest_change() -> None:
             "TEXT_ONLY_render_inputs": {
                 "overall": {"p50_ms": 80.0, "p95_ms": 95.0},
                 "per_page": {"target_005": {"p50_ms": 80.0}},
+                "validations": {"target_005": {"passed": True}},
                 "digests": {"target_005": pa.digest_render_result(cand_bundle)},
             }
         }
@@ -384,3 +389,46 @@ def test_micro_a1_sampling_respects_full_iters_and_warp_iters() -> None:
     assert micro["a1_sampling_highres"]["sampling_warp_fill_none"]["n"] == 4
     assert micro["a1_sampling_highres"]["sampling_warp_fill_base"]["n"] == 4
     assert micro["a1_sampling_highres"]["meshgrid_strip"]["n"] == 5
+    assert micro["a2_patch_matching"]["patch_matches"]["n"] == 5
+
+
+def test_enriched_bundle_uses_raw_alignment_not_processed_layer():
+    bundle = _base_bundle()
+    img = bundle["aligned_top"].copy()
+    img[0, 0, 0] ^= 1
+    aligned = AlignResult(img, bundle["valid_mask"], "base_to_top_sampling", "identity")
+    enriched = pa._build_enriched_bundle(bundle, align_result=aligned)
+    np.testing.assert_array_equal(enriched["aligned_top"], img)
+
+
+def test_report_rejects_empty_matrix_changes_failed_validation_and_earlier_drift():
+    assert not pa.compare_reports({}, {})["passed"]
+    d = pa.digest_render_result(_base_bundle())
+    ok = {"passed": True, "reasons": []}
+    section = {
+        "overall": {"p50_ms": 2, "p95_ms": 3, "n": 2},
+        "per_page": {"p": {"p50_ms": 2, "n": 2}},
+        "digests": {"p": d}, "validations": {"p": ok},
+        "trials": {"p": [{"digest": deepcopy(d), "validation": deepcopy(ok)} for _ in range(2)]},
+    }
+    base = {"primary": {"main": section}, "matrix": {"no_roma": deepcopy(section)}}
+    assert pa.compare_reports(base, base)["passed"]
+    for change in ("matrix", "cached", "invalid", "mae", "earlier", "empty", "missing"):
+        cand = deepcopy(base)
+        sec = cand["primary"]["main"]
+        stage = sec["digests"]["p"]["stages"][0]
+        if change == "matrix":
+            cand["matrix"]["no_roma"]["digests"]["p"]["arrays"]["flattened"]["sha256"] = "changed"
+        elif change == "cached":
+            stage["cache_hit"] = True
+        elif change == "invalid":
+            sec["validations"]["p"]["passed"] = False
+        elif change == "mae":
+            stage["coarse"] = {"mae_after": 99.5}
+        elif change == "earlier":
+            sec["trials"]["p"][0]["digest"]["arrays"]["flattened"]["sha256"] = "changed"
+        elif change == "empty":
+            sec["digests"].clear()
+        else:
+            sec["trials"]["p"].pop()
+        assert not pa.compare_reports(base, cand)["passed"], change
