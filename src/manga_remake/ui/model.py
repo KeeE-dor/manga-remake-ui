@@ -100,8 +100,11 @@ class Preferences:
         self.cfg, self.ui, self.original = cfg, ui, data
 
 
+_PREVIEW_TASKS = frozenset({"preview", "dry_run", "ab_compare"})
+
+
 class Tasks:
-    """One inference owner. A newer preview supersedes only another preview."""
+    """One inference owner. Preview-like tasks supersede only each other, never batch/export."""
     def __init__(self, models):
         self.pool = ThreadPoolExecutor(1, "pipeline")
         self.models = models
@@ -111,7 +114,7 @@ class Tasks:
 
     def submit(self, name, cfg, run, done):
         if self.current:
-            if self.current[0] != "preview" or name != "preview":
+            if self.current[0] not in _PREVIEW_TASKS or name not in _PREVIEW_TASKS:
                 return False
             self.stale.append((self.current[0], self.current[1]))
             self.cancel()

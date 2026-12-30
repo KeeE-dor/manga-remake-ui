@@ -47,7 +47,8 @@ class DetectionStage:
         self.manager, self.layout = manager, layout
         self.spec = StageSpec("mask.detect_top", "1", SEG, ("align_result", "ctd_backup"),
                               ("translated", "detection_failure"), device_requirement=layout.requested_device,
-                              nullable=("translated", "detection_failure"))
+                              nullable=("translated", "detection_failure"),
+                              lock_reason="必需的译图版面检测阶段，为蒙版生成提供对齐后文本/气泡证据")
 
     def _fallback(self, inputs, ctx, error, steps):
         if isinstance(error, EngineError) and error.code != ErrorCode.EXTERNAL_TOOL_FAILED:
@@ -119,10 +120,31 @@ def _coverage(inputs, ctx, aligned, shape, steps, stats):
     return cover, text, "koharu_highres+hybrid", warnings, None
 
 
+def _count_objs_in_valid(raw_layout, translated, valid_mask) -> int:
+    from ...layout.geometry import _as_roi
+    h, w = valid_mask.shape[:2]
+    count = 0
+    for groups in (raw_layout, translated):
+        for items in groups or ():
+            for item in items or ():
+                roi = _as_roi(item)
+                if roi is None:
+                    continue
+                sub, (y0, y1, x0, x1) = roi
+                iy0, iy1 = max(0, y0), min(h, y1)
+                ix0, ix1 = max(0, x0), min(w, x1)
+                if iy0 < iy1 and ix0 < ix1:
+                    crop = sub[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0]
+                    if np.any((crop > 0) & valid_mask[iy0:iy1, ix0:ix1]):
+                        count += 1
+    return count
+
+
 class MaskEngine:
     spec = StageSpec("mask.coverage", "1", SEG,
                      ("base_rgb", "align_result", "raw_layout", "translated", "detection_failure"),
-                     ("mask_result",))
+                     ("mask_result",),
+                     lock_reason="必需的蒙版生成阶段，决定替换区域与保留底图边界")
 
     def run(self, inputs, ctx):
         start = time.monotonic()
@@ -139,10 +161,32 @@ class MaskEngine:
             cover = cv2.threshold(cover, 127, 255, cv2.THRESH_BINARY)[1]
             if text is not None:
                 oob = np.where(aligned.valid_mask, np.uint8(0), cover)
+        failure = inputs["detection_failure"]
+        prior = failure[1] if failure else aligned.warped_prior
+        valid_px = int(np.count_nonzero(aligned.valid_mask))
+        total_px = int(aligned.valid_mask.size)
+        mask_px = int(np.count_nonzero(cover)) if cover is not None else 0
+        oob_px = int(np.count_nonzero(oob)) if oob is not None else 0
+        prior_used = prior is not None
+        diag = dict(
+            route=aligned.route,
+            raw_objs=int(sum(map(len, inputs.get("raw_layout") or ()))),
+            top_objs=int(sum(map(len, inputs.get("translated") or ()))),
+            prior_used=prior_used,
+            prior_px=int(np.count_nonzero(prior >= 128)) if prior_used else 0,
+            prior_in_valid_px=int(np.count_nonzero((prior >= 128) & aligned.valid_mask)) if prior_used else 0,
+            valid_px=valid_px,
+            total_px=total_px,
+            in_bounds_pct=round(100.0 * valid_px / max(1, total_px), 2),
+        )
+        if mask_px == 0:
+            diag["objs_in_valid"] = _count_objs_in_valid(
+                inputs.get("raw_layout"), inputs.get("translated"), aligned.valid_mask
+            )
         report = _report(ctx, SEG, start, source, warnings=warnings, reason=reason,
                          coverage=int(ctx.config.mask.mask_coverage), expand=int(ctx.config.mask.mask_expand),
-                         mask_px=int(np.count_nonzero(cover)), oob_px=int(np.count_nonzero(oob)),
-                         operations=steps.records, **stats)
+                         mask_px=mask_px, oob_px=oob_px,
+                         operations=steps.records, **stats, **diag)
         result = MaskResult(cover, text, oob, source, shape, report)
         return dict(mask_result=result, report=report, cacheable=source != "ctd_fallback")
 
@@ -155,7 +199,8 @@ def _validate_top(top, aligned):
 
 class SelectTop:
     spec = StageSpec("enhance.top", "2", ENH, ("align_result", "mask_result", "detection_failure"),
-                     ("selected_top", "enhance_active"))
+                     ("selected_top", "enhance_active"),
+                     lock_reason="必需的顶图源选择阶段，统一正常与回退路径的增强输入")
 
     def run(self, inputs, ctx):
         aligned, result = inputs["align_result"], inputs["mask_result"]
@@ -173,7 +218,9 @@ class Sharpen:
                               ("sharp_top",), optional=True, has_passthrough=True, enabled=enabled,
                               passthrough=(("sharp_top", "selected_top"),),
                               port_types=(("selected_top", "rgb8.base"), ("sharp_top", "rgb8.base"),
-                                          ("enhance_active", "bool")))
+                                          ("enhance_active", "bool")),
+                              coord_space="base_aligned", reorder_group="enhance.top_rgb",
+                              serial_port=("selected_top", "sharp_top"))
 
     def run(self, inputs, ctx):
         level = ctx.config.align.top_sharpen
@@ -190,7 +237,8 @@ class Sharpen:
 class CleanBounds:
     spec = StageSpec("enhance.clean_oob", "1", ENH,
                      ("base_rgb", "align_result", "mask_result", "sharp_top", "enhance_active"),
-                     ("processed_top",))
+                     ("processed_top",),
+                     lock_reason="必需的越界像素清理阶段，防止对齐越界区域出现异常边缘")
 
     def run(self, inputs, ctx):
         start = time.monotonic()

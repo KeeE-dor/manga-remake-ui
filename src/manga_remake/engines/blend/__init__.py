@@ -43,7 +43,8 @@ def apply_manual_mask(layers, mask):
 
 class BlendEngine:
     spec = StageSpec("blend.soft_alpha", "1", STAGE,
-                     ("base_rgb", "processed_top", "mask_result"), ("layers",))
+                     ("base_rgb", "processed_top", "mask_result"), ("layers",),
+                     lock_reason="必需的图层合成阶段，负责生成最终拼合结果与可编辑图层")
 
     def run(self, inputs, ctx):
         start = time.monotonic()

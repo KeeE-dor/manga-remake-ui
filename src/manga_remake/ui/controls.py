@@ -654,6 +654,36 @@ class Controls(QWidget):
             pill.apply_palette(palette)
             pill.setStyleSheet(f"{pill.styleSheet()} font-family: {MONO_FONT};")
 
+    def apply_config(self, cfg: schema.ConfigV2) -> None:
+        """Silently synchronize all bound ConfigV2 widgets without emitting change signals."""
+        self.cfg = cfg
+        for (section, key), field in self.fields.items():
+            val = getattr(getattr(cfg, section), key)
+            spin = getattr(field, "_spin", None)
+            field.blockSignals(True)
+            if spin is not None:
+                spin.blockSignals(True)
+            try:
+                if isinstance(field, QComboBox):
+                    target = val.value if isinstance(val, Enum) else val
+                    idx = field.findData(target)
+                    if idx < 0 and target is not val:
+                        idx = field.findData(val)
+                    if idx >= 0:
+                        field.setCurrentIndex(idx)
+                elif isinstance(field, QCheckBox):
+                    checked = bool(val)
+                    field.setChecked(checked)
+                    if isinstance(field, ToggleSwitch):
+                        field._pos = 1.0 if checked else 0.0
+                        field.update()
+                else:
+                    field.setValue(val)
+            finally:
+                if spin is not None:
+                    spin.blockSignals(False)
+                field.blockSignals(False)
+
     def values(self, paths):
         state = config_dict(self.cfg)
         for (section, key), field in self.fields.items():

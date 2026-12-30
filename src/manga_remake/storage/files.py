@@ -76,6 +76,8 @@ def config_dict(config, original=None):
         if isinstance(value, dict) and isinstance(obj.get(key), dict):
             value = {**obj[key], **value}
         obj[key] = value
+    if not config.stage_order:
+        obj.pop("stage_order", None)
     return obj
 
 

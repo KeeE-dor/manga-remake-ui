@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from collections import Counter, deque
+from dataclasses import replace
 from pathlib import Path
 import sys
 from time import monotonic
+from typing import Any
 
 from PyQt6.QtCore import Qt, QTimer, QUrl
 from PyQt6.QtGui import QDesktopServices, QKeySequence, QShortcut
@@ -25,13 +27,25 @@ from PyQt6.QtWidgets import (
 from ..application.batch import preflight
 from ..application.flow import Flow
 from ..application.workflow import match_state, save_state
-from ..domain.errors import EngineError
-from ..domain.types import PageLayers
+from ..domain.config import ConfigV2
+from ..domain.errors import EngineError, PipelineStage
+from ..domain.types import PageLayers, PageOutcome, StageReport
 from ..editor import Document
+from ..engines.match import load_rgb
+from ..pipeline.manager import (
+    PageDiagnostics,
+    PresetEntry,
+    PresetStore,
+    changes_geometry_or_mask,
+    compare_ab_outcomes,
+    diagnose_page_outcome,
+)
+from ..pipeline.plan import compile_plan
 from ..storage.files import log, settings
 from .controls import Controls, EDITOR_KEYS, read
 from .editor import Editor, read_document
-from .model import Pairs, Preferences, Tasks
+from .model import Pairs, Preferences, Tasks, _PREVIEW_TASKS
+from .pipeline_panel import PipelinePanel
 from .remake_view import RemakeView
 from .sidebar import Folder, SidebarWidget
 from .status_bar import StatusBarWidget
@@ -88,6 +102,14 @@ class Window(Editor, QMainWindow):
         self.identity = self.preview_key = None
         self.inspecting = False
         self.message = ""
+        self._closing = False
+        self._pipeline_seq = 0
+        self._active_preset_id: str | None = self.prefs.ui.get("active_preset_id")
+        self._selected_page_id = None
+        self._page_reports: dict[Any, tuple[StageReport, ...]] = {}
+        self._page_diagnostics: dict[Any, PageDiagnostics] = {}
+        self._last_page_outcome: PageOutcome | None = None
+        self.preset_store = PresetStore(self.prefs.path.parent / "presets")
 
         self._theme_mode = self.prefs.ui.get("theme", "dark")
         self._accent_color = self.prefs.ui.get("color", "blue")
@@ -106,6 +128,7 @@ class Window(Editor, QMainWindow):
         self.home()
         self.editor()
         self.configure(self.prefs.cfg, self.prefs.ui)
+        self._init_pipeline_panel()
         self._bind_path_watchers()
         self.apply_theme()
         self._bind_app_shortcuts()
@@ -126,7 +149,7 @@ class Window(Editor, QMainWindow):
         self._app_shortcuts = []
         for key, func in (("preview", self._preview_shortcut), ("export", self.export), ("match", self.match)):
             shortcut = QShortcut(QKeySequence(read(self.controls.desktop[key])), self)
-            shortcut.activated.connect(lambda f=func: f() if self.stack.currentIndex() != 2 else None)
+            shortcut.activated.connect(lambda f=func: f() if self.stack.currentIndex() not in (2, 3) else None)
             self._app_shortcuts.append(shortcut)
 
     def _preview_shortcut(self):
@@ -143,6 +166,7 @@ class Window(Editor, QMainWindow):
         log("info", "desktop_settings_saved", theme=self._theme_mode, zoom=self.zoom)
         self.canvas.preview_on_space = self._app_shortcuts[0].key() == QKeySequence("Space")
         self.controls.show_error("")
+        self.sync_pipeline_panel()
         self.say(self.trx("配置已保存", "Settings saved"))
 
     def trx(self, cn, en):
@@ -174,6 +198,8 @@ class Window(Editor, QMainWindow):
             self.apply_editor_palette(self.palette)
         if hasattr(self, "controls"):
             self.controls.apply_palette(self.palette)
+        if hasattr(self, "pipeline_panel"):
+            self.pipeline_panel.apply_palette(self.palette)
 
     def shell(self):
         wrap = QWidget()
@@ -214,11 +240,13 @@ class Window(Editor, QMainWindow):
     def _on_tab_changed(self, idx: int):
         self.sidebar.set_current_tab(idx)
         for shortcut in getattr(self, "_app_shortcuts", ()):
-            shortcut.setEnabled(idx != 2)
+            shortcut.setEnabled(idx not in (2, 3))
         if idx != 0 and hasattr(self, "candidate"):
             self.candidate.hide()
         if idx == 1 and hasattr(self, "sync_editor_chrome"):
             self.sync_editor_chrome()
+        if idx == 3 and hasattr(self, "pipeline_panel"):
+            self.sync_pipeline_panel()
 
     def _on_output_dir_changed(self, text: str):
         self.saved_pages.clear()
@@ -320,8 +348,13 @@ class Window(Editor, QMainWindow):
                 continue
             try:
                 self.pairs.choose(src_row, action)
+                pid = self.pairs.rows[src_row].raw.page_id
+                self._page_reports.pop(pid, None)
+                self._page_diagnostics.pop(pid, None)
             except ValueError as exc:
                 self.say(exc)
+        if hasattr(self, "pipeline_panel"):
+            self.pipeline_panel.clear_ab_result()
         self.clear_preview()
         self.refresh(selected[0])
         if action == 'unlock' and any(self.pairs.rows[i].decision.locked for i in selected):
@@ -342,6 +375,11 @@ class Window(Editor, QMainWindow):
             )
         except ValueError as exc:
             return self.say(exc)
+        pid = self.pairs.rows[i].raw.page_id
+        self._page_reports.pop(pid, None)
+        self._page_diagnostics.pop(pid, None)
+        if hasattr(self, "pipeline_panel"):
+            self.pipeline_panel.clear_ab_result()
         self.clear_preview()
         self.refresh(i)
         self.candidate.hide()
@@ -357,8 +395,18 @@ class Window(Editor, QMainWindow):
     def selection_changed(self):
         self.populate()
         index = self.current()
-        if self.identity and (index < 0 or self.pairs.rows[index].raw.page_id != self.identity):
+        cur_pid = self.pairs.rows[index].raw.page_id if 0 <= index < len(self.pairs.rows) else None
+        page_changed = cur_pid != self._selected_page_id
+        self._selected_page_id = cur_pid
+        self._pipeline_seq += 1
+        if self.tasks.current and self.tasks.current[0] in ("dry_run", "ab_compare"):
+            self.tasks.cancel()
+        if page_changed and hasattr(self, "pipeline_panel"):
+            self.pipeline_panel.clear_ab_result()
+        if self.identity and (index < 0 or cur_pid != self.identity):
             self.clear_preview()
+        if self.stack.currentIndex() == 3 and hasattr(self, "pipeline_panel"):
+            self.sync_pipeline_panel()
 
     def configure(self, cfg, ui):
         logs_dir = str(self.prefs.path.parent / "logs")
@@ -370,11 +418,11 @@ class Window(Editor, QMainWindow):
             logs_dir=logs_dir,
             output_dir=self.paths[2].text().strip(),
         )
-        if self.stack.count() == 3:
+        if self.stack.count() >= 3 and isinstance(self.stack.widget(2), Controls):
             old = self.stack.widget(2)
             self.stack.removeWidget(old)
             old.deleteLater()
-        self.stack.addWidget(self.controls)
+        self.stack.insertWidget(2, self.controls)
 
         self.split = self.controls.split_switch
         self.split.toggled.connect(self.invalidate)
@@ -408,6 +456,8 @@ class Window(Editor, QMainWindow):
     def render_options_changed(self):
         if self.identity:
             self.clear_preview()
+        self._active_preset_id = None
+        self.sync_pipeline_panel()
 
     def state_text(self, state):
         labels = dict(
@@ -467,9 +517,10 @@ class Window(Editor, QMainWindow):
 
         self.submit("clear", clear, lambda _: self.model.reset_pages())
 
-    def clear_preview(self):
+    def clear_preview(self, *, stash: bool = True):
         self.seq += 1
-        self.stash()
+        if stash:
+            self.stash()
         self.frame = self.identity = self.preview_key = None
         self.canvas.attach(None)
         self.title.clear()
@@ -477,15 +528,19 @@ class Window(Editor, QMainWindow):
 
     @staticmethod
     def preview_signature(pair, cfg):
-        from ..pipeline.plan import compile_plan
         return (pair.raw, pair.top, pair.decision.excluded, compile_plan(cfg).digest)
 
     def invalidate(self):
-        if self.tasks.current and self.tasks.current[0] in ("match", "preview", "preflight"):
+        self._pipeline_seq += 1
+        if self.tasks.current and self.tasks.current[0] in ("match", "preview", "preflight", "dry_run", "ab_compare"):
             self.tasks.cancel()
         self.pairs = Pairs()
         self.saved_pages.clear()
         self.failed_rows.clear()
+        self._page_reports.clear()
+        self._page_diagnostics.clear()
+        self._last_page_outcome = None
+        self._selected_page_id = None
         self.model.reset_pages()
         self.choices.select_page(-1)
         self.candidate.hide()
@@ -493,6 +548,9 @@ class Window(Editor, QMainWindow):
         self.clear_preview()
         self._sync_remake_stats()
         self.sync_editor_chrome()
+        if hasattr(self, "pipeline_panel"):
+            self.pipeline_panel.clear_ab_result()
+            self.sync_pipeline_panel()
 
     def current(self):
         index = self.proxy.mapToSource(self.table.currentIndex())
@@ -539,6 +597,11 @@ class Window(Editor, QMainWindow):
             if not target or QMessageBox.question(self, "Manga Remake", prompt) != QMessageBox.StandardButton.Yes:
                 return self.say(exc)
             self.pairs.choose(i, action, target, True)
+        pid = self.pairs.rows[i].raw.page_id
+        self._page_reports.pop(pid, None)
+        self._page_diagnostics.pop(pid, None)
+        if hasattr(self, "pipeline_panel"):
+            self.pipeline_panel.clear_ab_result()
         self.clear_preview()
         self.refresh(i)
         if action == "replace":
@@ -550,11 +613,20 @@ class Window(Editor, QMainWindow):
         paths = tuple(f.text().strip() for f in self.paths)
         cfg, ui = self.controls.values(paths)
         ui.update(split=self.split.isChecked(), strategy=read(self.strategy))
+        if self._active_preset_id:
+            ui["active_preset_id"] = self._active_preset_id
         return cfg, ui, paths
 
-    def submit(self, name, job, done):
+    def submit(self, name, job, done, *, cfg_override=None):
         try:
-            cfg, ui, paths = self.values()
+            if cfg_override is not None:
+                cfg = cfg_override
+                paths = tuple(f.text().strip() for f in self.paths)
+                ui = dict(self.prefs.ui)
+                ui["split"] = self.split.isChecked()
+                ui["strategy"] = read(self.strategy)
+            else:
+                cfg, ui, paths = self.values()
 
             def run(work, token, notify):
                 return job(work, token, notify, ui, paths)
@@ -564,6 +636,8 @@ class Window(Editor, QMainWindow):
                 return
             self.status_bar.set_running(True, pausable=name == "export")
             self.remake_view.set_matching_enabled(False)
+            if hasattr(self, "pipeline_panel"):
+                self.pipeline_panel.set_busy(True, allow_config=(name == "export"))
             if name == "preview":
                 self.sync_editor_chrome()
             self.last = None
@@ -574,6 +648,8 @@ class Window(Editor, QMainWindow):
         log("error", "desktop_error", task=task, reason=type(exc).__name__)
         if task == "save" or self.stack.currentIndex() == 2:
             self.controls.show_error(str(exc))
+        if task in ("dry_run", "ab_compare") and hasattr(self, "pipeline_panel"):
+            self.pipeline_panel.show_conflict(str(exc))
         self.task_errors[task] = exc
         self.last = exc
         self.say(f"{self.state_text('failed')} ({task}) · {exc}")
@@ -595,6 +671,8 @@ class Window(Editor, QMainWindow):
         self.say(f"{state} · {device} · {elapsed:.1f} s · {details} · FIFO {len(self.queue)}")
 
     def tick(self):
+        if self._closing:
+            return
         pending = len(self.saves.pending)
         self.saves.poll(self.say)
         if len(self.saves.pending) != pending:
@@ -615,6 +693,8 @@ class Window(Editor, QMainWindow):
         self.tasks.current = None
         self.status_bar.set_running(False)
         self.remake_view.set_matching_enabled(True)
+        if hasattr(self, "pipeline_panel"):
+            self.pipeline_panel.set_busy(False)
         try:
             if future.cancelled() or (token.is_cancelled() and name != "export"):
                 self.say(self.state_text("cancelled"))
@@ -626,8 +706,12 @@ class Window(Editor, QMainWindow):
         except Exception as exc:
             self.fail(exc, task=name)
         finally:
-            if name == "preview" and not self.canvas.doc:
-                self.sync_editor_chrome()
+            if not self._closing:
+                if name == "preview" and not self.canvas.doc:
+                    self.sync_editor_chrome()
+                if hasattr(self, "pipeline_panel"):
+                    cur = self.tasks.current
+                    self.pipeline_panel.set_busy(bool(cur), allow_config=bool(cur and cur[0] == "export"))
 
     def save(self):
         self.submit(
@@ -645,14 +729,21 @@ class Window(Editor, QMainWindow):
 
     def imported(self, items):
         cfg, original = items
-        self.clear_preview()
+        cur_cfg = self._current_cfg_safe()
+        geom_changed = changes_geometry_or_mask(cur_cfg, cfg)
+        was_dirty = bool(self.canvas.doc and self.canvas.doc.dirty)
+        if geom_changed and was_dirty and not self.confirm_unsaved_edit_replacement("import"):
+            return
+        self.clear_preview(stash=not (geom_changed and was_dirty))
         self.prefs.original = original
         desktop = original.get("desktop", {})
         self.strategy.setCurrentIndex(max(0, self.strategy.findData(desktop.get("strategy", "name"))))
         self.configure(cfg, desktop)
         for field, value in zip(self.paths, (cfg.matching.raw_dir, cfg.matching.candidate_dir, cfg.output.output_root)):
             field.setText(value or "")
+        self._active_preset_id = desktop.get("active_preset_id")
         self.apply_theme(desktop.get("theme"), desktop.get("color"), desktop.get("zoom"))
+        self.sync_pipeline_panel()
         self.stack.setCurrentIndex(2)
         self.say(self.trx("已导入副本，请核对并保存", "Copy loaded · review and save"))
 
@@ -671,8 +762,14 @@ class Window(Editor, QMainWindow):
         self.pairs.install(*result)
         self.saved_pages.clear()
         self.failed_rows.clear()
+        self._page_reports.clear()
+        self._page_diagnostics.clear()
+        self._last_page_outcome = None
+        if hasattr(self, "pipeline_panel"):
+            self.pipeline_panel.clear_ab_result()
         self.clear_preview()
         self.refresh()
+        self.sync_pipeline_panel()
         self.say(self.counts("excluded" if p.decision.excluded else p.decision.status.value for p in self.pairs.rows))
 
     def save_plan(self):
@@ -698,10 +795,17 @@ class Window(Editor, QMainWindow):
         if i < 0:
             return self.say(self.trx("请先选择一页", "Select a page"))
         pair = self.pairs.rows[i]
-        if self.tasks.current and self.tasks.current[0] != "preview":
+        if self.tasks.current and self.tasks.current[0] not in _PREVIEW_TASKS:
+            return
+        same_dirty = bool(
+            self.canvas.doc
+            and self.canvas.doc.dirty
+            and self.canvas.doc.raw.page_id == pair.raw.page_id
+        )
+        if same_dirty and not self.confirm_unsaved_edit_replacement(stage or "remake"):
             return
         self.tasks.cancel()
-        self.clear_preview()
+        self.clear_preview(stash=not same_dirty)
         self.identity = pair.raw.page_id
         self.title.setText(pair.raw.relative_path)
         self.stack.setCurrentIndex(1)
@@ -715,12 +819,14 @@ class Window(Editor, QMainWindow):
                 out = w.render(pair, t)
             finally:
                 w.runner.recompute = None
-            image = qimage(out.layers.flattened), out.status.value, sorted({r.device for r in out.reports})
-            return self.preview_signature(pair, w.runner.config), image, out.layers
+            reports = tuple(getattr(out, "reports", ()) or ())
+            diag = diagnose_page_outcome(pair, out if isinstance(out, PageOutcome) else reports, w.runner.config)
+            image = qimage(out.layers.flattened), out.status.value, sorted({r.device for r in reports})
+            return self.preview_signature(pair, w.runner.config), image, out.layers, out, reports, diag
 
         def show(result):
-            key, image, layers = result
-            if seq != self.seq:
+            key, image, layers, out, reports, diag = result
+            if self._closing or seq != self.seq:
                 return
             index = self.current()
             if self.identity != pair.raw.page_id or index < 0 or key != self.preview_signature(
@@ -729,9 +835,15 @@ class Window(Editor, QMainWindow):
                 self.clear_preview()
                 return self.say(self.trx("页面或设置已改变，请重新预览", "Preview changed · refresh"))
             self.preview_key = key
+            self._page_reports[pair.raw.page_id] = reports
+            self._page_diagnostics[pair.raw.page_id] = diag
+            if isinstance(out, PageOutcome):
+                self._last_page_outcome = out
             if isinstance(layers, PageLayers):
                 self.canvas.attach(Document(layers, pair.raw, pair.top))
             self.display(image)
+            if self.stack.currentIndex() == 3:
+                self.sync_pipeline_panel()
 
         self.submit("preview", render, show)
 
@@ -803,14 +915,16 @@ class Window(Editor, QMainWindow):
             return self.fail(exc)
 
         def plan(w, t, n, u, p):
-            return preflight(w, pairs, p[2], token=t, edits=edits), p[2], w.runner.config
+            return preflight(w, pairs, paths[2], token=t, edits=edits), paths[2], w.runner.config
 
         def ready(planned):
+            if self._closing:
+                return
             if guard and not guard():
                 return self.say("页面已变化，请重新导出 / Page changed")
             self.confirm(planned)
 
-        self.submit("preflight", plan, ready)
+        self.submit("preflight", plan, ready, cfg_override=cfg)
 
     def _export_targets(self, all_pages: bool, i: int):
         if all_pages:
@@ -875,8 +989,6 @@ class Window(Editor, QMainWindow):
         self.flow = Flow()
 
         def run(w, t, n, u, p):
-            if p[2] != root or w.runner.config != cfg:
-                raise ValueError("配置变化，请重新预检 / Settings changed")
             current = jobs
             if policy == "version":
                 edits = {j.pair.raw.page_id: j.edited for j in jobs if j.edited}
@@ -889,6 +1001,8 @@ class Window(Editor, QMainWindow):
             return result, current
 
         def complete(outcome):
+            if self._closing:
+                return
             result, current = outcome
             failed = [
                 job
@@ -899,7 +1013,7 @@ class Window(Editor, QMainWindow):
             self.retry_batch = (tuple(job.pair for job in failed), cfg, edits) if failed else None
             self.finished(result, current)
 
-        self.submit("export", run, complete)
+        self.submit("export", run, complete, cfg_override=cfg)
 
     def decide(self, summary, jobs, cfg):
         tr = self.trx
@@ -969,10 +1083,362 @@ class Window(Editor, QMainWindow):
         self.status_bar.set_retry_count(len(self.retry_batch[0]) if self.retry_batch else 0)
         self.sync_editor_chrome()
 
+    def _init_pipeline_panel(self) -> None:
+        self.pipeline_panel = PipelinePanel(self.trx, self.palette, self)
+        panel = self.pipeline_panel
+        panel.configChanged.connect(lambda cfg, reason: self.apply_pipeline_config(cfg, reason))
+        panel.presetSelected.connect(self._on_pipeline_preset_selected)
+        panel.presetSaveRequested.connect(self._on_pipeline_preset_save)
+        panel.presetDuplicateRequested.connect(self._on_pipeline_preset_duplicate)
+        panel.presetImportRequested.connect(self._on_pipeline_preset_import)
+        panel.presetExportRequested.connect(self._on_pipeline_preset_export)
+        panel.resetDefaultRequested.connect(self._on_pipeline_reset_default)
+        panel.dryRunRequested.connect(self.pipeline_dry_run)
+        panel.abCompareRequested.connect(self.pipeline_ab_compare)
+        panel.adoptConfigRequested.connect(self._on_pipeline_adopt_config)
+        panel.openPairingRequested.connect(self._on_pipeline_open_pairing)
+        panel.openEditorRequested.connect(self._on_pipeline_open_editor)
+        self.stack.addWidget(panel)
+        self.sync_pipeline_panel()
+
+    def _current_cfg_safe(self) -> ConfigV2:
+        try:
+            return self.values()[0]
+        except (EngineError, ValueError):
+            return self.prefs.cfg
+
+    def _with_live_paths(self, cfg: ConfigV2) -> ConfigV2:
+        paths = tuple(f.text().strip() for f in self.paths)
+        matching = replace(cfg.matching, raw_dir=paths[0], candidate_dir=paths[1])
+        output = replace(cfg.output, output_root=paths[2] or None, overwrite_existing_remake=False)
+        return replace(cfg, matching=matching, output=output)
+
+    def _selected_paired_page(self):
+        i = self.current()
+        if not (0 <= i < len(self.pairs.rows)):
+            self.say(self.trx("请先选择一页", "Select a page"))
+            return None
+        pair = self.pairs.rows[i]
+        if not pair.top or pair.decision.excluded:
+            self.say(self.state_text("excluded" if pair.decision.excluded else "unmatched"))
+            return None
+        return pair
+
+    def sync_pipeline_panel(self) -> None:
+        if not hasattr(self, "pipeline_panel"):
+            return
+        cfg = self._current_cfg_safe()
+        idx = self.current()
+        pair = self.pairs.rows[idx] if 0 <= idx < len(self.pairs.rows) else None
+        pid = pair.raw.page_id if pair is not None else None
+        reports = self._page_reports.get(pid, ()) if pid is not None else ()
+        outcome = (
+            self._last_page_outcome
+            if (self._last_page_outcome is not None and pid is not None and self._last_page_outcome.page_id == pid)
+            else None
+        )
+        edited_count = int(bool(self.canvas.doc and self.canvas.doc.dirty))
+        self.pipeline_panel.set_state(
+            cfg,
+            baseline_cfg=self.prefs.cfg,
+            reports=reports,
+            pairs=self.pairs.rows,
+            edited_count=edited_count,
+            current_pair=pair,
+            current_outcome=outcome,
+            presets=self.preset_store.list_presets(),
+            active_preset_id=self._active_preset_id,
+        )
+        if pid is not None and pid in self._page_diagnostics:
+            self.pipeline_panel.set_diagnostics(self._page_diagnostics[pid], pair.raw.relative_path)
+        elif pair is None:
+            self.pipeline_panel.set_diagnostics(None, "")
+        cur = self.tasks.current
+        self.pipeline_panel.set_busy(bool(cur), allow_config=bool(cur and cur[0] == "export"))
+
+    def confirm_unsaved_edit_replacement(self, reason: str = "") -> bool:
+        doc = self.canvas.doc
+        if not doc or not doc.dirty:
+            return True
+        tr = self.trx
+        box = QMessageBox(self)
+        box.setWindowTitle(tr("未保存的手动编辑", "Unsaved Manual Edits"))
+        box.setText(
+            tr(
+                f"当前页（{doc.raw.display_name}）存在未保存的手动蒙版编辑，\n"
+                "此操作将改变对齐/蒙版并替换当前预览，请选择处理方式：",
+                f"Current page ({doc.raw.display_name}) has unsaved manual edits.\n"
+                "This action changes geometry/mask and replaces the current preview:",
+            )
+        )
+        if reason:
+            box.setInformativeText(f"{tr('触发操作', 'Action')}: {reason}")
+        role = QMessageBox.ButtonRole
+        keep_btn = box.addButton(tr("保留恢复副本", "Keep recovery copy"), role.ActionRole)
+        save_btn = box.addButton(tr("另存工程", "Save MRP as"), role.ActionRole)
+        cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel_btn)
+        box.exec()
+        chosen = box.clickedButton()
+        if chosen is keep_btn:
+            self.stash()
+            log("info", "edit_replacement_confirmed", action="keep_recovery", reason=reason)
+            return True
+        if chosen is save_btn:
+            ok = self._save_as_checked()
+            log(
+                "info",
+                "edit_replacement_confirmed" if ok else "edit_replacement_cancelled",
+                action="save_as",
+                reason=reason,
+                saved=ok,
+            )
+            return ok
+        log("info", "edit_replacement_cancelled", action="cancel", reason=reason)
+        return False
+
+    def apply_pipeline_config(
+        self,
+        new_cfg: ConfigV2,
+        reason: str,
+        *,
+        preset_id: str | None = None,
+    ) -> bool:
+        try:
+            target_cfg = self._with_live_paths(new_cfg)
+            compile_plan(target_cfg)
+        except (EngineError, ValueError) as exc:
+            self.pipeline_panel.show_conflict(str(exc))
+            self.sync_pipeline_panel()
+            return False
+        cur_cfg = self._current_cfg_safe()
+        geom_changed = changes_geometry_or_mask(cur_cfg, target_cfg)
+        if geom_changed and not self.confirm_unsaved_edit_replacement(reason):
+            self.sync_pipeline_panel()
+            return False
+        self.controls.apply_config(target_cfg)
+        self.remake_view.set_threshold_silent(target_cfg.matching.similar_threshold)
+        self._active_preset_id = preset_id
+        if geom_changed:
+            self._pipeline_seq += 1
+            if self.tasks.current and self.tasks.current[0] in _PREVIEW_TASKS:
+                self.tasks.cancel()
+            if self.identity or self.canvas.doc:
+                self.clear_preview(stash=False)
+        self.sync_pipeline_panel()
+        log("info", "pipeline_config_applied", reason=reason, preset_id=preset_id or "", geom_changed=geom_changed)
+        return True
+
+    def _on_pipeline_preset_selected(self, entry: PresetEntry) -> None:
+        try:
+            new_cfg = self._with_live_paths(PresetStore.apply_entry(entry, self.prefs.cfg))
+        except (EngineError, ValueError) as exc:
+            self.pipeline_panel.show_conflict(str(exc))
+            self.sync_pipeline_panel()
+            return
+        if self.apply_pipeline_config(new_cfg, f"preset:{entry.preset_id}", preset_id=entry.preset_id):
+            self.pipeline_panel.clear_conflict()
+            self.say(self.trx(f"已切换预设 · {entry.name}", f"Preset selected · {entry.name}"))
+
+    def _on_pipeline_preset_save(self, name: str, persist_settings: bool) -> None:
+        try:
+            cfg = self.values()[0]
+            entry = self.preset_store.save_preset(name, cfg, overwrite=True, include_params=True)
+        except (OSError, ValueError, EngineError) as exc:
+            self.pipeline_panel.show_conflict(str(exc))
+            return
+        self._active_preset_id = entry.preset_id
+        self.pipeline_panel.clear_conflict()
+        self.sync_pipeline_panel()
+        self.say(self.trx(f"已保存预设 · {entry.name}", f"Preset saved · {entry.name}"))
+        if persist_settings:
+            self.save()
+
+    def _on_pipeline_preset_duplicate(self, source_entry: PresetEntry | None, new_name: str) -> None:
+        try:
+            if source_entry is not None:
+                entry = self.preset_store.duplicate_preset(source_entry, new_name, overwrite=True)
+            else:
+                cfg = self._current_cfg_safe()
+                entry = self.preset_store.save_preset(new_name, cfg, overwrite=True, include_params=True)
+        except (OSError, ValueError, EngineError) as exc:
+            self.pipeline_panel.show_conflict(str(exc))
+            return
+        self._active_preset_id = entry.preset_id
+        self.pipeline_panel.clear_conflict()
+        self.sync_pipeline_panel()
+        self.say(self.trx(f"已复制预设 · {entry.name}", f"Preset duplicated · {entry.name}"))
+
+    def _on_pipeline_preset_import(self) -> None:
+        path = QFileDialog.getOpenFileName(
+            self, self.trx("导入流水线预设", "Import Pipeline Preset"), "", "JSON (*.json)"
+        )[0]
+        if not path:
+            return
+        try:
+            cfg, _data = self.preset_store.import_preset(Path(path), self.prefs.cfg)
+            new_cfg = self._with_live_paths(cfg)
+        except (OSError, ValueError, EngineError) as exc:
+            self.pipeline_panel.show_conflict(str(exc))
+            return
+        if self.apply_pipeline_config(new_cfg, "import_preset"):
+            self.pipeline_panel.clear_conflict()
+            self.say(self.trx(f"已导入预设 · {Path(path).name}", f"Preset imported · {Path(path).name}"))
+
+    def _on_pipeline_preset_export(self) -> None:
+        try:
+            cfg = self.values()[0]
+        except (EngineError, ValueError) as exc:
+            self.pipeline_panel.show_conflict(str(exc))
+            return
+        path = QFileDialog.getSaveFileName(
+            self, self.trx("导出流水线预设", "Export Pipeline Preset"), "pipeline_preset.json", "JSON (*.json)"
+        )[0]
+        if not path:
+            return
+        target = Path(path)
+        if target.suffix.lower() != ".json":
+            target = target.with_suffix(".json")
+        try:
+            self.preset_store.export_preset_file(
+                target, target.stem, cfg, overwrite=True, include_params=True
+            )
+        except (OSError, ValueError, EngineError) as exc:
+            self.pipeline_panel.show_conflict(str(exc))
+            return
+        self.pipeline_panel.clear_conflict()
+        self.say(self.trx(f"已导出预设 · {target.name}", f"Preset exported · {target.name}"))
+
+    def _on_pipeline_reset_default(self) -> None:
+        cur_cfg = self._current_cfg_safe()
+        new_cfg = replace(PresetStore.default_config(cur_cfg), resource=cur_cfg.resource)
+        if self.apply_pipeline_config(new_cfg, "reset_default", preset_id="builtin:compat_default"):
+            self.pipeline_panel.clear_conflict()
+            self.say(self.trx("已恢复默认流水线配置", "Reset to default pipeline"))
+
+    def pipeline_dry_run(self) -> None:
+        pair = self._selected_paired_page()
+        if pair is None:
+            return
+        if self.tasks.current and self.tasks.current[0] not in _PREVIEW_TASKS:
+            self.say(self.trx("请先完成或取消当前任务", "Finish or cancel the current task"))
+            return
+        try:
+            cfg = self.values()[0]
+            digest_val = compile_plan(cfg).digest
+        except (EngineError, ValueError) as exc:
+            self.pipeline_panel.show_conflict(str(exc))
+            return
+        self._pipeline_seq += 1
+        seq = self._pipeline_seq
+
+        def job(w, t, n, u, p):
+            return w.render(pair, t)
+
+        def done(outcome):
+            cur_idx = self.current()
+            try:
+                cur_digest = compile_plan(self.values()[0]).digest
+            except (EngineError, ValueError):
+                cur_digest = None
+            if (
+                self._closing
+                or seq != self._pipeline_seq
+                or not (0 <= cur_idx < len(self.pairs.rows))
+                or self.pairs.rows[cur_idx].raw.page_id != pair.raw.page_id
+                or cur_digest != digest_val
+            ):
+                log("info", "pipeline_dry_run_discarded", page_fp=pair.raw.content_fingerprint[:12])
+                return
+            reports = tuple(getattr(outcome, "reports", ()) or ())
+            diag = diagnose_page_outcome(pair, outcome if isinstance(outcome, PageOutcome) else reports, cfg)
+            self._page_reports[pair.raw.page_id] = reports
+            self._page_diagnostics[pair.raw.page_id] = diag
+            if isinstance(outcome, PageOutcome):
+                self._last_page_outcome = outcome
+            self.sync_pipeline_panel()
+            log("info", "pipeline_dry_run_complete", page_fp=pair.raw.content_fingerprint[:12], reason_code=diag.reason_code)
+
+        self.submit("dry_run", job, done, cfg_override=cfg)
+
+    def pipeline_ab_compare(self, cfg_a: ConfigV2, cfg_b: ConfigV2, label_a: str, label_b: str) -> None:
+        pair = self._selected_paired_page()
+        if pair is None:
+            return
+        if self.tasks.current and self.tasks.current[0] not in _PREVIEW_TASKS:
+            self.say(self.trx("请先完成或取消当前任务", "Finish or cancel the current task"))
+            return
+        try:
+            da, db = compile_plan(cfg_a).digest, compile_plan(cfg_b).digest
+        except (EngineError, ValueError) as exc:
+            self.pipeline_panel.show_conflict(str(exc))
+            return
+        self._pipeline_seq += 1
+        seq = self._pipeline_seq
+
+        def job(w, t, n, u, p):
+            t.check_cancelled(PipelineStage.ALIGN)
+            inputs = dict(base_rgb=load_rgb(pair.raw), top_rgb=load_rgb(pair.top))
+            prev_cfg = w.runner.config
+            try:
+                n("ab_a", 1, 2)
+                w.runner.config = cfg_a
+                out_a = w.render_inputs(pair, t, inputs)
+                n("ab_b", 2, 2)
+                w.runner.config = cfg_b
+                out_b = w.render_inputs(pair, t, inputs)
+            finally:
+                w.runner.config = prev_cfg
+            return compare_ab_outcomes(out_a, out_b, label_a, label_b), out_a, out_b, cfg_a, cfg_b
+
+        def done(res):
+            comp, out_a, out_b, res_a, res_b = res
+            cur_idx = self.current()
+            if (
+                self._closing
+                or seq != self._pipeline_seq
+                or not (0 <= cur_idx < len(self.pairs.rows))
+                or self.pairs.rows[cur_idx].raw.page_id != pair.raw.page_id
+            ):
+                log("info", "pipeline_ab_discarded", page_fp=pair.raw.content_fingerprint[:12])
+                return
+            self.pipeline_panel.set_ab_result(comp, out_a, out_b, res_a, res_b)
+            log("info", "pipeline_ab_complete", page_fp=pair.raw.content_fingerprint[:12],
+                digest_a=da[:12], digest_b=db[:12], mask_diff_px=comp.mask_diff_px)
+
+        self.submit("ab_compare", job, done, cfg_override=cfg_a)
+
+    def _on_pipeline_adopt_config(self, cfg: ConfigV2, label: str) -> None:
+        if self.apply_pipeline_config(cfg, f"adopt:{label}"):
+            self.say(self.trx(f"已采用方案 · {label}", f"Adopted scheme · {label}"))
+
+    def open_pipeline_diagnostics(self) -> None:
+        self.stack.setCurrentIndex(3)
+        self.pipeline_panel.inspector_tabs.set_current_index(2)
+        self.sync_pipeline_panel()
+
+    def _on_pipeline_open_pairing(self) -> None:
+        self.stack.setCurrentIndex(0)
+        if self.current() < 0 and self.pairs.rows:
+            self._select_source_row(0)
+        self.show_choices()
+
+    def _on_pipeline_open_editor(self) -> None:
+        self.stack.setCurrentIndex(1)
+        i = self.current()
+        if not (0 <= i < len(self.pairs.rows)):
+            return
+        pair = self.pairs.rows[i]
+        if self.canvas.doc is None or self.canvas.doc.raw.page_id != pair.raw.page_id:
+            self.preview()
+
     def closeEvent(self, event):  # noqa: N802
         if not self.leave():
             event.ignore()
             return
+        self._closing = True
+        self.seq += 1
+        self._pipeline_seq += 1
         self.timer.stop()
         self.model.clock.stop()
         self.tasks.close()

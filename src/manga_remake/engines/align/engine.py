@@ -71,8 +71,17 @@ def _report(coarse, prepared, config, elapsed, coarse_ms, page):
     if review or poor or reason:
         warnings.append(WARN_ALIGN_NEEDS_REVIEW)
     grade = "poor" if poor else "warning" if warnings else "good"
-    detail = dict(coarse=m, coarse_ms=coarse_ms, coarse_reason=coarse.reason,
-                  grade=grade, refinement=prepared.details)
+    valid_px = int(np.count_nonzero(prepared.valid))
+    total_px = int(prepared.valid.size)
+    detail = dict(
+        coarse=m, coarse_ms=coarse_ms, coarse_reason=coarse.reason,
+        grade=grade, refinement=prepared.details,
+        raw_objs=int(sum(map(len, prepared.raw or ()))),
+        prior_used=prepared.prior is not None,
+        prior_px=int(np.count_nonzero(prepared.prior >= 128)) if prepared.prior is not None else 0,
+        valid_px=valid_px, total_px=total_px,
+        in_bounds_pct=round(100.0 * valid_px / max(1, total_px), 2),
+    )
     return StageReport(page, STAGE, config.align.algorithm_id, coarse.route, prepared.device,
                        elapsed, tuple(warnings), reason, details=detail)
 
@@ -88,7 +97,8 @@ class AlignmentEngine:
         version = f"3:{model_digest}:{provider_key(manager)}:{provider_key(layout)}"
         self.spec = StageSpec("align.geometry", version, STAGE, ("base_rgb", "top_rgb"),
                               ("align_result", "raw_layout", "ctd_backup"), device_requirement=layout.requested_device,
-                              nullable=("raw_layout", "ctd_backup"))
+                              nullable=("raw_layout", "ctd_backup"),
+                              lock_reason="必需的几何对齐阶段，为后续分割和合成提供底图坐标系输入")
 
     def _refine(self, base, selected, prior, native_prior, manual, ctx, steps):
         cfg, token = ctx.config, ctx.cancel_token

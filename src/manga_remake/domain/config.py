@@ -366,6 +366,7 @@ class ConfigV2:
     unknown_fields: dict[str, Any] = field(default_factory=dict)
     warnings: tuple[str, ...] = field(default_factory=tuple)
     operations: tuple[tuple[str, str, str], ...] = ()
+    stage_order: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         self.validate()
@@ -376,6 +377,10 @@ class ConfigV2:
                        not all(isinstance(v, str) and v for v in row) for row in self.operations)
                 or len({row[0] for row in self.operations}) != len(self.operations)):
             raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Invalid operations")
+        if (not isinstance(self.stage_order, tuple)
+                or any(not isinstance(s, str) or not s.strip() for s in self.stage_order)
+                or len(set(self.stage_order)) != len(self.stage_order)):
+            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Invalid stage_order")
         impl, version = self.mask.coverage_impl, self.mask.coverage_version
         if not isinstance(impl, str) or not isinstance(version, str) or bool(impl) != bool(version):
             raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Incomplete mask implementation")
@@ -457,7 +462,7 @@ def encode_khl1_options(align: AlignConfig, mask: MaskConfig) -> bytes:
     )
 
 
-_V2_KNOWN_TOP_KEYS = frozenset({"operations", "version", "matching", "align", "mask", "output", "resource", "enhance"})
+_V2_KNOWN_TOP_KEYS = frozenset({"operations", "stage_order", "version", "matching", "align", "mask", "output", "resource", "enhance"})
 _V1_MATCHER_TO_ID = {
     MatcherModel.RESNET50: AlgorithmId.MATCHER_RESNET50,
     MatcherModel.DINOV2: AlgorithmId.MATCHER_DINOV2,
@@ -484,6 +489,10 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
     rows = raw.get("operations", ())
     if not isinstance(rows, (tuple, list)) or not all(isinstance(row, (tuple, list)) for row in rows):
         raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Expected operation list")
+    order_raw = raw.get("stage_order", ())
+    if (not isinstance(order_raw, (tuple, list))
+            or any(not isinstance(s, str) or not s.strip() for s in order_raw)):
+        raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Expected stage_order list of strings")
     ms = _require_section(raw, "matching")
     al = _require_section(raw, "align")
     mk = _require_section(raw, "mask")
@@ -574,6 +583,7 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
         version=CONFIG_V2_VERSION,
         matching=matching,
         operations=tuple(tuple(row) for row in rows),
+        stage_order=tuple(order_raw),
         align=align,
         mask=mask,
         output=output,

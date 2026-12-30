@@ -69,11 +69,15 @@ def describe_plan(cfg):
     selected = {row[0]: row[1:] for row in cfg.operations}
     stages = [dict(slot=s.stage_id, operations={k: selected.get(k, ("builtin", "1"))
                                                 for k in SLOTS.get(s.stage_id, ())}, implementation=implementations[s.stage_id], enabled=s.enabled,
-                   inputs=s.inputs, outputs=s.outputs, bypass=dict(s.passthrough) if not s.enabled else {})
+                   inputs=s.inputs, outputs=s.outputs, bypass=dict(s.passthrough) if not s.enabled else {},
+                   reorder_group=s.reorder_group, coord_space=s.coord_space, lock_reason=s.lock_reason)
               for s in graph.ordered_specs]
     values = config_dict(cfg)
-    return dict(ok=True, digest=plan.digest, stages=stages, alignment=values["align"],
-                mask=values["mask"], matcher=cfg.matching.matcher_id, exporter=cfg.output.exporter_id)
+    result = dict(ok=True, digest=plan.digest, stages=stages, alignment=values["align"],
+                  mask=values["mask"], matcher=cfg.matching.matcher_id, exporter=cfg.output.exporter_id)
+    if cfg.stage_order:
+        result["stage_order"] = list(cfg.stage_order)
+    return result
 
 
 def run(args):

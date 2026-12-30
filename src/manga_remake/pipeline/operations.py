@@ -18,15 +18,19 @@ SLOTS = {
 OWNERS = {key: stage for stage, keys in SLOTS.items() for key in keys}
 
 
-def resolve_operations(config):
+def resolve_operations(config, registry=None):
     if not config.operations:
         return {}
     from .plan import BUILTINS
+    reg = registry or BUILTINS
     result = {}
     for slot, impl, version in config.operations:
+        if slot == "enhance.filter":
+            reg.resolve(slot, impl, version)
+            continue
         if slot not in OWNERS:
             raise ValueError(f"Unknown operation {slot}")
-        result[slot] = BUILTINS.resolve(slot, impl, version)
+        result[slot] = reg.resolve(slot, impl, version)
     return result
 
 

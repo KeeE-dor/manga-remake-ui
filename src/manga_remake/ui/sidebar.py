@@ -16,6 +16,7 @@ _NAV_ITEMS = (
     ("重嵌", "Remake"),
     ("编辑", "Editor"),
     ("设置", "Settings"),
+    ("流水线", "Pipeline"),
 )
 
 _FOLDER_SPECS = (

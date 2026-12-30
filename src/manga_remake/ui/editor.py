@@ -26,6 +26,7 @@ from ..editor.canvas import Canvas, ReferenceCanvas
 from ..editor.saves import Saves
 from ..storage.files import REGION, digest, log, open_project
 from .delegates import EditorQueueDelegate
+from .model import _PREVIEW_TASKS
 from .status_bar import _ElidedLabel
 from .table import ROLE_ROW_INDEX, EditorQueueModel
 from .theme import Palette, get_palette
@@ -462,7 +463,7 @@ class Editor:
         self._sync_ed_queue(self.canvas.doc)
 
     def can_switch_page(self):
-        if self.tasks.current and self.tasks.current[0] != "preview":
+        if self.tasks.current and self.tasks.current[0] not in _PREVIEW_TASKS:
             return False
         doc = self.canvas.doc
         if not doc or not doc.dirty or self.controls.desktop["auto_save"].isChecked():
@@ -509,6 +510,10 @@ class Editor:
         menu = self._make_menu()
         for cn, en, stage in _REMAKE_STAGES:
             menu.addAction(self._tr(cn, en)).triggered.connect(lambda _=False, s=stage: self.preview(s))
+        menu.addSeparator()
+        menu.addAction(self._tr("流水线管理 / 诊断...", "Pipeline / Diagnostics...")).triggered.connect(
+            self.open_pipeline_diagnostics
+        )
         pos = self.ed_remake_menu_btn.mapToGlobal(self.ed_remake_menu_btn.rect().bottomLeft())
         menu.exec(pos)
 
@@ -521,6 +526,10 @@ class Editor:
         menu.addSeparator()
         menu.addAction(tr("撤销", "Undo")).triggered.connect(lambda: self.canvas.history(False))
         menu.addAction(tr("重做", "Redo")).triggered.connect(lambda: self.canvas.history(True))
+        menu.addSeparator()
+        menu.addAction(tr("流水线管理 / 诊断...", "Pipeline / Diagnostics...")).triggered.connect(
+            self.open_pipeline_diagnostics
+        )
         pos = self.ed_more_btn.mapToGlobal(self.ed_more_btn.rect().bottomRight())
         menu.exec(pos)
 
@@ -667,16 +676,23 @@ class Editor:
         self.canvas.update()
         self._sync_ed_controls()
 
-    def save_as(self):
+    def _save_as_checked(self) -> bool:
         doc = self.canvas.doc
-        if doc:
-            name = QFileDialog.getSaveFileName(self, "New MRP", doc.raw.display_name + ".mrp", "MRP (*.mrp)")[0]
-            if name:
-                target = Path(name).with_suffix(".mrp")
-                if target.exists():
-                    return self.say("请选择新文件名 / Choose a new name")
-                self.saves.submit(doc, target)
-                self.sync_editor_chrome()
+        if not doc:
+            return False
+        name = QFileDialog.getSaveFileName(self, "New MRP", doc.raw.display_name + ".mrp", "MRP (*.mrp)")[0]
+        if not name:
+            return False
+        target = Path(name).with_suffix(".mrp")
+        if target.exists():
+            self.say("请选择新文件名 / Choose a new name")
+            return False
+        self.saves.submit(doc, target)
+        self.sync_editor_chrome()
+        return True
+
+    def save_as(self):
+        self._save_as_checked()
 
     def recover(self):
         name = QFileDialog.getOpenFileName(self, "Recovery", str(self.saves.folder), "MRP (*.mrp)")[0]

@@ -46,14 +46,27 @@ class StageSpec:
     passthrough: tuple[tuple[str, str], ...] = ()
     nullable: tuple[str, ...] = ()
     port_types: tuple[tuple[str, str], ...] = ()
+    coord_space: str = "base_aligned"
+    reorder_group: str = ""
+    serial_port: tuple[str, str] | None = None
+    lock_reason: str = ""
 
     def validate_ports(self):
         if not set(self.nullable).issubset(self.outputs):
             raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, f"{self.stage_id}: unknown nullable port")
+        types = dict(self.port_types)
+        if self.serial_port is not None:
+            if (not isinstance(self.serial_port, tuple) or len(self.serial_port) != 2
+                    or self.serial_port[0] not in self.inputs or self.serial_port[1] not in self.outputs):
+                raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG,
+                                  f"{self.stage_id}: invalid serial_port {self.serial_port!r}")
+            in_p, out_p = self.serial_port
+            if (in_p in types or out_p in types) and types.get(in_p) != types.get(out_p):
+                raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG,
+                                  f"{self.stage_id}: incompatible serial_port types for {in_p} -> {out_p}")
         if self.enabled and not self.passthrough:
             return
         routes = dict(self.passthrough)
-        types = dict(self.port_types)
         if any(types.get(src) != types.get(dst) for dst, src in routes.items()):
             raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Incompatible bypass types")
         valid = (self.optional and self.has_passthrough and bool(routes)
