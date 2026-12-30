@@ -605,3 +605,275 @@ def test_coarse_check_patch_xfeat_fallback_boundaries(monkeypatch):
         assert result.route == exp_route
         assert result.reason == exp_reason
         np.testing.assert_array_equal(result.image, init_img if exp_img is None else exp_img)
+
+
+class GpuLayout(Layout):
+    requested_device = actual_device = "cuda"
+    allow_cpu_fallback = True
+
+
+def _gpu_manager(actual_device="cuda", allow_cpu_fallback=True):
+    return SimpleNamespace(requested_device="cuda", actual_device=actual_device,
+                           allow_cpu_fallback=allow_cpu_fallback,
+                           get_session=lambda _: SimpleNamespace(session=object()))
+
+
+def test_overlap_coarse_matches_serial_and_runs_concurrently(monkeypatch):
+    import threading
+
+    data = _inputs()
+    real_coarse = engine.coarse_align
+    coarse_entered, gpu_entered = threading.Event(), threading.Event()
+    coarse_calls, ctd_calls = [], []
+
+    def fake_ctd(manager, rgb, cfg, token):
+        ctd_calls.append(rgb.shape)
+        if coarse_calls_barrier[0] and len(ctd_calls) == 1:
+            gpu_entered.set()
+            assert coarse_entered.wait(timeout=2.0), "coarse_align did not overlap with CTD"
+        return np.full(rgb.shape[:2], 15 * len(ctd_calls), np.uint8)
+
+    def fake_coarse(base, top, manager, ctx):
+        coarse_calls.append((base.shape, top.shape))
+        if coarse_calls_barrier[0]:
+            coarse_entered.set()
+            assert gpu_entered.wait(timeout=2.0), "CTD did not overlap with coarse_align"
+        return real_coarse(base, top, manager, ctx)
+
+    coarse_calls_barrier = [False]
+    monkeypatch.setattr(engine, "_ctd", fake_ctd)
+    monkeypatch.setattr(engine, "coarse_align", fake_coarse)
+
+    serial_layout, overlap_layout = GpuLayout(), GpuLayout()
+    mgr = _gpu_manager()
+    ctx = _ctx(roma_refine=True, manual_mode=False)
+
+    serial_out = AlignmentEngine(mgr, serial_layout, overlap_coarse=False).run(data, ctx)
+    assert len(coarse_calls) == 1 and ctd_calls == [data["base_rgb"].shape, data["top_rgb"].shape]
+
+    coarse_calls.clear()
+    ctd_calls.clear()
+    coarse_calls_barrier[0] = True
+    overlap_out = AlignmentEngine(mgr, overlap_layout, overlap_coarse=True).run(data, ctx)
+
+    assert len(coarse_calls) == 1 and ctd_calls == [data["base_rgb"].shape, data["top_rgb"].shape]
+    s_res, o_res = serial_out["align_result"], overlap_out["align_result"]
+    np.testing.assert_array_equal(o_res.aligned_top, s_res.aligned_top)
+    np.testing.assert_array_equal(o_res.valid_mask, s_res.valid_mask)
+    np.testing.assert_array_equal(o_res.warped_prior, s_res.warped_prior)
+    assert overlap_out["raw_layout"] == serial_out["raw_layout"]
+    np.testing.assert_array_equal(overlap_out["ctd_backup"][0], serial_out["ctd_backup"][0])
+    np.testing.assert_array_equal(overlap_out["ctd_backup"][1], serial_out["ctd_backup"][1])
+    assert overlap_out["report"].details["coarse"] == serial_out["report"].details["coarse"]
+    assert overlap_out["report"].warning_codes == serial_out["report"].warning_codes
+    assert overlap_out["report"].actual_algorithm == serial_out["report"].actual_algorithm
+    assert overlap_out["cacheable"] is serial_out["cacheable"] is True
+
+
+@pytest.mark.parametrize("inject_error", [
+    lambda: RuntimeError("detector down"),
+    lambda: EngineError(PipelineStage.ALIGN, ErrorCode.EXTERNAL_TOOL_FAILED, "roma down"),
+])
+def test_overlap_coarse_refine_failure_falls_back_identically(monkeypatch, inject_error):
+    from manga_remake.domain.errors import WARN_ALIGN_FALLBACK, WARN_ALIGN_NEEDS_REVIEW
+
+    data = _inputs()
+    ctd_calls = []
+
+    def fake_ctd(manager, rgb, cfg, token):
+        ctd_calls.append(rgb.shape)
+        return np.full(rgb.shape[:2], 10 * len(ctd_calls), np.uint8)
+
+    def fail(*args, **kwargs):
+        raise inject_error()
+
+    monkeypatch.setattr(engine, "_ctd", fake_ctd)
+    mgr = _gpu_manager()
+    s_layout, o_layout = GpuLayout(), GpuLayout()
+    s_layout.get_detector = fail
+    o_layout.get_detector = fail
+
+    s_out = AlignmentEngine(mgr, s_layout, overlap_coarse=False).run(data, _ctx())
+    s_calls = list(ctd_calls)
+    ctd_calls.clear()
+    o_out = AlignmentEngine(mgr, o_layout, overlap_coarse=True).run(data, _ctx())
+
+    assert ctd_calls == s_calls == [data["base_rgb"].shape, data["top_rgb"].shape, data["base_rgb"].shape]
+    s_res, o_res = s_out["align_result"], o_out["align_result"]
+    assert o_res.route == s_res.route == "ctd_fallback"
+    assert o_out["cacheable"] is False and s_out["cacheable"] is False
+    assert WARN_ALIGN_FALLBACK in o_out["report"].warning_codes
+    assert WARN_ALIGN_NEEDS_REVIEW in o_out["report"].warning_codes
+    np.testing.assert_array_equal(o_res.aligned_top, s_res.aligned_top)
+    np.testing.assert_array_equal(o_res.valid_mask, s_res.valid_mask)
+    np.testing.assert_array_equal(o_res.warped_prior, s_res.warped_prior)
+
+
+def test_overlap_coarse_detection_stage_fallback(monkeypatch):
+    from manga_remake.engines.mask import engine as mask_engine
+    from manga_remake.engines.mask.engine import DetectionStage
+
+    data = _inputs()
+    mgr = _gpu_manager()
+    layout = GpuLayout()
+    monkeypatch.setattr(engine, "_ctd", lambda m, rgb, c, t: np.full(rgb.shape[:2], 21, np.uint8))
+    align_out = AlignmentEngine(mgr, layout, overlap_coarse=True).run(data, _ctx())
+
+    def fail_detector():
+        raise RuntimeError("top detect fail")
+
+    fail_layout = GpuLayout()
+    fail_layout.get_detector = fail_detector
+    monkeypatch.setattr(mask_engine, "predict_prob_map",
+                        lambda sess, img, **kw: np.full(img.shape[:2], 99, np.uint8))
+
+    det_stage = DetectionStage(mgr, fail_layout)
+    det_out = det_stage.run(dict(align_result=align_out["align_result"],
+                                 ctd_backup=align_out["ctd_backup"]), _ctx())
+    assert det_out["cacheable"] is False
+    np.testing.assert_array_equal(det_out["detection_failure"][0], align_out["ctd_backup"][0])
+    np.testing.assert_array_equal(det_out["detection_failure"][1],
+                                  np.maximum(align_out["ctd_backup"][1], 99))
+
+    strict_layout = GpuLayout()
+    strict_layout.allow_cpu_fallback = False
+    strict_layout.get_detector = fail_detector
+    strict_cfg = replace(_ctx().config, resource=replace(_ctx().config.resource, allow_cpu_fallback=False))
+    with pytest.raises(EngineError) as caught:
+        DetectionStage(mgr, strict_layout).run(
+            dict(align_result=align_out["align_result"], ctd_backup=align_out["ctd_backup"]),
+            StageContext(strict_cfg),
+        )
+    assert caught.value.code == ErrorCode.EXTERNAL_TOOL_FAILED
+
+
+def test_overlap_coarse_strict_policy_and_no_fallback_drain(monkeypatch):
+    import threading
+
+    data = _inputs()
+    coarse_calls = []
+    coarse_started, coarse_finished = threading.Event(), threading.Event()
+    real_coarse = engine.coarse_align
+
+    def tracked_coarse(base, top, manager, ctx):
+        coarse_started.set()
+        coarse_calls.append(1)
+        try:
+            return real_coarse(base, top, manager, ctx)
+        finally:
+            coarse_finished.set()
+
+    monkeypatch.setattr(engine, "coarse_align", tracked_coarse)
+    monkeypatch.setattr(engine, "_ctd", lambda m, rgb, c, t: np.full(rgb.shape[:2], 12, np.uint8))
+
+    strict_cfg = replace(_ctx().config, resource=replace(_ctx().config.resource, allow_cpu_fallback=False))
+    permissive_mgr = _gpu_manager(allow_cpu_fallback=True)
+    with pytest.raises(EngineError) as caught:
+        AlignmentEngine(permissive_mgr, GpuLayout(), overlap_coarse=True).run(data, StageContext(strict_cfg))
+    assert caught.value.code == ErrorCode.INVALID_CONFIG
+    assert coarse_calls == []
+
+    strict_mgr = _gpu_manager(allow_cpu_fallback=False)
+    strict_layout = GpuLayout()
+    strict_layout.allow_cpu_fallback = False
+
+    def fail_after_coarse_starts():
+        assert coarse_started.wait(timeout=2.0), "background coarse task did not start"
+        raise EngineError(PipelineStage.ALIGN, ErrorCode.EXTERNAL_TOOL_FAILED, "strict roma failure")
+
+    strict_layout.get_detector = fail_after_coarse_starts
+    with pytest.raises(EngineError) as caught:
+        AlignmentEngine(strict_mgr, strict_layout, overlap_coarse=True).run(data, StageContext(strict_cfg))
+    assert caught.value.code == ErrorCode.EXTERNAL_TOOL_FAILED
+    assert coarse_finished.is_set(), "background coarse task was not drained before returning"
+
+
+def test_overlap_coarse_cancel_drains_and_retries_cleanly(monkeypatch):
+    import threading
+    import time
+    from manga_remake.domain import PageBusinessStatus, PageRef, PairDecision, CropRegion, VersionGuard
+    from manga_remake.pipeline import SerialPipelineRunner, BoundedMemoryCache, PipelineGraph
+    from manga_remake.pipeline.stage import CancelToken
+
+    data = _inputs()
+    real_coarse = engine.coarse_align
+    coarse_entered, coarse_finished = threading.Event(), threading.Event()
+    should_cancel = [True]
+
+    def fake_coarse(base, top, manager, ctx):
+        coarse_entered.set()
+        if should_cancel[0]:
+            time.sleep(0.03)
+        try:
+            return real_coarse(base, top, manager, ctx)
+        finally:
+            coarse_finished.set()
+
+    def fake_ctd(manager, rgb, cfg, token):
+        if should_cancel[0]:
+            assert coarse_entered.wait(timeout=2.0)
+            token.cancel()
+            token.check_cancelled(PipelineStage.ALIGN)
+        return np.full(rgb.shape[:2], 17, np.uint8)
+
+    monkeypatch.setattr(engine, "coarse_align", fake_coarse)
+    monkeypatch.setattr(engine, "_ctd", fake_ctd)
+
+    raw = PageRef("base", "1", "1", "a", CropRegion.FULL)
+    top = PageRef("translation", "2", "2", "b", CropRegion.FULL)
+    pair = PairDecision.manual(raw.page_id, top.page_id)
+    stage = AlignmentEngine(_gpu_manager(), GpuLayout(), overlap_coarse=True)
+    graph = PipelineGraph([stage], frozenset(stage.spec.inputs))
+    cache = BoundedMemoryCache()
+    runner = SerialPipelineRunner(_ctx().config, cache=cache)
+
+    first = runner.run_page(graph, raw, pair, data, VersionGuard("a3", 1, 0),
+                            matched_ref=top, cancel_token=CancelToken())
+    assert first.status == PageBusinessStatus.CANCELLED
+    assert first.error is not None and first.error.code == ErrorCode.CANCELLED
+    assert coarse_finished.is_set(), "background coarse task leaked past cancellation"
+    assert cache.stats()["entries"] == 0
+
+    should_cancel[0] = False
+    second = runner.run_page(graph, raw, pair, data, VersionGuard("a3", 1, 0),
+                             matched_ref=top, cancel_token=CancelToken())
+    third = runner.run_page(graph, raw, pair, data, VersionGuard("a3", 1, 0),
+                            matched_ref=top, cancel_token=CancelToken())
+    assert not second.reports[0].cache_hit and third.reports[0].cache_hit
+
+
+@pytest.mark.parametrize("mask_kw,align_id,use_gpu,layout_dev,mgr_dev,manual,expected", [
+    (dict(roma_refine=False), Id.ALIGN_DIRECT_RESIZE, True, "cuda", "cuda", False, False),
+    (dict(koharu_layout=False), Id.ALIGN_DIRECT_RESIZE, True, "cuda", "cuda", False, False),
+    (dict(roma_refine=True), Id.ALIGN_XFEAT_HOMOGRAPHY, True, "cuda", "cuda", False, False),
+    (dict(model_id=Id.MASK_FULL_TOP), Id.ALIGN_DIRECT_RESIZE, True, "cuda", "cuda", False, False),
+    (dict(roma_refine=True), Id.ALIGN_DIRECT_RESIZE, False, "cuda", "cuda", False, False),
+    (dict(roma_refine=True), Id.ALIGN_DIRECT_RESIZE, True, "cpu", "cuda", False, False),
+    (dict(roma_refine=True), Id.ALIGN_DIRECT_RESIZE, True, "cuda", "cpu", False, False),
+    (dict(roma_refine=True), Id.ALIGN_DIRECT_RESIZE, True, "cuda", "cuda", False, True),
+    (dict(roma_refine=True), Id.ALIGN_DIRECT_RESIZE, True, "cuda", None, False, True),
+    (dict(roma_refine=True), Id.ALIGN_DIRECT_RESIZE, True, "cuda", "cpu", True, True),
+])
+def test_should_overlap_coarse_policy_matrix(mask_kw, align_id, use_gpu, layout_dev, mgr_dev, manual, expected):
+    cfg = ConfigV2(
+        mask=MaskConfig(**mask_kw, manual_mode=manual),
+        align=replace(ConfigV2().align, algorithm_id=align_id),
+        resource=replace(ConfigV2().resource, use_gpu_directml=use_gpu),
+    )
+    layout = SimpleNamespace(requested_device="cpu" if layout_dev == "cpu" else "cuda",
+                             actual_device=layout_dev, allow_cpu_fallback=True)
+    mgr = SimpleNamespace(requested_device="cpu" if mgr_dev == "cpu" else "cuda",
+                          actual_device=mgr_dev, allow_cpu_fallback=True)
+    stage = AlignmentEngine(mgr, layout, overlap_coarse=None)
+    roma = cfg.mask.koharu_layout and cfg.mask.roma_refine
+    assert stage._should_overlap_coarse(StageContext(cfg), manual, roma) is expected
+
+
+@pytest.mark.parametrize("load_count,expected", [(0, True), (1, False)])
+def test_should_overlap_coarse_cold_start_layout(load_count, expected):
+    cfg = _ctx(roma_refine=True, manual_mode=False).config
+    layout = SimpleNamespace(requested_device="auto", actual_device="cpu",
+                             detector_load_count=load_count, allow_cpu_fallback=True)
+    mgr = _gpu_manager()
+    stage = AlignmentEngine(mgr, layout, overlap_coarse=None)
+    assert stage._should_overlap_coarse(StageContext(cfg), False, True) is expected

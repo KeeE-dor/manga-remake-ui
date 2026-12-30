@@ -1,6 +1,8 @@
 """P4 boundary: coarse diagnostics plus the exact input to the P5 detector."""
 from dataclasses import dataclass
 from hashlib import sha256
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import time
 
 import numpy as np
@@ -16,6 +18,57 @@ from ...pipeline.stage import StageSpec
 from .coarse import coarse_align
 
 STAGE = PipelineStage.ALIGN
+
+_COARSE_POOL: ThreadPoolExecutor | None = None
+_COARSE_POOL_LOCK = threading.Lock()
+
+
+def _get_coarse_pool() -> ThreadPoolExecutor:
+    global _COARSE_POOL
+    if _COARSE_POOL is None:
+        with _COARSE_POOL_LOCK:
+            if _COARSE_POOL is None:
+                _COARSE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="align-coarse")
+    return _COARSE_POOL
+
+
+def _run_coarse_timed(base, top, manager, ctx):
+    start = time.monotonic()
+    coarse = coarse_align(base, top, manager, ctx)
+    return coarse, round((time.monotonic() - start) * 1000)
+
+
+def _drain_future(future) -> None:
+    if future.cancel():
+        return
+    try:
+        future.result()
+    except Exception:
+        pass
+
+
+def _submit_coarse(base, top, manager, ctx):
+    future = _get_coarse_pool().submit(_run_coarse_timed, base, top, manager, ctx)
+    joined = []
+
+    def join():
+        if not joined:
+            joined.append(future.result())
+        return joined[0]
+
+    def drain():
+        if not joined:
+            _drain_future(future)
+
+    return join, drain
+
+
+def _is_non_cpu_device(service) -> bool:
+    if service is None or getattr(service, "requested_device", "cpu") == "cpu":
+        return False
+    if getattr(service, "detector_load_count", 1) == 0:
+        return True
+    return getattr(service, "actual_device", None) != "cpu"
 
 
 @dataclass
@@ -77,9 +130,10 @@ def _report(coarse, prepared, config, elapsed, coarse_ms, page):
 
 
 class AlignmentEngine:
-    def __init__(self, manager, layout, *, model_digest=None):
+    def __init__(self, manager, layout, *, model_digest=None, overlap_coarse: bool | None = None):
         self.manager = manager
         self.layout = layout
+        self._overlap_coarse = overlap_coarse
         if model_digest is None:
             manifest = load_models_manifest()
             hashes = "".join(v.sha256 for k, v in manifest.items() if k.startswith(("ctd.", "xfeat_", "roma.", "koharu.")))
@@ -104,7 +158,51 @@ class AlignmentEngine:
         details.update(raw_ms=raw_ms, roma_ms=ms, tone_status=tone, flags=flags)
         return Prepared(image, valid, merged, raw, details, self.layout.actual_device)
 
-    def _prepare(self, base, top, processed, ctx):
+    def _should_overlap_coarse(self, ctx, manual, roma) -> bool:
+        if self._overlap_coarse is False:
+            return False
+        cfg = ctx.config.mask
+        full_top = cfg.model_id == Id.MASK_FULL_TOP and not manual
+        if ctx.config.align.algorithm_id != Id.ALIGN_DIRECT_RESIZE or not roma or full_top:
+            return False
+        if self._overlap_coarse is True:
+            return True
+        if not ctx.config.resource.use_gpu_directml:
+            return False
+        if not _is_non_cpu_device(self.layout):
+            return False
+        return manual or _is_non_cpu_device(self.manager)
+
+    def _run_overlapped(self, base, top, manual, ctx):
+        cfg = ctx.config.mask
+        if not manual:
+            check_provider_policy(self.manager, ctx.config, STAGE)
+        if cfg.koharu_layout:
+            check_provider_policy(self.layout, ctx.config, STAGE)
+        join_coarse, drain_coarse = _submit_coarse(base, top, self.manager, ctx)
+        try:
+            prepared = self._prepare(base, top, None, ctx, join_coarse=join_coarse)
+            coarse, coarse_ms = join_coarse()
+            return coarse, coarse_ms, prepared
+        finally:
+            drain_coarse()
+
+    def _run_serial(self, base, top, start, ctx):
+        result_coarse = coarse_align(base, top, self.manager, ctx)
+        elapsed_coarse = round((time.monotonic() - start) * 1000)
+        ctx.cancel_token.check_cancelled(STAGE)
+        prep = self._prepare(base, top, result_coarse.image, ctx)
+        return result_coarse, elapsed_coarse, prep
+
+    def _execute_align(self, base, top, start, ctx):
+        cfg = ctx.config.mask
+        manual = cfg.manual_mode or cfg.model_id == Id.MASK_BLANK_PROJECT
+        roma = cfg.koharu_layout and cfg.roma_refine
+        if self._should_overlap_coarse(ctx, manual, roma):
+            return self._run_overlapped(base, top, manual, ctx)
+        return self._run_serial(base, top, start, ctx)
+
+    def _prepare(self, base, top, processed, ctx, *, join_coarse=None):
         cfg, token = ctx.config.mask, ctx.cancel_token
         manual = cfg.manual_mode or cfg.model_id == Id.MASK_BLANK_PROJECT
         roma = cfg.koharu_layout and cfg.roma_refine
@@ -125,6 +223,8 @@ class AlignmentEngine:
             return _local(processed, prior, "ctd_direct")
         try:
             prepared = self._refine(base, selected, prior, second, manual, ctx)
+            if join_coarse is not None:
+                processed = join_coarse()[0].image
             if not manual:
                 prepared.backup = (processed, prior)
             return prepared
@@ -136,6 +236,8 @@ class AlignmentEngine:
                 if isinstance(error, EngineError):
                     raise
                 raise inference_failure(STAGE, "Layout alignment failed", error) from error
+            if join_coarse is not None:
+                processed = join_coarse()[0].image
             if second is not None:
                 prior = np.maximum(prior, _ctd(self.manager, processed, cfg, token))
             reason = type(error).__name__
@@ -150,10 +252,7 @@ class AlignmentEngine:
             raise EngineError(STAGE, ErrorCode.INVALID_SHAPE, "Empty alignment image")
         if ctx.config.align.algorithm_id != Id.ALIGN_DIRECT_RESIZE:
             check_provider_policy(self.manager, ctx.config, STAGE)
-        coarse = coarse_align(base, top, self.manager, ctx)
-        coarse_ms = round((time.monotonic()-start)*1000)
-        ctx.cancel_token.check_cancelled(STAGE)
-        prepared = self._prepare(base, top, coarse.image, ctx)
+        coarse, coarse_ms, prepared = self._execute_align(base, top, start, ctx)
         ctx.cancel_token.check_cancelled(STAGE)
         elapsed = round((time.monotonic()-start)*1000)
         report = _report(coarse, prepared, ctx.config, elapsed, coarse_ms, inputs.get("page_id"))
