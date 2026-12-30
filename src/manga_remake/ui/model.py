@@ -1,5 +1,6 @@
 """Stable selection, manual decisions and asynchronous work, independent of Qt."""
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 from time import monotonic
 
@@ -7,6 +8,7 @@ from ..application.workflow import Pair, Workspace
 from ..engines.match.manual import ManualPairs
 from ..pipeline import CancelToken
 from ..storage.files import config_dict, settings, digest, atomic, json_bytes
+from .worker_proc import RemoteWorkspace
 
 
 class Pairs:
@@ -102,12 +104,20 @@ class Preferences:
 
 class Tasks:
     """One inference owner. A newer preview supersedes only another preview."""
-    def __init__(self, models):
+    def __init__(self, models, worker_mode=None):
         self.pool = ThreadPoolExecutor(1, "pipeline")
         self.models = models
+        self.worker_mode = (
+            worker_mode or os.environ.get("MANGA_UI_WORKER_MODE") or "process"
+        ).strip().lower()
         self.work = self.current = None
         self.stale = []
         self.progress = ""
+
+    def _new_workspace(self, cfg):
+        if self.worker_mode == "inproc":
+            return Workspace(cfg, self.models)
+        return RemoteWorkspace(cfg, self.models)
 
     def submit(self, name, cfg, run, done):
         if self.current:
@@ -129,7 +139,7 @@ class Tasks:
             if self.work is None or self.work.runner.config.resource != cfg.resource:
                 if self.work:
                     self.work.close()
-                self.work = Workspace(cfg, self.models)
+                self.work = self._new_workspace(cfg)
             self.work.runner.config = cfg
             self.work.runner.progress = notify
             return run(self.work, token, notify)
@@ -156,6 +166,8 @@ class Tasks:
         if self.current:
             self.current[2].cancel()
             self.current[1].cancel()
+        if self.work is not None and hasattr(self.work, "cancel_active"):
+            self.work.cancel_active()
 
     def close(self):
         self.cancel()
