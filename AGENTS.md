@@ -73,3 +73,5 @@ All agents (Antigravity, `dsh`, WorkBuddy/CodeBuddy, Codex, Cursor, etc.) MUST f
 4. **Git Commit & Push** (`.agents/rules/git-commit-push.md`):
    - After every verified change (unless the user explicitly asks not to commit or the task is read-only), stage only the exact modified paths (never blind `git add -A`), commit with Conventional Commits (`feat`, `fix`, `perf`, `refactor`, `docs`, `chore`), and `git push` to `origin/master`.
    - Never commit/push with failing checks or conflicts; never force-push `master`; verify remote SHA and report the commit hash.
+
+Mandatory before work (including GPU tests and shared edits): read and follow .agents/rules/parallel-development.md. All worktrees share one local queue.
