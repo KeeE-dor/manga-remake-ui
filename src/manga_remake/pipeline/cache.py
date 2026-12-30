@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from dataclasses import dataclass
+from collections import Counter, OrderedDict, defaultdict
+from dataclasses import dataclass, fields, is_dataclass
 import hashlib
 import json
 from typing import Any, Protocol
 
+import numpy as np
+
 from ..domain.config import ConfigV2
-from ..domain.types import AlignResult, MaskResult, PageLayers
+from ..domain.types import StageReport
 
 
 def _stable_hash(payload: dict[str, Any]) -> str:
@@ -118,23 +120,58 @@ class StageCacheKey:
         )
 
 
+@dataclass
+class _Footprint:
+    stage: str
+    logical: int
+    buffers: dict[int, int]
+    extra: int
+
+    @property
+    def size(self):
+        return self.extra + sum(self.buffers.values())
+
+
+def _owner(value):
+    # A tiny ROI can retain a full canvas. frombuffer also wraps bytes in memoryview.
+    while True:
+        if isinstance(value, memoryview):
+            value = value.obj
+        elif getattr(value, "base", None) is not None:
+            value = value.base
+        else:
+            return value
+
+
+def _buffers(value):
+    if isinstance(value, (np.ndarray, bytes, bytearray, memoryview)):
+        yield value
+    elif isinstance(value, dict):
+        yield from _buffers(tuple(value.values()))
+    elif isinstance(value, (tuple, list)):
+        for child in value:
+            yield from _buffers(child)
+    elif is_dataclass(value) and not isinstance(value, type):
+        for field in fields(value):
+            yield from _buffers(getattr(value, field.name))
+
+
+def _measure(stage, value, size_bytes):
+    buffers = {}
+    logical = 0
+    for view in _buffers(value):
+        owner = _owner(view)
+        logical += memoryview(view).nbytes
+        buffers[id(owner)] = memoryview(owner).nbytes
+    # Explicit estimates are a lower bound, never a way to hide a large backing array.
+    minimum = (0 if buffers else 128) if size_bytes is None else size_bytes
+    return _Footprint(stage, logical, buffers, max(0, minimum - sum(buffers.values())))
+
+
+
 def _estimate_bytes(value: Any) -> int:
-    if isinstance(value, AlignResult):
-        return _estimate_bytes((value.aligned_top, value.valid_mask, value.warped_prior))
-    if isinstance(value, MaskResult):
-        return _estimate_bytes((value.coverage_mask, value.text_mask, value.oob_mask))
-    if isinstance(value, PageLayers):
-        return _estimate_bytes((value.base, value.top, value.mask, value.review_text, value.flattened))
-    nbytes = getattr(value, "nbytes", None)
-    if isinstance(nbytes, int):
-        return nbytes
-    if isinstance(value, (bytes, bytearray)):
-        return len(value)
-    if isinstance(value, dict):
-        return sum(_estimate_bytes(v) for v in value.values())
-    if isinstance(value, (list, tuple)):
-        return sum(_estimate_bytes(v) for v in value)
-    return 128
+    """Estimate the unique backing storage of a single value."""
+    return _measure("", value, None).size
 
 
 class CacheBackend(Protocol):
@@ -160,42 +197,98 @@ class NoopCache:
         return {"entries": 0, "bytes": 0, "hits": 0, "misses": self.misses, "evictions": 0}
 
 
+# Preserve expensive registration and both detections before coverage or cheap copies.
+_PRIORITY = {"align.geometry": 2, "mask.detect_top": 2, "mask.coverage": 1}
+
+
 class BoundedMemoryCache:
-    """LRU in-memory cache bounded by both entry count and estimated byte size."""
+    """Tiered LRU. The byte limit covers retained buffers, not Python or process RSS."""
 
     def __init__(self, max_entries: int = 32, max_bytes: int = 256 * 1024 * 1024) -> None:
         self.max_entries = max(1, max_entries)
         self.max_bytes = max(1, max_bytes)
         self._items: OrderedDict[str, tuple[Any, int]] = OrderedDict()
+        self._sizes: dict[str, _Footprint] = {}
+        self._refs = Counter()
         self._bytes = 0
-        self.hits = 0
-        self.misses = 0
-        self.evictions = 0
+        self._events = defaultdict(Counter)
+        self.hits = self.misses = self.evictions = 0
 
     def get(self, key: StageCacheKey) -> Any | None:
         digest = key.digest()
         entry = self._items.get(digest)
         if entry is None:
             self.misses += 1
+            self._events[key.stage_id]["misses"] += 1
             return None
         self._items.move_to_end(digest)
         self.hits += 1
+        self._events[key.stage_id]["hits"] += 1
         return entry[0]
 
+    def _victims(self, digest, new):
+        # Plan before mutating: a cheap insertion must never flush a protected tier.
+        count = len(self._items) + 1
+        total = self._bytes + new.extra + sum(n for k, n in new.buffers.items() if not self._refs[k])
+        if digest not in self._items and count <= self.max_entries and total <= self.max_bytes:
+            return {}
+        refs = self._refs.copy()
+        refs.update(new.buffers.keys())
+        victims = {}
+        for key in sorted(self._items, key=lambda k: -1 if k == digest else _PRIORITY.get(self._sizes[k].stage, 0)):
+            if key != digest and count <= self.max_entries and total <= self.max_bytes:
+                break
+            old = self._sizes[key]
+            if _PRIORITY.get(old.stage, 0) > _PRIORITY.get(new.stage, 0):
+                return None
+            victims[key] = "entry_limit" if count > self.max_entries else "byte_limit"
+            count -= 1
+            refs.subtract(old.buffers.keys())
+            total -= old.extra + sum(n for k, n in old.buffers.items() if not refs[k])
+        return victims
+
+    def _remove(self, digest, reason):
+        old = self._sizes.pop(digest)
+        del self._items[digest]
+        self._bytes -= old.extra
+        for k, n in old.buffers.items():
+            self._refs[k] -= 1
+            if not self._refs[k]:
+                del self._refs[k]
+                self._bytes -= n
+        if reason:
+            self.evictions += 1
+            self._events[old.stage][reason] += 1
+
     def put(self, key: StageCacheKey, value: Any, size_bytes: int | None = None) -> None:
-        size = _estimate_bytes(value) if size_bytes is None else max(0, size_bytes)
-        if size > self.max_bytes:
+        new = _measure(key.stage_id, value, size_bytes)
+        events = self._events[key.stage_id]
+        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], StageReport):
+            events["compute_ms"] += value[1].elapsed_ms
+        if new.size > self.max_bytes:
+            events["oversize"] += 1
             return
         digest = key.digest()
-        old = self._items.pop(digest, None)
-        if old is not None:
-            self._bytes -= old[1]
-        while self._items and (len(self._items) >= self.max_entries or self._bytes + size > self.max_bytes):
-            _, (_, evicted_size) = self._items.popitem(last=False)
-            self._bytes -= evicted_size
-            self.evictions += 1
-        self._items[digest] = (value, size)
-        self._bytes += size
+        victims = self._victims(digest, new)
+        if victims is None:
+            events["protected"] += 1
+            return
+        for victim, reason in victims.items():
+            self._remove(victim, None if victim == digest else reason)
+        self._items[digest] = (value, new.size)
+        self._sizes[digest] = new
+        self._bytes += new.extra + sum(n for k, n in new.buffers.items() if not self._refs[k])
+        self._refs.update(new.buffers.keys())
+
+    def stage_stats(self):
+        """Per-stage retained bytes include buffers shared across stages. Global bytes count once."""
+        rows = {stage: dict(events) for stage, events in self._events.items()}
+        for stage, row in rows.items():
+            sizes = [s for s in self._sizes.values() if s.stage == stage]
+            owners = {k: n for s in sizes for k, n in s.buffers.items()}
+            row.update(entries=len(sizes), logical_bytes=sum(s.logical for s in sizes),
+                       buffers=len(owners), retained_bytes=sum(owners.values()) + sum(s.extra for s in sizes))
+        return rows
 
     def stats(self) -> dict[str, int]:
         return {
