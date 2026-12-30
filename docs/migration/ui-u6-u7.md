@@ -2,6 +2,19 @@
 
 分支 `UI优化`，基线 `ae09671`。变更限定在 PyQt6 界面、独立推理子进程代理、单测与基准/诊断工具，不改动配准、蒙版算法、模型精度、输出格式与打包安全审计规则。
 
+## U7.1 修复说明（基线 4390a2d）
+
+本节记录 U7 验收后的修复。第一至三节的基准数字来自原版 U6–U7。
+
+本次复测使用 Windows、PyQt6 离屏窗口和 RTX 5070 Ti Laptop GPU，CPU 与 CUDA 混合执行。全量测试 444 项通过。005、006 的文字和气泡模式在进程内与子进程各运行一次，四组蒙版和成图的完整像素摘要全部相同，均为需复核。气泡模式额外批量导出两页，耗时 18.594 秒，复用 0 页，重开 MRP 后两页均与预览一致。单独复测一次子进程冷启动和 20 次热操作，5 ms 心跳最大间隔分别为 23.30 和 21.52 ms，超过 50 ms 的次数均为 0，PyTorch 峰值分配 3852.2 MiB。所有测试退出码均为 0。
+
+- 双方使用 spawn 传递的 32 字节随机密钥和标准库双向质询。握手只接受限长字节，认证完成后才解析业务对象。错误密钥测试验证拒绝时不执行对象反序列化。
+- Qt 取消只设置本地取消标记并尝试取消尚未执行的 Future。流水线线程等待回包时每 25 ms 检查一次取消标记，子进程在入队前登记对应请求的令牌。已开始的模型调用仍需到达取消检查点才能退出，25 ms 是轮询间隔。
+- 业务错误与连接中断分别处理。空目录等错误保留原始提示和工作进程，EngineError 保留阶段、错误码、页标识和来源链。真正断连后下次请求自动重启。
+- render_inputs 始终传递已经解码的数组。render 仍可按路径加载。创建方负责释放共享内存。PageOutcome 连同版本、页标识及报告一起返回，图层使用独立共享内存传输。名称与顺序匹配复用本地 Workspace.match，避免重复实现匹配流程。
+- 设置重新导入后，旧控件的延迟析构只清理对应实例。重复点击当前设置页签维持选中状态。
+- 回归覆盖错误握手、真实子进程业务异常后的 PID、磁盘与内存输入不一致、队列及执行中取消、设置重建。受控慢任务测试通过本地套接字运行同一套派发逻辑，省去真实推理的时序不确定性。
+
 ## 一、U6 移植 Rust 动画（对照 `crates/manga-gui/src/ui/anim.rs` 与 `app.rs`）
 
 ### 1.1 Rust 与 Python 逐项对照表
@@ -48,7 +61,7 @@
   - 使用 Python 标准库 `multiprocessing.get_context("spawn")` 启动常驻推理子进程，不引入 `subprocess` 导入，完全通过 `packaging/audit.py` 与 `test_release.py` 生产源码安全审计；
   - 采用本机回环随机端口 + 32 字节随机令牌鉴权的 TCP Socket 通信（规避 Windows 下后台线程阻塞 `stdin` 导致 `scipy.special`/OpenBLAS DLL 初始化死锁，并在子进程入口执行 `sys.stdout = sys.stderr` 防止第三方库日志污染管道）；
   - `PageLayers` 经由 `multiprocessing.shared_memory.SharedMemory` 零序列化传输并在读取后立即释放句柄；
-  - **取消与崩溃恢复**：`Tasks.cancel()` 实时向子进程控制读线程发送 `cancel` 触发 `CancelToken`；子进程意外崩溃时捕获断连并上报 `EngineError` 不拖垮 GUI，下一次操作自动拉起新子进程恢复；窗口退出时优雅关闭子进程并释放显存。`tests/test_ui_worker.py`（4 项）覆盖 `SharedMemory` 逐像素校验、崩溃自动重启、取消与窗口级恢复。
+  - **取消与崩溃恢复**：U7.1 由流水线线程转发取消请求，子进程控制读线程按请求编号触发 `CancelToken`；子进程意外崩溃时捕获断连并上报 `EngineError` 不拖垮 GUI，下一次操作自动拉起新子进程恢复；窗口退出时优雅关闭子进程并释放显存。`tests/test_ui_worker.py`（U7 初版 4 项）覆盖 `SharedMemory` 逐像素校验、崩溃自动重启、取消与窗口级恢复。
   - **不降子进程优先级**：实测 Windows 11 混合大小核上给子进程加 `BELOW_NORMAL_PRIORITY_CLASS` 会触发 EcoQoS 效率核限频导致推理变慢，因此保持默认正常优先级。
 
 ## 三、第五节复测验收记录
@@ -93,5 +106,5 @@
 
 ### 3.4 与 `模块化` / `算法优化` 分支合并接口复核
 
-- `模块化` 分支在 `application/batch.py` 的 `_signature(work, action)` 中新增 `page_plan_digest` 与 `encoder_version`、在 `Job` 中新增 `snapshot=(cfg, action)` 校验：`ui/pages.py` 直接调用 `batch._signature(work, "render")` 与 `batch._key`，`RemoteWorkspace` 保持 `runner.config` 原样透传，合并后自动兼容，无需额外适配。
+- `模块化` 分支在 `application/batch.py` 的 `_signature(work, action)` 中新增 `page_plan_digest` 与 `encoder_version`、在 `Job` 中新增 `snapshot=(cfg, action)` 校验：`ui/pages.py` 直接调用 `batch._signature(work, "render")` 与 `batch._key`，`RemoteWorkspace` 保持 `runner.config` 原样透传，U7.1 恢复了 PageOutcome 及图层报告。合并后仍要实际验证计划摘要、输入传递、逐页诊断与 A/B 对照。
 - `window.py` 为与 `模块化` 共享文件：本阶段仅在 `window.py` 做了 27 行 U6 动效挂载（U7 未改动 `window.py`），合并时按 `parallel-development.md` 串行集成并重跑全量 pytest 与双模式回归即可。

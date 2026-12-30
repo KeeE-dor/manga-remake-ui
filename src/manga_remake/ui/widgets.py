@@ -709,6 +709,7 @@ class SubTabBar(QWidget):
         if not (0 <= index < len(self._tabs)):
             return
         if index == self._current:
+            self._tabs[index].setChecked(True)
             if self._driver is not None:
                 self._driver.set_settings_target(index)
             return

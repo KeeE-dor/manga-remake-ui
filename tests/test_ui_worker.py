@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import os
-import signal
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from multiprocessing import AuthenticationError
+import socket
 import threading
 from time import monotonic, sleep
 
@@ -10,16 +13,19 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from manga_remake.application.workflow import Pair
-from manga_remake.domain.config import ConfigV2
+from manga_remake.application.workflow import Workspace
+from manga_remake.domain.config import AlgorithmId, ConfigV2
 from manga_remake.domain.errors import EngineError, ErrorCode
-from manga_remake.domain.types import PageLayers, PageRef, PairDecision
+from manga_remake.domain.types import PageLayers, PageOutcome
 from manga_remake.pipeline import CancelToken
-from manga_remake.storage.files import digest
+from manga_remake.ui.model import Tasks
 from manga_remake.ui.worker_proc import (
     RemoteWorkspace,
     WorkerProcessClient,
+    _WorkerServer,
+    _authenticate,
     _pack_layers,
+    _release_owned,
     _unpack_layers,
 )
 
@@ -38,7 +44,7 @@ def test_shared_memory_layers_roundtrip_pixel_exact():
     try:
         restored = _unpack_layers(packed)
     finally:
-        shm.close()
+        _release_owned(shm)
     np.testing.assert_array_equal(restored.base, base)
     np.testing.assert_array_equal(restored.top, top)
     np.testing.assert_array_equal(restored.mask, mask)
@@ -115,9 +121,6 @@ def test_remote_workspace_manual_mode_render_and_cancel(tmp_path):
 
     cfg = ConfigV2()
     # Manual mode runs pure alignment + blank mask without needing model weights
-    from dataclasses import replace
-    from manga_remake.domain.config import AlgorithmId
-
     cfg = replace(
         cfg,
         align=replace(cfg.align, algorithm_id=AlgorithmId.ALIGN_DIRECT_RESIZE),
@@ -154,7 +157,7 @@ def test_remote_workspace_manual_mode_render_and_cancel(tmp_path):
         work.close()
 
 
-def test_worker_midflight_cancel_and_window_crash_recovery(tmp_path):
+def test_window_worker_idle_cancel_and_crash_recovery(tmp_path):
     from PyQt6.QtCore import QEvent
     from PyQt6.QtWidgets import QApplication
     from manga_remake.ui.window import Window
@@ -203,3 +206,108 @@ def test_worker_midflight_cancel_and_window_crash_recovery(tmp_path):
         app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()
 
+
+def test_wrong_handshake_key_never_decodes_objects(monkeypatch):
+    monkeypatch.setattr("manga_remake.ui.worker_proc.pickle.loads",
+                        lambda *_: pytest.fail("Handshake decoded an object"))
+    a, b = socket.socketpair()
+    with a, b, ThreadPoolExecutor(1) as pool:
+        a.settimeout(3)
+        b.settimeout(3)
+        peer = pool.submit(_authenticate, b, os.urandom(32), parent=False)
+        with pytest.raises(AuthenticationError):
+            _authenticate(a, os.urandom(32), parent=True)
+        with pytest.raises(AuthenticationError):
+            peer.result(timeout=4)
+
+
+def test_business_errors_keep_worker_and_render_inputs_preserves_outcome(tmp_path):
+    a, b = tmp_path / "base", tmp_path / "top"
+    a.mkdir()
+    b.mkdir()
+    cfg = ConfigV2()
+    cfg = replace(cfg, align=replace(cfg.align, algorithm_id=AlgorithmId.ALIGN_DIRECT_RESIZE),
+                  mask=replace(cfg.mask, manual_mode=True, roma_refine=False, koharu_layout=False),
+                  resource=replace(cfg.resource, use_gpu_directml=False))
+    remote, local = RemoteWorkspace(cfg, tmp_path), Workspace(cfg, tmp_path)
+    try:
+        pid = remote._client.request({"cmd": "ping"})["pid"]
+        with pytest.raises(ValueError, match="目录中未找到可用图像"):
+            remote.match(a, b, "model")
+        assert remote._client.pid == pid
+        for folder in (a, b):
+            Image.new("RGB", (96, 80), (40, 60, 80)).save(folder / "001.png")
+        pair = remote.match(a, b, "name")[0][0]
+        inputs = dict(base_rgb=np.full((80, 96, 3), 123, np.uint8),
+                      top_rgb=np.full((80, 96, 3), 100, np.uint8))
+        expected = local.render_inputs(pair, CancelToken(), inputs)
+        result = remote.render_inputs(pair, CancelToken(), inputs)
+        assert isinstance(result, PageOutcome)
+        assert result.page_id == expected.page_id and result.guard == expected.guard
+        assert result.status == expected.status and result.warnings == expected.warnings
+        assert result.layers.reports == result.reports and result.reports
+        assert [r.stage for r in result.reports] == [r.stage for r in expected.reports]
+        for name in ("base", "top", "mask", "flattened"):
+            np.testing.assert_array_equal(getattr(result.layers, name), getattr(expected.layers, name))
+        assert remote._client.pid == pid
+    finally:
+        remote.close()
+        local.close()
+
+
+def test_cancel_before_dispatch_skips_only_the_requested_job(monkeypatch):
+    server = _WorkerServer(None)
+    replies = []
+    monkeypatch.setattr(server, "_send", replies.append)
+    for i in (1, 2):
+        server._enqueue({"cmd": "ping", "req_id": i})
+    server._cancel_current(1)
+    for _ in range(2):
+        server._handle_job(server._jobs.get_nowait())
+    assert replies[0]["error"]["code"] == ErrorCode.CANCELLED
+    assert replies[1]["ok"] and not server._tokens
+
+
+def test_cancel_running_job_without_progress_or_gui_socket_io(tmp_path, monkeypatch):
+    # Exercise the actual request, reader and dispatch paths with a controlled slow stage.
+    entered = threading.Event()
+    sender_threads = []
+    tasks = Tasks(tmp_path, worker_mode="process")
+    tasks.work = RemoteWorkspace(ConfigV2(), tmp_path)
+    client = tasks.work._client
+    a, b = socket.socketpair()
+    server = _WorkerServer(b)
+    client._sock = a
+    monkeypatch.setattr(client, "ensure_started", lambda: a)
+    send = client._send
+
+    def record(msg):
+        sender_threads.append(threading.get_ident())
+        send(msg)
+
+    def slow(req, req_id, token):
+        entered.set()
+        deadline = monotonic() + 4
+        while not token.is_cancelled() and monotonic() < deadline:
+            sleep(0.005)
+        return token.is_cancelled()
+
+    monkeypatch.setattr(client, "_send", record)
+    monkeypatch.setattr(server, "_dispatch", slow)
+    with a, b, ThreadPoolExecutor(1) as pool:
+        serving = pool.submit(server.serve)
+        try:
+            def run(work, token, notify):
+                return client.request({"cmd": "ping"}, token=token)
+
+            assert tasks.submit("preview", ConfigV2(), run, None)
+            assert entered.wait(3)
+            tasks.cancel()
+            assert tasks.current[1].result(timeout=5) is True
+            assert len(sender_threads) == 2
+            assert threading.get_ident() not in sender_threads
+        finally:
+            client._send({"cmd": "shutdown"})
+            tasks.close()
+            tasks.pool.shutdown(wait=True)
+            serving.result(timeout=5)

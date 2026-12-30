@@ -486,3 +486,29 @@ def test_reduce_motion_themes_zoom_resize_and_no_side_effects(anim_window, monke
     assert not resets
     decode_spy.assert_not_called()
     render_spy.assert_not_called()
+
+
+def test_import_preserves_replacement_tooltips_and_tab_selection(anim_window, qt_app):
+    win = anim_window
+    keys = {key for key in win.tooltips._targets if key.startswith("setting_")}
+    assert "setting_0_0" in keys
+    win.imported((win.prefs.cfg, {}))
+    qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qt_app.processEvents()
+    assert keys <= win.tooltips._targets.keys()
+
+    clock = FakeClock()
+    _install_fake_clock(win, clock)
+    title = win.controls._cards[0]._rows[0]._title
+    assert win.tooltips._targets["setting_0_0"] is title
+    _send_enter(title)
+    clock.advance(TOOLTIP_DELAY + TOOLTIP_FADE_DURATION)
+    win.anim_driver._on_tooltip_ready()
+    assert win.tooltips.popup.isVisible()
+    assert win.tooltips.popup._label.text() == title.toolTip()
+
+    tabs = win.controls.tab_bar
+    tabs._tabs[1].click()
+    tabs._tabs[1].click()
+    assert tabs.current_index() == 1
+    assert [i for i, tab in enumerate(tabs._tabs) if tab.isChecked()] == [1]

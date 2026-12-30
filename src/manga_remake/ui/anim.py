@@ -567,7 +567,10 @@ class TooltipController(QObject):
         key = self._ids.pop(wid, None)
         if key is None:
             return
-        self._targets.pop(key, None)
+        # Import builds the new controls before Qt delivers the old deferred deletes.
+        if id(self._targets.get(key)) != wid:
+            return
+        self._targets.pop(key)
         if self._driver.anim.tooltip_id == key:
             self._driver.clear_tooltip()
             self.popup.hide()

@@ -2,31 +2,31 @@
 
 Runs ONNX sessions, PyTorch/Koharu/RoMa loading, and heavy pipeline stages in a
 dedicated child Python process with its own GIL and cyclic GC so the PyQt6 GUI
-event loop never stalls during cold model initialization.
+event loop can keep processing input during cold model initialization.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import multiprocessing
+from multiprocessing.connection import answer_challenge, deliver_challenge
 from multiprocessing.shared_memory import SharedMemory
 import os
 from pathlib import Path
 import pickle
 import queue
 import secrets
+import select
 import socket
 import struct
 import sys
 import threading
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 
 from ..application.workflow import Workspace
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
-from ..domain.types import PageLayers
-from ..engines.match import MatchEngine, scan_pages
+from ..domain.types import PageLayers, PageOutcome
 from ..inference.manifest import resolve_models_dir
 from ..pipeline import BoundedMemoryCache, CancelToken, SerialPipelineRunner
 from ..storage.files import log
@@ -53,6 +53,30 @@ def _read_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
+class _Handshake:
+    """Bounded raw messages for multiprocessing's mutual challenge protocol."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+
+    def send_bytes(self, data: bytes) -> None:
+        self.sock.sendall(_HEADER_STRUCT.pack(len(data)) + data)
+
+    def recv_bytes(self, maxlength: int) -> bytes:
+        size, = _HEADER_STRUCT.unpack(_read_exact(self.sock, _HEADER_STRUCT.size))
+        if not 0 < size <= maxlength:
+            raise multiprocessing.AuthenticationError("Invalid handshake size")
+        return _read_exact(self.sock, size)
+
+
+def _authenticate(sock: socket.socket, key: bytes, *, parent: bool) -> None:
+    channel = _Handshake(sock)
+    steps = (deliver_challenge, answer_challenge) if parent else (answer_challenge, deliver_challenge)
+    for step in steps:
+        step(channel, key)
+    sock.settimeout(None)
+
+
 def _read_frame(sock: socket.socket) -> Any:
     header = _read_exact(sock, _HEADER_STRUCT.size)
     (size,) = _HEADER_STRUCT.unpack(header)
@@ -68,6 +92,8 @@ def _pack_arrays(arrays: dict[str, np.ndarray | None]) -> tuple[dict[str, Any], 
         if arr is None:
             continue
         c_arr = np.ascontiguousarray(arr)
+        if c_arr.dtype.hasobject:
+            raise TypeError("Shared image data must not contain Python objects")
         contiguous.append((name, c_arr))
         total += c_arr.nbytes
     if total == 0:
@@ -85,7 +111,15 @@ def _pack_arrays(arrays: dict[str, np.ndarray | None]) -> tuple[dict[str, Any], 
     return {"shm": shm.name, "specs": specs}, shm
 
 
-def _unpack_arrays(payload: dict[str, Any]) -> dict[str, np.ndarray | None]:
+def _release_owned(shm: SharedMemory) -> None:
+    # Only the creating process unlinks the segment, after the reader has copied it.
+    try:
+        shm.unlink()
+    finally:
+        shm.close()
+
+
+def _unpack_arrays(payload: dict[str, Any], *, immutable=False) -> dict[str, np.ndarray | None]:
     shm_name = payload.get("shm")
     specs = payload.get("specs") or {}
     result: dict[str, np.ndarray | None] = {}
@@ -94,11 +128,10 @@ def _unpack_arrays(payload: dict[str, Any]) -> dict[str, np.ndarray | None]:
     shm = SharedMemory(name=shm_name, create=False)
     try:
         for name, (shape, dtype_str, offset, nbytes) in specs.items():
-            dtype = np.dtype(dtype_str)
-            count = nbytes // dtype.itemsize if dtype.itemsize else 0
-            view = np.frombuffer(shm.buf, dtype=dtype, count=count, offset=offset)
-            result[name] = view.reshape(shape).copy()
-            del view
+            # PageLayers accepts immutable byte-backed arrays without a second snapshot.
+            with shm.buf[offset:offset + nbytes] as block:
+                data = bytes(block) if immutable else bytearray(block)
+            result[name] = np.frombuffer(data, dtype=dtype_str).reshape(shape)
     finally:
         shm.close()
     return result
@@ -115,11 +148,12 @@ def _pack_layers(layers: PageLayers) -> tuple[dict[str, Any], SharedMemory | Non
         }
     )
     meta["edit_version"] = layers.edit_version
+    meta["reports"] = layers.reports
     return meta, shm
 
 
 def _unpack_layers(payload: dict[str, Any]) -> PageLayers:
-    arrs = _unpack_arrays(payload)
+    arrs = _unpack_arrays(payload, immutable=True)
     return PageLayers(
         base=arrs["base"],
         top=arrs["top"],
@@ -127,6 +161,7 @@ def _unpack_layers(payload: dict[str, Any]) -> PageLayers:
         review_text=arrs.get("review_text"),
         flattened=arrs.get("flattened"),
         edit_version=int(payload.get("edit_version", 0)),
+        reports=payload["reports"],
     )
 
 
@@ -181,12 +216,10 @@ class _WorkerServer:
         self._write_lock = threading.Lock()
         self._jobs: queue.Queue[dict | None] = queue.Queue()
         self._token_lock = threading.Lock()
-        self._active_req: int | None = None
-        self._active_token: CancelToken | None = None
+        self._tokens: dict[int, CancelToken] = {}
         self._shm_lock = threading.Lock()
         self._held_shm: dict[str, SharedMemory] = {}
         self._work: Workspace | None = None
-        self._stop = threading.Event()
 
     def _send(self, msg: dict[str, Any]) -> None:
         with self._write_lock:
@@ -196,20 +229,14 @@ class _WorkerServer:
         with self._shm_lock:
             shm = self._held_shm.pop(name, None)
         if shm is not None:
-            try:
-                shm.close()
-            except Exception:
-                pass
+            _release_owned(shm)
 
     def _release_all_shm(self) -> None:
         with self._shm_lock:
             items = list(self._held_shm.values())
             self._held_shm.clear()
         for shm in items:
-            try:
-                shm.close()
-            except Exception:
-                pass
+            _release_owned(shm)
 
     def _ensure_work(self, cfg, models_dir) -> Workspace:
         if self._work is None or self._work.runner.config.resource != cfg.resource:
@@ -219,40 +246,46 @@ class _WorkerServer:
         self._work.runner.config = cfg
         return self._work
 
-    def _cancel_current(self, req_id: int | None) -> None:
+    def _enqueue(self, req: dict[str, Any]) -> None:
+        # Register before publishing so cancellation covers waiting and running jobs.
         with self._token_lock:
-            if self._active_token is not None and (req_id is None or self._active_req == req_id):
-                self._active_token.cancel()
+            self._tokens[req["req_id"]] = CancelToken()
+        self._jobs.put(req)
+
+    def _cancel_current(self, req_id: int) -> None:
+        with self._token_lock:
+            token = self._tokens.get(req_id)
+            if token is not None:
+                token.cancel()
 
     def _reader_loop(self) -> None:
         try:
-            while not self._stop.is_set():
+            while True:
                 req = _read_frame(self._sock)
                 cmd = req.get("cmd")
                 if cmd == "cancel":
-                    self._cancel_current(req.get("req_id"))
+                    self._cancel_current(req["req_id"])
                 elif cmd == "release_shm":
                     self._release_shm(str(req.get("name") or ""))
                 elif cmd == "shutdown":
-                    self._cancel_current(None)
-                    self._stop.set()
-                    self._jobs.put(None)
                     return
                 else:
-                    self._jobs.put(req)
+                    self._enqueue(req)
         except (EOFError, OSError):
-            self._cancel_current(None)
-            self._stop.set()
+            return
+        finally:
+            with self._token_lock:
+                for token in self._tokens.values():
+                    token.cancel()
             self._jobs.put(None)
 
     def _handle_job(self, req: dict[str, Any]) -> None:
         req_id = req["req_id"]
-        cmd = req["cmd"]
-        token = CancelToken()
         with self._token_lock:
-            self._active_req = req_id
-            self._active_token = token
+            token = self._tokens[req_id]
         try:
+            stage = PipelineStage.MATCH if req["cmd"] == "match" else PipelineStage.ALIGN
+            token.check_cancelled(stage)
             reply = self._dispatch(req, req_id, token)
             self._send({"kind": "result", "req_id": req_id, "ok": True, "data": reply})
         except BaseException as exc:
@@ -262,14 +295,15 @@ class _WorkerServer:
                     "stage": exc.stage,
                     "code": exc.code,
                     "message": exc.message,
+                    "page_id": exc.page_id,
+                    "source_chain": exc.source_chain,
                 }
             else:
                 err = {"type": type(exc).__name__, "message": str(exc)}
             self._send({"kind": "result", "req_id": req_id, "ok": False, "error": err})
         finally:
             with self._token_lock:
-                self._active_req = None
-                self._active_token = None
+                del self._tokens[req_id]
 
     def _progress_cb(self, req_id: int):
         return lambda stage, i=None, total=None: self._send(
@@ -289,21 +323,13 @@ class _WorkerServer:
             work.runner.recompute = None
         layers = out.layers
         actual_device = work.layout.actual_device if work.layout else work.options["requested_device"]
-        if isinstance(layers, PageLayers):
-            packed, shm = _pack_layers(layers)
-            kind, field = "layers", "layers"
-        else:
-            packed, shm = _pack_arrays({"flattened": layers.flattened})
-            kind, field = "flattened", "flattened"
+        packed, shm = _pack_layers(layers)
         if shm is not None:
             with self._shm_lock:
                 self._held_shm[shm.name] = shm
         return {
-            "kind": kind,
-            field: packed,
-            "status": out.status,
-            "reports": tuple(out.reports),
-            "warnings": tuple(getattr(out, "warnings", ())),
+            "layers": packed,
+            "outcome": replace(out, layers=None),
             "actual_device": actual_device,
         }
 
@@ -348,30 +374,22 @@ class _WorkerServer:
             self._release_all_shm()
 
 
-def serve_socket(port: int, token: str = "") -> None:
+def serve_socket(port: int, token: bytes) -> None:
     """Entry point executed inside the isolated inference worker process."""
     sys.stdout = sys.stderr
     os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    auth = (token or os.environ.pop("MANGA_WORKER_TOKEN", "")).encode("ascii")
-    sock = socket.create_connection(("127.0.0.1", int(port)), timeout=15.0)
-    sock.settimeout(None)
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    try:
-        _write_frame(sock, {"hello": auth})
+    with socket.create_connection(("127.0.0.1", port), timeout=15.0) as sock:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        _authenticate(sock, token, parent=False)
         _WorkerServer(sock).serve()
-    finally:
-        try:
-            sock.close()
-        except OSError:
-            pass
 
 
 def _reconstruct_error(err: dict[str, Any]) -> Exception:
     etype = err.get("type", "RuntimeError")
     msg = err.get("message", "worker error")
     if etype == "EngineError":
-        return EngineError(err["stage"], err["code"], msg)
+        return EngineError(err["stage"], err["code"], msg, err["page_id"], err["source_chain"])
     mapping = {
         "ValueError": ValueError,
         "FileNotFoundError": FileNotFoundError,
@@ -397,7 +415,6 @@ class WorkerProcessClient:
         self._sock: socket.socket | None = None
         self._write_lock = threading.Lock()
         self._req_seq = 0
-        self._active_req_id: int | None = None
         self._last_spawn_ms: float = 0.0
         self.spawn_count = 0
 
@@ -420,7 +437,7 @@ class WorkerProcessClient:
         port = srv.getsockname()[1]
         srv.listen(1)
         srv.settimeout(30.0)
-        token = secrets.token_hex(16)
+        token = secrets.token_bytes(32)
         ctx = multiprocessing.get_context("spawn")
         proc = ctx.Process(
             target=serve_socket,
@@ -428,19 +445,18 @@ class WorkerProcessClient:
             name="manga-inference-worker",
             daemon=True,
         )
-        proc.start()
+        conn = None
         try:
+            proc.start()
             conn, _ = srv.accept()
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            conn.settimeout(30.0)
-            hello = _read_frame(conn)
-            if not isinstance(hello, dict) or not secrets.compare_digest(
-                hello.get("hello", b""), token.encode("ascii")
-            ):
-                conn.close()
-                raise RuntimeError("Worker handshake failed")
-            conn.settimeout(None)
+            conn.settimeout(15.0)
+            _authenticate(conn, token, parent=True)
         except Exception:
+            if conn is not None:
+                conn.close()
+            if proc.pid is None:
+                raise
             if proc.is_alive():
                 proc.kill()
             proc.join(timeout=3.0)
@@ -461,20 +477,10 @@ class WorkerProcessClient:
         with self._write_lock:
             _write_frame(sock, msg)
 
-    def cancel_active(self) -> None:
-        req_id = self._active_req_id
-        if req_id is None or not self.alive:
-            return
-        try:
-            self._send({"cmd": "cancel", "req_id": req_id})
-        except OSError:
-            pass
-
     def _cleanup_dead(self) -> int | None:
         proc, sock = self._proc, self._sock
         self._proc = None
         self._sock = None
-        self._active_req_id = None
         if sock is not None:
             try:
                 sock.close()
@@ -488,40 +494,47 @@ class WorkerProcessClient:
             proc.join(timeout=2.0)
         return proc.exitcode
 
+    def _wait_reply(self, sock, req_id, token, progress):
+        # Only the pipeline thread writes requests/cancellation. Qt merely sets the token.
+        while True:
+            if token is not None:
+                if token.is_cancelled():
+                    self._send({"cmd": "cancel", "req_id": req_id})
+                    token = None
+                elif not select.select([sock], [], [], 0.025)[0]:
+                    continue
+            msg = _read_frame(sock)
+            if msg.get("req_id") != req_id:
+                raise ValueError("Unexpected worker reply")
+            if msg.get("kind") == "result":
+                return msg
+            if msg.get("kind") == "progress" and progress is not None:
+                progress(msg.get("stage"), msg.get("i"), msg.get("total"))
+
     def request(self, payload: dict[str, Any], *, token: CancelToken | None = None, progress=None) -> Any:
+        stage = PipelineStage.MATCH if payload["cmd"] == "match" else PipelineStage.ALIGN
+        if token is not None:
+            token.check_cancelled(stage)
         sock = self.ensure_started()
+        if token is not None:
+            token.check_cancelled(stage)
         self._req_seq += 1
         req_id = self._req_seq
-        payload = {**payload, "req_id": req_id}
-        self._active_req_id = req_id
         try:
-            self._send(payload)
-            if token is not None and token.is_cancelled():
-                self.cancel_active()
-            while True:
-                msg = _read_frame(sock)
-                if msg.get("req_id") != req_id:
-                    continue
-                if msg.get("kind") == "progress":
-                    if progress is not None:
-                        progress(msg.get("stage"), msg.get("i"), msg.get("total"))
-                    if token is not None and token.is_cancelled():
-                        self.cancel_active()
-                    continue
-                if msg.get("kind") == "result":
-                    if not msg.get("ok"):
-                        raise _reconstruct_error(msg["error"])
-                    return msg["data"]
-        except (EOFError, BrokenPipeError, OSError, ValueError) as exc:
+            self._send({**payload, "req_id": req_id})
+            reply = self._wait_reply(sock, req_id, token, progress)
+        except (EOFError, OSError, ValueError, pickle.UnpicklingError) as exc:
             rc = self._cleanup_dead()
             log("error", "inference_worker_crashed", returncode=rc, reason=type(exc).__name__)
             raise EngineError(
-                PipelineStage.SEGMENT,
+                stage,
                 ErrorCode.EXTERNAL_TOOL_FAILED,
                 f"推理子进程异常退出 (exit={rc})，下次操作将自动重启",
             ) from exc
-        finally:
-            self._active_req_id = None
+        # Application errors are valid replies. Keep the worker and its model cache.
+        if not reply["ok"]:
+            raise _reconstruct_error(reply["error"])
+        return reply["data"]
 
     def release_shm(self, name: str | None) -> None:
         if not name or not self.alive:
@@ -535,7 +548,6 @@ class WorkerProcessClient:
         proc, sock = self._proc, self._sock
         self._proc = None
         self._sock = None
-        self._active_req_id = None
         if proc is None:
             return
         try:
@@ -592,6 +604,7 @@ class RemoteWorkspace:
     def _fallback_work(self) -> Workspace:
         if self._inproc_fallback is None:
             self._inproc_fallback = Workspace(self.runner.config, self.models)
+            self._inproc_fallback.match_cache = self.match_cache
         self._inproc_fallback.runner.config = self.runner.config
         self._inproc_fallback.runner.recompute = self.runner.recompute
         self._inproc_fallback.runner.progress = self.runner.progress
@@ -599,9 +612,6 @@ class RemoteWorkspace:
 
     def sessions(self):
         return self._fallback_work().sessions()
-
-    def cancel_active(self) -> None:
-        self._client.cancel_active()
 
     def vram_stats(self) -> dict[str, Any]:
         if not self._client.alive:
@@ -612,23 +622,9 @@ class RemoteWorkspace:
             return {}
 
     def match(self, raw, top, strategy, split=False, manual=None, token=None, outputs=()):
-        if self._use_inproc_fallback():
+        if strategy != "model" or self._use_inproc_fallback():
+            # Keep model-free matching local and share the application's configured steps.
             return self._fallback_work().match(raw, top, strategy, split, manual, token, outputs)
-        if strategy != "model":
-            # Name / order matching uses zero models; keep it instant in-process.
-            m = self.runner.config.matching
-            opts = dict(split_spreads=split, output_dirs=outputs, cancel_token=token)
-            pages = scan_pages(raw, "raw", recursive=m.raw_recursive, **opts)
-            candidates = scan_pages(top, "top", recursive=m.top_recursive, **opts)
-            if not pages or not candidates:
-                raise ValueError("目录中未找到可用图像")
-            engine = MatchEngine(None, strategy=strategy, manual=manual, cache=self.match_cache)
-            decisions, _ = self.runner.run_batch_match(pages, candidates, engine, token)
-            lookup = {p.page_id: p for p in candidates}
-            return [
-                SimpleNamespace_pair(a, lookup.get(d.matched_page), d)
-                for a, d in zip(pages, decisions, strict=True)
-            ], candidates
         data = self._client.request(
             {
                 "cmd": "match",
@@ -646,27 +642,13 @@ class RemoteWorkspace:
         )
         return data["pairs"], data["candidates"]
 
-    def _decode_render_reply(self, data: dict[str, Any]):
+    def _decode_render_reply(self, data: dict[str, Any]) -> PageOutcome:
         self.layout.actual_device = str(data.get("actual_device") or self.options["requested_device"])
-        if data["kind"] == "layers":
-            packed = data["layers"]
-            try:
-                layers = _unpack_layers(packed)
-            finally:
-                self._client.release_shm(packed.get("shm"))
-        else:
-            packed = data["flattened"]
-            try:
-                arrs = _unpack_arrays(packed)
-                layers = SimpleNamespace(flattened=arrs["flattened"])
-            finally:
-                self._client.release_shm(packed.get("shm"))
-        return SimpleNamespace(
-            layers=layers,
-            status=data["status"],
-            reports=data["reports"],
-            warnings=data.get("warnings", ()),
-        )
+        packed = data["layers"]
+        try:
+            return replace(data["outcome"], layers=_unpack_layers(packed))
+        finally:
+            self._client.release_shm(packed.get("shm"))
 
     def render(self, pair, token=None):
         if self._use_inproc_fallback():
@@ -691,9 +673,7 @@ class RemoteWorkspace:
             return self._fallback_work().render_inputs(pair, token, inputs)
         token = token or CancelToken()
         token.check_cancelled(PipelineStage.ALIGN)
-        if pair.raw.path and pair.top and pair.top.path and pair.raw.path.is_file() and pair.top.path.is_file():
-            return self.render(pair, token)
-        packed, shm = _pack_arrays({"base_rgb": inputs["base_rgb"], "top_rgb": inputs["top_rgb"]})
+        packed, shm = _pack_arrays(inputs)
         try:
             data = self._client.request(
                 {
@@ -710,10 +690,7 @@ class RemoteWorkspace:
             return self._decode_render_reply(data)
         finally:
             if shm is not None:
-                try:
-                    shm.close()
-                except Exception:
-                    pass
+                _release_owned(shm)
 
     def close(self) -> None:
         if self._inproc_fallback is not None:
@@ -721,9 +698,3 @@ class RemoteWorkspace:
             self._inproc_fallback = None
         self._client.close()
         self.match_cache = BoundedMemoryCache(max_entries=4096)
-
-
-def SimpleNamespace_pair(raw, top, decision):
-    from ..application.workflow import Pair
-
-    return Pair(raw, top, decision)

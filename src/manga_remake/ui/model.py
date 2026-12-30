@@ -166,8 +166,6 @@ class Tasks:
         if self.current:
             self.current[2].cancel()
             self.current[1].cancel()
-        if self.work is not None and hasattr(self.work, "cancel_active"):
-            self.work.cancel_active()
 
     def close(self):
         self.cancel()
