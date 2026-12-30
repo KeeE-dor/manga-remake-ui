@@ -9,11 +9,11 @@ from PyQt6.QtCore import (
     QModelIndex,
     QSortFilterProxyModel,
     Qt,
-    QTimer,
 )
 from PyQt6.QtGui import QImage, QPixmap
 
 from .cache import Thumbnails
+from .dispatch import Wakeup, scan_projects
 from ..engines.match import load_rgb
 from ..storage.files import log
 
@@ -41,9 +41,13 @@ def qimage(rgb):
 
 
 def thumb(page, size):
-    return qimage(load_rgb(page)).scaled(
+    rgb = load_rgb(page)
+    source = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888)
+    scaled = source.scaled(
         size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
     )
+    # Qt may return a shared image when no scaling was needed.
+    return scaled.copy() if scaled.size() == source.size() else scaled
 
 
 def _page_label(page):
@@ -98,9 +102,14 @@ class Table(QAbstractTableModel):
         self.cache = OrderedDict()
         self.pending = {}
         self.pool = ThreadPoolExecutor(2, "thumb")
-        self.clock = QTimer(self)
-        self.clock.timeout.connect(self.receive)
-        self.clock.start(70)
+        self.wakeup = Wakeup(self.receive)
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+        self.wakeup.close()
+        self.pending.clear()
+        self.pool.shutdown(wait=False, cancel_futures=True)
 
     def reset_pages(self):
         self.beginResetModel()
@@ -180,10 +189,12 @@ class Table(QAbstractTableModel):
         if key in self.cache:
             self.cache.move_to_end(key)
             return self.cache[key]
-        if key not in self.pending:
+        if not self.closed and key not in self.pending:
             if len(self.pending) >= 30:
                 self.pending.pop(next(iter(self.pending))).cancel()
-            self.pending[key] = self.pool.submit(self.disk.lookup, page, self.size, thumb)
+            future = self.pool.submit(self.disk.lookup, page, self.size, thumb)
+            self.pending[key] = future
+            future.add_done_callback(self.wakeup.post)
         return None
 
 
@@ -313,45 +324,46 @@ class EditorQueueModel(QAbstractListModel):
         super().__init__(owner)
         self.owner = owner
         self._descending = False
-        self._order: list[int] = []
+        self._order = range(0)
         self._saved_ids: set = set()
-        self.refresh()
+        self.by_id = {}
 
     def _tr(self, cn: str, en: str) -> str:
         trx = getattr(self.owner, "trx", None)
         return trx(cn, en) if callable(trx) else cn
 
-    def _collect_saved_ids(self, rows) -> set:
-        saved = set(getattr(self.owner, "saved_pages", None) or ())
-        paths = getattr(self.owner, "paths", None)
-        out_text = paths[2].text().strip() if paths and len(paths) > 2 else ""
-        if not out_text:
-            prefs = getattr(self.owner, "prefs", None)
-            out_text = prefs.cfg.output.output_root if prefs is not None else ""
-        if not out_text:
-            return saved
-        proj_root = Path(out_text) / "remake" / "remake_projects"
-        if not proj_root.is_dir():
-            return saved
-        for pair in rows:
-            rel_dir = Path(pair.raw.relative_path).parent
-            if (proj_root / rel_dir / f"{pair.raw.display_name}.mrp").is_file():
-                saved.add(pair.raw.page_id)
-        return saved
-
     def refresh(self) -> None:
         self.beginResetModel()
-        pairs = getattr(self.owner, "pairs", None)
-        rows = pairs.rows if pairs is not None else []
-        self._order = list(range(len(rows)))
-        if self._descending:
-            self._order.reverse()
-        self._saved_ids = self._collect_saved_ids(rows)
+        pages = self.owner.pairs.pages
+        self.by_id = {page.page_id: i for i, page in enumerate(pages)}
+        self._set_order()
         self.endResetModel()
+        self.reindex()
+
+    def _set_order(self):
+        order = range(len(self.owner.pairs.pages))
+        self._order = order[::-1] if self._descending else order
+
+    def _install_saved(self, saved):
+        self._saved_ids = saved
+        if self._order:
+            self.dataChanged.emit(self.index(0), self.index(len(self._order) - 1), [ROLE_QUEUE_STATUS])
+
+    def reindex(self):
+        files = self.owner.files
+        files.cancel("project_index")
+        self._install_saved(set())
+        output = self.owner.paths[2].text().strip()
+        pages = tuple(self.owner.pairs.pages)
+        if output and pages:
+            root = Path(output)
+            files.submit("project_index", lambda stop: scan_projects(root, pages, stop), self._install_saved)
 
     def set_descending(self, desc: bool) -> None:
+        self.beginResetModel()
         self._descending = bool(desc)
-        self.refresh()
+        self._set_order()
+        self.endResetModel()
 
     def source_row(self, list_idx: int) -> int:
         if 0 <= list_idx < len(self._order):
@@ -379,7 +391,7 @@ class EditorQueueModel(QAbstractListModel):
         identity = getattr(self.owner, "identity", None)
         if identity == page_id or (doc is not None and doc.raw.page_id == page_id):
             return (self._tr("当前", "Current"), "accent")
-        if page_id in self._saved_ids:
+        if page_id in self._saved_ids or page_id in self.owner.saved_pages:
             return (self._tr("已保存", "Saved"), "high")
         if pair.decision.excluded:
             return (self._tr("已排除", "Excluded"), "low")

@@ -1,7 +1,6 @@
 """Fixed 176px navigation sidebar with drag-and-drop folder cards."""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Callable
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -28,6 +27,8 @@ _FOLDER_SPECS = (
 class Folder(QLineEdit):
     """Line edit accepting dropped directory paths."""
 
+    folderDropped = pyqtSignal(str)
+
     def dragEnterEvent(self, event) -> None:  # noqa: N802
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
@@ -36,10 +37,8 @@ class Folder(QLineEdit):
         urls = event.mimeData().urls()
         if not urls or not urls[0].isLocalFile():
             return
-        path = Path(urls[0].toLocalFile())
-        if path.is_dir():
-            self.setText(str(path))
-            event.acceptProposedAction()
+        self.folderDropped.emit(urls[0].toLocalFile())
+        event.acceptProposedAction()
 
 
 class SidebarWidget(QFrame):
@@ -93,7 +92,7 @@ class SidebarWidget(QFrame):
             edit.hide()
             card = FolderCard(self._palette, self)
             card.clicked.connect(lambda i=idx: self.pickFolderRequested.emit(i))
-            card.folderDropped.connect(edit.setText)
+            card.folderDropped.connect(edit.folderDropped)
             edit.textChanged.connect(lambda _text, i=idx: self._sync_card(i))
             layout.addWidget(card)
             self.paths.append(edit)

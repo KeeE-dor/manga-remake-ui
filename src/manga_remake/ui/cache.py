@@ -1,4 +1,5 @@
 """Bounded thumbnail cache. Never traverse or remove user directories."""
+from contextlib import closing
 from hashlib import sha256
 import sqlite3
 from threading import Lock
@@ -15,6 +16,7 @@ class Thumbnails:
         self.path = folder/"thumbs-v1.sqlite"
         self.limit = limit
         self.lock = Lock()
+        self.generation = 0
 
     def open(self):
         self.path.parent.mkdir(parents=True,exist_ok=True)
@@ -27,28 +29,39 @@ class Thumbnails:
     def lookup(self,page,size,decode):
         key = sha256(repr((page.page_id,page.content_fingerprint,size)).encode()).hexdigest()
         try:
-            with self.lock, self.open() as db:
-                hit = db.execute("SELECT png FROM thumbnails WHERE k=?",(key,)).fetchone()
+            with self.lock, closing(self.open()) as db, db:
+                generation = self.generation
+                hit = db.execute("SELECT png FROM thumbnails WHERE k=?", (key,)).fetchone()
                 if hit:
-                    db.execute("UPDATE thumbnails SET t=? WHERE k=?",(time_ns(),key))
-                    image = QImage.fromData(hit[0],"PNG")
-                    if not image.isNull():
-                        return image
-            image = decode(page,size)
-            buf = QBuffer()
-            buf.open(QIODevice.OpenModeFlag.WriteOnly)
-            image.save(buf,"PNG")
-            with self.lock, self.open() as db:
-                db.execute("REPLACE INTO thumbnails VALUES (?,?,?)",(key,time_ns(),bytes(buf.data())))
-                while (db.execute("SELECT sum(length(png)) FROM thumbnails").fetchone()[0] or 0)>self.limit:
+                    db.execute("UPDATE thumbnails SET t=? WHERE k=?", (time_ns(), key))
+        except (sqlite3.Error, OSError) as exc:
+            log("warning", "thumbnail_cache_unavailable", reason=type(exc).__name__)
+            return decode(page, size)
+        if hit:
+            image = QImage.fromData(hit[0], "PNG")
+            if not image.isNull():
+                return image
+        image = decode(page, size)
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        if image.save(buf, "PNG"):
+            self._store(key, bytes(buf.data()), generation)
+        return image
+
+    def _store(self, key, data, generation):
+        try:
+            with self.lock, closing(self.open()) as db, db:
+                if generation != self.generation:
+                    return
+                db.execute("REPLACE INTO thumbnails VALUES (?,?,?)", (key, time_ns(), data))
+                while (db.execute("SELECT sum(length(png)) FROM thumbnails").fetchone()[0] or 0) > self.limit:
                     db.execute("DELETE FROM thumbnails WHERE k IN (SELECT k FROM thumbnails ORDER BY t LIMIT 32)")
-            return image
-        except (sqlite3.Error,OSError) as exc:
-            log("warning","thumbnail_cache_unavailable",reason=type(exc).__name__)
-            return decode(page,size)
+        except (sqlite3.Error, OSError) as exc:
+            log("warning", "thumbnail_cache_write_failed", reason=type(exc).__name__)
 
     def clear(self):
-        with self.lock, self.open() as db:
+        with self.lock, closing(self.open()) as db, db:
+            self.generation += 1
             db.execute("DELETE FROM thumbnails")
             db.commit()
             db.execute("VACUUM")

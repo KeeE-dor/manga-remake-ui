@@ -39,6 +39,7 @@ class Saves:
         self.pending = {}
         self.failed = {}
         self.last_path = None
+        self.on_complete = None
 
     def submit(self,doc,target=None):
         doc.finish()
@@ -54,6 +55,8 @@ class Saves:
     def enqueue(self,key,item):
         token = CancelToken()
         self.pending[key] = (self.pool.submit(item.write,token),token,item)
+        if self.on_complete is not None:
+            self.pending[key][0].add_done_callback(self.on_complete)
         log("info","save_submitted",version=key[1],depth=len(self.pending))
 
     def retry(self):

@@ -57,7 +57,10 @@ def read_document(path):
 
 
 def _set_active_prop(btn: QPushButton, active: bool) -> None:
-    btn.setProperty("active", "true" if active else "false")
+    state = "true" if active else "false"
+    if btn.property("active") == state:
+        return
+    btn.setProperty("active", state)
     btn.style().unpolish(btn)
     btn.style().polish(btn)
 
@@ -545,9 +548,7 @@ class Editor:
     def _doc_source_index(self, doc: Document | None) -> int:
         if doc is None:
             return -1
-        rows = getattr(getattr(self, "pairs", None), "rows", None) or ()
-        pid = doc.raw.page_id
-        return next((i for i, pair in enumerate(rows) if pair.raw.page_id == pid), -1)
+        return self.editor_queue_model.by_id.get(doc.raw.page_id, -1)
 
     def _sync_ed_pills(self, doc: Document | None) -> None:
         self.ed_unsaved_pill.setVisible(bool(doc and doc.dirty))
@@ -574,7 +575,10 @@ class Editor:
         val = self.canvas.value
         is_black = val == 0
         self.ed_brush_btn.setText(tr("涂黑", "Black") if is_black else tr("涂白", "White"))
-        self.ed_brush_btn.setIcon(_brush_dot_icon(0 if is_black else 255, pal))
+        ink = (is_black, pal.border)
+        if getattr(self, "_brush_icon_key", None) != ink:
+            self.ed_brush_btn.setIcon(_brush_dot_icon(0 if is_black else 255, pal))
+            self._brush_icon_key = ink
         _set_active_prop(self.ed_brush_reset_btn, val is None)
 
         layer_idx = max(0, min(len(_LAYER_SPECS) - 1, int(self.canvas.layer)))
@@ -585,7 +589,6 @@ class Editor:
         self.ed_opacity_slider.setEnabled(layer_idx == 0)
 
     def _sync_ed_queue(self, doc: Document | None) -> None:
-        self.editor_queue_model.refresh()
         total = self.editor_queue_model.rowCount()
         self.ed_queue_title.setText(self._tr(f"页面 ({total})", f"Pages ({total})"))
         src_idx = self._doc_source_index(doc)
@@ -673,8 +676,7 @@ class Editor:
             name = QFileDialog.getSaveFileName(self, "New MRP", doc.raw.display_name + ".mrp", "MRP (*.mrp)")[0]
             if name:
                 target = Path(name).with_suffix(".mrp")
-                if target.exists():
-                    return self.say("请选择新文件名 / Choose a new name")
+                # Save.write performs the no-clobber write on the serialized save worker.
                 self.saves.submit(doc, target)
                 self.sync_editor_chrome()
 

@@ -450,7 +450,7 @@ class FolderCard(QFrame):
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
         urls = event.mimeData().urls()
-        if urls and urls[0].isLocalFile() and Path(urls[0].toLocalFile()).is_dir():
+        if urls and urls[0].isLocalFile():
             self._drag_active = True
             self.apply_palette(self._palette)
             event.acceptProposedAction()
@@ -466,10 +466,8 @@ class FolderCard(QFrame):
         urls = event.mimeData().urls()
         if not urls or not urls[0].isLocalFile():
             return
-        folder = Path(urls[0].toLocalFile())
-        if folder.is_dir():
-            self.folderDropped.emit(str(folder))
-            event.acceptProposedAction()
+        self.folderDropped.emit(urls[0].toLocalFile())
+        event.acceptProposedAction()
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette

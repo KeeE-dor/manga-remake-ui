@@ -30,6 +30,7 @@ from ..domain.types import PageLayers
 from ..editor import Document
 from ..storage.files import log, settings
 from .controls import Controls, EDITOR_KEYS, read
+from .dispatch import FileJobs, Wakeup
 from .editor import Editor, read_document
 from .model import Pairs, Preferences, Tasks
 from .remake_view import RemakeView
@@ -76,6 +77,9 @@ class Window(Editor, QMainWindow):
         super().__init__()
         self.prefs = Preferences(path)
         self.tasks = Tasks(models)
+        self.files = FileJobs(self)
+        self.wakeup = Wakeup(self.tick)
+        self._completing = False
         self.queue = deque()
         self.retry_batch = None
         self.seq = 0
@@ -113,14 +117,27 @@ class Window(Editor, QMainWindow):
         self.canvas.preview_on_space = self._app_shortcuts[0].key() == QKeySequence('Space')
 
         self.timer = QTimer(self)
-        self.timer.timeout.connect(self.tick)
-        self.timer.start(40)
+        self.timer.timeout.connect(self._show_progress)
+        self.saves.on_complete = self.wakeup.post
         self.say(self.trx("选择底图与顶图目录，或拖放至输入框", "Choose or drop base and translation folders"))
 
     def _bind_path_watchers(self):
+        for idx, field in enumerate(self.paths):
+            field.folderDropped.connect(lambda path, i=idx: self._check_folder(i, path))
+            field.textChanged.connect(lambda _, i=idx: self.files.cancel(f"folder_{i}"))
         for field in self.paths[:2]:
             field.textChanged.connect(self.invalidate)
         self.paths[2].textChanged.connect(self._on_output_dir_changed)
+
+    def _check_folder(self, index, path):
+        def apply(valid):
+            log("info", "folder_drop_checked", field=index, valid=valid)
+            if valid:
+                self.paths[index].setText(path)
+            else:
+                self.say(self.trx("请选择有效目录", "Select a valid folder"))
+
+        self.files.submit(f"folder_{index}", lambda _: bool(path) and Path(path).is_dir(), apply)
 
     def _bind_app_shortcuts(self):
         self._app_shortcuts = []
@@ -225,7 +242,7 @@ class Window(Editor, QMainWindow):
         if hasattr(self, "controls"):
             self.controls.set_output_dir(text.strip())
         if hasattr(self, "editor_queue_model"):
-            self.editor_queue_model.refresh()
+            self.editor_queue_model.reindex()
 
     def home(self):
         self.remake_view = RemakeView(self.trx, self.palette, self)
@@ -450,20 +467,26 @@ class Window(Editor, QMainWindow):
 
     def _open_logs_dir(self):
         logs_dir = self.prefs.path.parent / "logs"
-        logs_dir.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(logs_dir)))
+        def prepare(_stop):
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            log("info", "log_directory_ready")
+            return str(logs_dir)
+
+        self.files.submit("open_logs", prepare, lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
 
     def pause(self):
         if self.tasks.current and self.tasks.current[0] == "export":
             self.flow.toggle()
 
     def clear_cache(self):
+        disk = self.model.disk
+
         def clear(w, *args):
             from ..pipeline.cache import BoundedMemoryCache
 
             w.close()
             w.runner.cache = BoundedMemoryCache()
-            self.model.disk.clear()
+            disk.clear()
 
         self.submit("clear", clear, lambda _: self.model.reset_pages())
 
@@ -471,7 +494,10 @@ class Window(Editor, QMainWindow):
         self.seq += 1
         self.stash()
         self.frame = self.identity = self.preview_key = None
-        self.canvas.attach(None)
+        if self.canvas.doc is not None:
+            self.canvas.attach(None)
+        elif self.stack.currentIndex() == 1:
+            self.editor_queue_view.viewport().update()
         self.title.clear()
         self.inspecting = False
 
@@ -484,6 +510,7 @@ class Window(Editor, QMainWindow):
             self.tasks.cancel()
         self.pairs = Pairs()
         self.saved_pages.clear()
+        self.editor_queue_model.refresh()
         self.failed_rows.clear()
         self.model.reset_pages()
         self.choices.select_page(-1)
@@ -524,6 +551,7 @@ class Window(Editor, QMainWindow):
                 self.table.selectRow(p_idx.row())
         self.populate()
         self._sync_remake_stats()
+        self.editor_queue_view.viewport().update()
         self.sync_editor_chrome()
 
     def choose(self, action):
@@ -561,6 +589,8 @@ class Window(Editor, QMainWindow):
             if not self.tasks.submit(name, cfg, run, done):
                 self.say(self.trx("请先完成或取消当前任务", "Finish or cancel the current task"))
                 return
+            self.tasks.current[1].add_done_callback(self.wakeup.post)
+            self.timer.start(100)
             self.status_bar.set_running(True, pausable=name == "export")
             self.remake_view.set_matching_enabled(False)
             if name == "preview":
@@ -593,6 +623,11 @@ class Window(Editor, QMainWindow):
         self.status_bar.set_running(True, done_n, total_n, pace=details, paused=paused, pausable=name == "export")
         self.say(f"{state} · {device} · {elapsed:.1f} s · {details} · FIFO {len(self.queue)}")
 
+    def _show_progress(self):
+        if self.tasks.current:
+            name, _, token, _, start = self.tasks.current
+            self._poll_running_task(name, token, start)
+
     def tick(self):
         pending = len(self.saves.pending)
         self.saves.poll(self.say)
@@ -601,15 +636,17 @@ class Window(Editor, QMainWindow):
         for stale_name, stale_exc in self.tasks.drain_stale():
             self.task_errors[stale_name] = stale_exc
             log("warning", "stale_task_failed", task=stale_name, reason=type(stale_exc).__name__)
+        if self._completing:
+            return
         if not self.tasks.current:
-            self.status_bar.set_retry_count(len(self.retry_batch[0]) if self.retry_batch else 0)
             if self.queue:
                 self.start_next()
             return
         name, future, token, done, start = self.tasks.current
         if not future.done():
-            self._poll_running_task(name, token, start)
             return
+        self._completing = True
+        self.timer.stop()
         elapsed = monotonic() - start
         self.tasks.current = None
         self.status_bar.set_running(False)
@@ -625,6 +662,11 @@ class Window(Editor, QMainWindow):
         except Exception as exc:
             self.fail(exc, task=name)
         finally:
+            self._completing = False
+            if self.tasks.current and self.tasks.current[1].done():
+                self.wakeup.post()
+            elif self.queue and not self.tasks.current:
+                self.wakeup.post()
             if name == "preview" and not self.canvas.doc:
                 self.sync_editor_chrome()
 
@@ -667,6 +709,7 @@ class Window(Editor, QMainWindow):
     def matched(self, result):
         self.pairs.install(*result)
         self.saved_pages.clear()
+        self.editor_queue_model.refresh()
         self.failed_rows.clear()
         self.clear_preview()
         self.refresh()
@@ -712,11 +755,15 @@ class Window(Editor, QMainWindow):
                 out = w.render(pair, t)
             finally:
                 w.runner.recompute = None
-            image = qimage(out.layers.flattened), out.status.value, sorted({r.device for r in out.reports})
-            return self.preview_signature(pair, w.runner.config), image, out.layers
+            if t.is_cancelled():
+                return None
+            layers = out.layers
+            doc = Document(layers, pair.raw, pair.top) if isinstance(layers, PageLayers) else None
+            image = qimage(layers.flattened), out.status.value, sorted({r.device for r in out.reports})
+            return self.preview_signature(pair, w.runner.config), image, doc
 
         def show(result):
-            key, image, layers = result
+            key, image, doc = result
             if seq != self.seq:
                 return
             index = self.current()
@@ -726,8 +773,8 @@ class Window(Editor, QMainWindow):
                 self.clear_preview()
                 return self.say(self.trx("页面或设置已改变，请重新预览", "Preview changed · refresh"))
             self.preview_key = key
-            if isinstance(layers, PageLayers):
-                self.canvas.attach(Document(layers, pair.raw, pair.top))
+            if doc is not None:
+                self.canvas.attach(doc)
             self.display(image)
 
         self.submit("preview", render, show)
@@ -780,7 +827,7 @@ class Window(Editor, QMainWindow):
             current, _, paths = self.values()
         except (EngineError, ValueError, RuntimeError) as exc:
             return self.fail(exc)
-        if current != cfg or any(pair not in self.pairs.rows for pair in pairs):
+        if current != cfg or not self._pairs_current(pairs):
             return self.say(
                 self.trx(
                     "配对或设置已改变，请恢复原配置或重新导出",
@@ -791,10 +838,25 @@ class Window(Editor, QMainWindow):
         self.queue.append((pairs, paths, cfg, edits, None))
         self.start_next()
 
+    def _pairs_current(self, pairs):
+        by_id = self.editor_queue_model.by_id
+        for pair in pairs:
+            idx = by_id.get(pair.raw.page_id)
+            if idx is None or self.pairs.rows[idx] != pair:
+                return False
+        return True
+
     def start_next(self):
+        try:
+            self._start_queued_export()
+        finally:
+            if self.queue and not self.tasks.current:
+                self.wakeup.post()
+
+    def _start_queued_export(self):
         pairs, paths, cfg, edits, guard = self.queue.popleft()
         try:
-            if self.values()[0] != cfg or any(pair not in self.pairs.rows for pair in pairs):
+            if self.values()[0] != cfg or not self._pairs_current(pairs):
                 return self.say("配对或设置已改变，请重新导出")
         except Exception as exc:
             return self.fail(exc)
@@ -870,6 +932,7 @@ class Window(Editor, QMainWindow):
         if not policy:
             return
         self.flow = Flow()
+        pages = self.pairs.pages
 
         def run(w, t, n, u, p):
             if p[2] != root or w.runner.config != cfg:
@@ -894,7 +957,8 @@ class Window(Editor, QMainWindow):
             ]
             edits = {job.pair.raw.page_id: job.edited for job in failed if job.edited is not None}
             self.retry_batch = (tuple(job.pair for job in failed), cfg, edits) if failed else None
-            self.finished(result, current)
+            same_book = self.pairs.pages is pages and self.paths[2].text().strip() == str(root).strip()
+            self.finished(result, current if same_book else ())
 
         self.submit("export", run, complete)
 
@@ -931,7 +995,7 @@ class Window(Editor, QMainWindow):
     def _record_export_outcomes(self, result, jobs=None):
         ok_statuses = {"completed", "reused", "needs_review"}
         if jobs is not None:
-            idx_by_id = {p.raw.page_id: idx for idx, p in enumerate(self.pairs.rows)}
+            idx_by_id = self.editor_queue_model.by_id
             for job, row_item in zip(jobs, result["rows"]):
                 if not hasattr(job.pair, "raw"):
                     continue
@@ -957,6 +1021,7 @@ class Window(Editor, QMainWindow):
     def finished(self, result, jobs=None):
         self.result = result
         self._record_export_outcomes(result, jobs)
+        self.editor_queue_view.viewport().update()
         self.table.viewport().update()
         bad = next((r for r in result["rows"] if r.get("error")), None)
         summary = self.counts(r["status"] for r in result["rows"])
@@ -967,13 +1032,16 @@ class Window(Editor, QMainWindow):
         self.sync_editor_chrome()
 
     def closeEvent(self, event):  # noqa: N802
+        if self.model.closed:
+            return super().closeEvent(event)
         if not self.leave():
             event.ignore()
             return
         self.timer.stop()
-        self.model.clock.stop()
+        self.wakeup.close()
+        self.files.close()
         self.tasks.close()
-        self.model.pool.shutdown(wait=False, cancel_futures=True)
+        self.model.close()
         super().closeEvent(event)
 
 
