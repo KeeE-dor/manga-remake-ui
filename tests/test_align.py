@@ -391,3 +391,217 @@ def test_warp_exact_block_rows_and_parallel_workers():
             np.testing.assert_array_equal(serial, expected)
         parallel = sampling._warp_blocks(rgb, shape, inv, fill=fill, block_rows=48, workers=4)
         np.testing.assert_array_equal(parallel, expected)
+
+
+def _reference_patch_search(a, b, x, y, dx, dy, radius, step):
+    edge = step * 7
+    ref = a[y-edge:y+edge+1:step, x-edge:x+edge+1:step].astype(np.int16)
+    if not 14 <= np.count_nonzero(ref < 110) <= 200:
+        return None
+    ref -= ref.sum() // 225
+    ext = edge + radius
+    region = b[y+dy-ext:y+dy+ext+1, x+dx-ext:x+dx+ext+1]
+    windows = np.lib.stride_tricks.sliding_window_view(region, (edge*2+1,)*2)
+    data = windows[:, :, ::step, ::step].astype(np.int16)
+    data -= data.sum((2, 3), dtype=np.int32, keepdims=True) // 225
+    costs = abs(data - ref).sum((2, 3), dtype=np.int32)
+    iy, ix = np.unravel_index(costs.argmin(), costs.shape)
+    if costs[iy, ix] >= 225 * 35:
+        return None
+    return dx+ix-radius, dy+iy-radius
+
+
+def _reference_patch_matches(a, b, sa, sb, radius):
+    margin = radius + 9
+    for i in range(144):
+        x = margin + (sa.shape[1]-2*margin)*(i % 12)//11
+        y = margin + (sa.shape[0]-2*margin)*(i // 12)//11
+        offset = _reference_patch_search(sa, sb, x, y, 0, 0, radius, 1)
+        if offset is None:
+            continue
+        x, y = 4*x, 4*y
+        fine = _reference_patch_search(a, b, x, y, 4*offset[0], 4*offset[1], 4, 3)
+        if fine is not None:
+            yield (x+fine[0], y+fine[1]), (x, y)
+
+
+def _assert_search_exact(a, b, x, y, dx, dy, radius, step=1):
+    expected = _reference_patch_search(a, b, x, y, dx, dy, radius, step)
+    assert patch._search(a, b, x, y, dx, dy, radius, step) == expected
+    assert patch._search(a, b, x, y, dx, dy, radius, step, chunk_size=17) == expected
+    assert patch._search(a, b, x, y, dx, dy, radius, step, use_pruning=False) == expected
+    if step == 1 and b.shape[0] >= 15 and b.shape[1] >= 15:
+        idx = patch._CoarseSearchIndex(b)
+        assert patch._search_with_index(a, idx, x, y, dx, dy, radius) == expected
+        assert patch._search_with_index(a, idx, x, y, dx, dy, radius, chunk_size=17) == expected
+        assert patch._search_with_index(a, idx, x, y, dx, dy, radius, use_pruning=False) == expected
+    return expected
+
+
+def _assert_patch_pipeline_exact(base, top, radius):
+    a, b = patch.gray(base), patch.gray(top)
+    sa, sb = patch.thumbnail(a), patch.thumbnail(b)
+    margin = radius + 9
+    idx = patch._CoarseSearchIndex(sb)
+    for i in range(144):
+        x = margin + (sa.shape[1] - 2 * margin) * (i % 12) // 11
+        y = margin + (sa.shape[0] - 2 * margin) * (i // 12) // 11
+        ref_coarse = _reference_patch_search(sa, sb, x, y, 0, 0, radius, 1)
+        assert patch._search(sa, sb, x, y, 0, 0, radius, 1) == ref_coarse
+        assert patch._search_with_index(sa, idx, x, y, 0, 0, radius) == ref_coarse
+        if ref_coarse is not None:
+            ref_fine = _reference_patch_search(a, b, 4 * x, 4 * y, 4 * ref_coarse[0], 4 * ref_coarse[1], 4, 3)
+            assert patch._search(a, b, 4 * x, 4 * y, 4 * ref_coarse[0], 4 * ref_coarse[1], 4, 3) == ref_fine
+
+    expected_pts = list(_reference_patch_matches(a, b, sa, sb, radius))
+    actual_pts = list(patch._matches(a, b, sa, sb, radius))
+    assert actual_pts == expected_pts
+    assert list(patch._matches(a, b, sa, sb, radius, chunk_size=64)) == expected_pts
+    assert list(patch._matches(a, b, sa, sb, radius, use_pruning=False)) == expected_pts
+    assert list(patch._matches(a, b, sa, sb, radius, workers=2)) == expected_pts
+
+    ref_m, act_m = {}, {}
+    ref_inv = patch._estimate(expected_pts, base.shape[:2], radius, ref_m)
+    act_inv = patch._estimate(actual_pts, base.shape[:2], radius, act_m)
+    assert act_m == ref_m
+    if ref_inv is None:
+        assert act_inv is None
+    else:
+        np.testing.assert_array_equal(act_inv, ref_inv)
+
+
+def _make_threshold_pair(target_cost):
+    a = np.full((60, 60), 150, dtype=np.int16)
+    a[23:28, 23:38] = 0
+    cand = np.full((15, 15), 126, dtype=np.int16)
+    cand[:5, :] = 48
+    delta = target_cost - 7200
+    inc = (delta + 1) // 2
+    dec = delta // 2
+    flat_low = cand[:5, :].ravel()
+    flat_high = cand[5:, :].ravel()
+    for i in range(inc):
+        flat_low[i % len(flat_low)] += 1
+    for i in range(dec):
+        flat_high[i % len(flat_high)] -= 1
+    b = np.full((60, 60), 100, dtype=np.int16)
+    b[26:41, 21:36] = cand
+    return a, b
+
+
+def test_patch_exact_periodic_ties():
+    yy, xx = np.indices((120, 120))
+    sa = np.where((yy % 4 < 2) & (xx % 4 < 2), 40, 220).astype(np.int16)
+    sb = sa.copy()
+    for anchor in ((60, 60), (61, 63), (58, 62)):
+        got = _assert_search_exact(sa, sb, anchor[0], anchor[1], 0, 0, radius=16, step=1)
+        assert got == (-16, -16)
+
+    sa_perturbed = sa.copy()
+    sa_perturbed[60, 60] = 55
+    got_nonzero_tie = _assert_search_exact(sa_perturbed, sb, 60, 60, 0, 0, radius=16, step=1)
+    assert got_nonzero_tie == (-16, -16)
+
+
+def test_patch_exact_cost_threshold_boundaries():
+    a_ok, b_ok = _make_threshold_pair(225 * 35 - 1)
+    assert _assert_search_exact(a_ok, b_ok, 30, 30, 0, 0, radius=12, step=1) == (-2, 3)
+
+    a_rej, b_rej = _make_threshold_pair(225 * 35)
+    assert _assert_search_exact(a_rej, b_rej, 30, 30, 0, 0, radius=12, step=1) is None
+
+
+@pytest.mark.parametrize("dark_count,accepted", [
+    (0, False),
+    (13, False),
+    (14, True),
+    (200, True),
+    (201, False),
+    (225, False),
+])
+def test_patch_exact_dark_pixel_boundaries(dark_count, accepted):
+    a = np.full((60, 60), 200, dtype=np.int16)
+    win = np.full((15, 15), 110, dtype=np.int16)
+    win.ravel()[:dark_count] = 109
+    a[23:38, 23:38] = win
+    b = a.copy()
+    got = _assert_search_exact(a, b, 30, 30, 0, 0, radius=12, step=1)
+    assert (got is not None) is accepted
+    if accepted:
+        assert got == (0, 0)
+
+
+def test_patch_exact_cost_diff_by_one():
+    a = np.full((100, 100), 150, dtype=np.int16)
+    a[43:48, 43:58] = 0
+    ref = a[43:58, 43:58].copy()
+
+    def _window_with_cost(extra):
+        win = ref.copy()
+        win[0, 0] += extra
+        return win
+
+    for c_first, c_second, expected_off in ((20, 19, (9, 9)), (19, 20, (-9, -9)), (19, 19, (-9, -9))):
+        b = np.full((100, 100), 100, dtype=np.int16)
+        b[34:49, 34:49] = _window_with_cost(c_first)
+        b[52:67, 52:67] = _window_with_cost(c_second)
+        got = _assert_search_exact(a, b, 50, 50, 0, 0, radius=16, step=1)
+        assert got == expected_off
+
+
+def test_patch_exact_edge_clipping_large_and_small_radius():
+    rng = np.random.default_rng(707)
+    a_clip = (rng.integers(0, 2, (80, 80), np.int16) * 200 + 20)
+    b_clip = np.roll(a_clip, (3, -2), (0, 1))
+    _assert_search_exact(a_clip, b_clip, 40, 40, 20, 18, radius=25, step=1)
+
+    base_small = np.repeat(rng.integers(0, 2, (100, 100, 1), np.uint8) * 255, 3, 2).repeat(4, 0).repeat(4, 1)
+    top_small = np.roll(base_small, (4, -8), (0, 1))
+    _assert_patch_pipeline_exact(base_small, top_small, radius=5)
+
+    base_large = np.repeat(rng.integers(0, 2, (160, 160, 1), np.uint8) * 255, 3, 2).repeat(4, 0).repeat(4, 1)
+    top_large = np.roll(base_large, (12, -16), (0, 1))
+    _assert_patch_pipeline_exact(base_large, top_large, radius=48)
+    m_reg = {}
+    fixed = patch.register(base_large, top_large, m_reg)
+    assert fixed is not None and m_reg["patch_inliers"] >= 12
+    np.testing.assert_array_equal(fixed, base_large)
+
+
+def test_patch_register_strict_improvement_threshold(monkeypatch):
+    base = np.full((400, 400, 3), 120, np.uint8)
+    top = np.full((400, 400, 3), 130, np.uint8)
+    monkeypatch.setattr(patch, "_matches", lambda *args, **kwargs: iter(()))
+    monkeypatch.setattr(patch, "_estimate", lambda *args, **kwargs: np.eye(3, dtype=np.float64))
+    monkeypatch.setattr(patch, "warp", lambda rgb, *args, **kwargs: rgb.copy())
+
+    for after_err, accepted in ((970, False), (969, True)):
+        vals = iter((1000, after_err))
+        monkeypatch.setattr(patch, "_error", lambda *args: next(vals))
+        metrics = {}
+        out = patch.register(base, top, metrics)
+        assert (out is not None) is accepted
+
+
+def test_coarse_check_patch_xfeat_fallback_boundaries(monkeypatch):
+    base = np.full((64, 64, 3), 120, np.uint8)
+    native = np.full((64, 64, 3), 180, np.uint8)
+    fixed_img = np.full((64, 64, 3), 125, np.uint8)
+    alt_img = np.full((64, 64, 3), 140, np.uint8)
+    monkeypatch.setattr(coarse, "direct_resize", lambda img, shape: alt_img)
+
+    cases = [
+        (fixed_img, 25.0, 22.9, "resize+patch_check", "high_xfeat_error", fixed_img),
+        (None, 25.0, 22.5, "direct_resize", "high_xfeat_error", alt_img),
+        (fixed_img, 25.0, 23.0, Id.ALIGN_XFEAT_HOMOGRAPHY, None, None),
+    ]
+    for reg_out, xfeat_err, alt_err, exp_route, exp_reason, exp_img in cases:
+        init_img = np.full((64, 64, 3), 200, np.uint8)
+        result = coarse.Coarse(init_img, Id.ALIGN_XFEAT_HOMOGRAPHY)
+        errs = iter((xfeat_err, alt_err))
+        monkeypatch.setattr(patch, "centered_mae", lambda *args: next(errs))
+        monkeypatch.setattr(patch, "register", lambda *args, out=reg_out: out)
+        coarse.check_patch(base, native, result)
+        assert result.route == exp_route
+        assert result.reason == exp_reason
+        np.testing.assert_array_equal(result.image, init_img if exp_img is None else exp_img)
