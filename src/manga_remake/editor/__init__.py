@@ -51,48 +51,60 @@ class Document:
     def region(self, x, y):
         return np.s_[y:y+TILE,x:x+TILE]
 
-    def _paint_soft_tile(self, x, y, a, b, radius, value, hardness):
-        region = self.region(x, y)
-        tile = self.mask[region]
-        alpha = _soft_alpha(tile.shape, (x, y), a, b, radius, hardness)
-        target = self.auto[region] if value is None else value
+    def _remember(self, x, y):
+        if (x, y) not in self.before:
+            self.before[x, y] = self.mask[self.region(x, y)].copy()
+
+    def _paint_soft_tile(self, x, y, a, b, radius, value, hardness, bounds):
+        left, top, right, bottom = bounds
+        ox, oy = max(left, x), max(top, y)
+        roi = np.s_[oy:min(bottom, y+TILE), ox:min(right, x+TILE)]
+        tile = self.mask[roi]
+        alpha = _soft_alpha(tile.shape, (ox, oy), a, b, radius, hardness)
+        target = self.auto[roi] if value is None else np.float32(value)
         if not np.any((alpha > 0.0) & (tile != target)):
             return False
-        target_f = target.astype(np.float32) if value is None else np.float32(value)
-        blended = np.rint(tile.astype(np.float32) * (1.0 - alpha) + target_f * alpha).astype(np.uint8)
+        blended = np.rint(tile * (1.0 - alpha) + target * alpha).astype(np.uint8)
         if np.array_equal(blended, tile):
             return False
-        if (x, y) not in self.before:
-            self.before[x, y] = tile.copy()
+        self._remember(x, y)
         np.copyto(tile, blended, where=alpha > 0.0)
-        self.blend(region)
+        self.blend(roi)
+        return True
+
+    def _paint_hard_tile(self, x, y, a, b, radius, value):
+        # Preserve OpenCV's original tile clipping and endpoint rasterization.
+        stroke = np.zeros_like(self.mask[self.region(x, y)])
+        cv2.line(stroke, (a[0]-x, a[1]-y), (b[0]-x, b[1]-y), 1, 2*radius)
+        dx, dy, w, h = cv2.boundingRect(stroke)
+        if not w or not h:
+            return False
+        roi = np.s_[y+dy:y+dy+h, x+dx:x+dx+w]
+        tile = self.mask[roi]
+        target = self.auto[roi] if value is None else value
+        changed = (tile != target) & (stroke[dy:dy+h, dx:dx+w] != 0)
+        if not np.any(changed):
+            return False
+        self._remember(x, y)
+        np.copyto(tile, target, where=changed, casting="unsafe")
+        self.blend(roi)
         return True
 
     def paint(self, a, b, radius, value, hardness: int = 100):
-        h,w = self.mask.shape
-        x0,y0 = max(0,min(a[0],b[0])-radius),max(0,min(a[1],b[1])-radius)
-        x1,y1 = min(w,max(a[0],b[0])+radius+1),min(h,max(a[1],b[1])+radius+1)
+        h, w = self.mask.shape
+        x0, y0 = max(0, min(a[0],b[0])-radius), max(0, min(a[1],b[1])-radius)
+        x1, y1 = min(w, max(a[0],b[0])+radius+1), min(h, max(a[1],b[1])+radius+1)
         dirty = []
-        if hardness < 100:
-            for y in range(y0//TILE*TILE,y1,TILE):
-                for x in range(x0//TILE*TILE,x1,TILE):
-                    if self._paint_soft_tile(x,y,a,b,radius,value,hardness):
-                        dirty.append((x,y))
+        if x0 >= x1 or y0 >= y1:
             return dirty
-        for y in range(y0//TILE*TILE,y1,TILE):
-            for x in range(x0//TILE*TILE,x1,TILE):
-                region = self.region(x,y)
-                tile = self.mask[region]
-                stroke = np.zeros_like(tile)
-                cv2.line(stroke,(a[0]-x,a[1]-y),(b[0]-x,b[1]-y),1,2*radius)
-                target = self.auto[region] if value is None else value
-                if not np.any((tile!=target) & (stroke!=0)):
-                    continue
-                if (x,y) not in self.before:
-                    self.before[x,y] = tile.copy()
-                np.copyto(tile,target,where=stroke!=0,casting="unsafe")
-                self.blend(region)
-                dirty.append((x,y))
+        for y in range(y0//TILE*TILE, y1, TILE):
+            for x in range(x0//TILE*TILE, x1, TILE):
+                if hardness < 100:
+                    changed = self._paint_soft_tile(x, y, a, b, radius, value, hardness, (x0, y0, x1, y1))
+                else:
+                    changed = self._paint_hard_tile(x, y, a, b, radius, value)
+                if changed:
+                    dirty.append((x, y))
         return dirty
 
     def blend(self, roi):
@@ -122,6 +134,7 @@ class Document:
             self.blend(roi)
         dst.append(step)
         self.version += 1
+        return tuple(step)
 
     def freeze(self):
         self.finish()

@@ -33,6 +33,7 @@ from .controls import Controls, EDITOR_KEYS, read
 from .dispatch import FileJobs, Wakeup
 from .editor import Editor, read_document
 from .model import Pairs, Preferences, Tasks
+from .pages import PageStore, ReadyPage, read_saved
 from .remake_view import RemakeView
 from .sidebar import Folder, SidebarWidget
 from .status_bar import StatusBarWidget
@@ -78,6 +79,9 @@ class Window(Editor, QMainWindow):
         self.prefs = Preferences(path)
         self.tasks = Tasks(models)
         self.files = FileJobs(self)
+        self.pages = PageStore()
+        self.active_page = None
+        self._browse_direction = 1
         self.wakeup = Wakeup(self.tick)
         self._completing = False
         self.queue = deque()
@@ -150,7 +154,7 @@ class Window(Editor, QMainWindow):
         if self.stack.currentIndex() == 1:
             self.toggle_preview_layer()
         else:
-            self.preview()
+            self.preview(browse=True)
 
     def _settings_saved(self, _result):
         for shortcut, key in zip(self._app_shortcuts, ("preview", "export", "match")):
@@ -238,6 +242,10 @@ class Window(Editor, QMainWindow):
             self.sync_editor_chrome()
 
     def _on_output_dir_changed(self, text: str):
+        self._clear_page_cache()
+        if self.tasks.current and self.tasks.current[0] == "preview":
+            self.tasks.cancel()
+            self.clear_preview()
         self.saved_pages.clear()
         if hasattr(self, "controls"):
             self.controls.set_output_dir(text.strip())
@@ -265,7 +273,7 @@ class Window(Editor, QMainWindow):
         self.choices = Candidates(self)
         self.listing.setModel(self.choices)
 
-        self.table.doubleClicked.connect(lambda _idx=None: self.preview())
+        self.table.doubleClicked.connect(lambda _idx=None: self.preview(browse=True))
         self.table.selectionModel().currentChanged.connect(self.selection_changed)
         self.remake_view.matchRequested.connect(self._match_with_strategy)
         self.remake_view.exportSelectedRequested.connect(lambda: self.export(False))
@@ -311,7 +319,7 @@ class Window(Editor, QMainWindow):
         if not self._select_source_row(src_row):
             return
         if action == "edit":
-            self.preview()
+            self.preview(browse=True)
         elif action in ("swap", "pair"):
             self.show_choices()
         elif action in ("exclude", "restore", "lock", "unlock", "unpair"):
@@ -423,6 +431,7 @@ class Window(Editor, QMainWindow):
                 field_signal.connect(self.render_options_changed)
 
     def render_options_changed(self):
+        self._clear_page_cache()
         if self.identity:
             self.clear_preview()
 
@@ -479,6 +488,7 @@ class Window(Editor, QMainWindow):
             self.flow.toggle()
 
     def clear_cache(self):
+        self._clear_page_cache()
         disk = self.model.disk
 
         def clear(w, *args):
@@ -490,9 +500,20 @@ class Window(Editor, QMainWindow):
 
         self.submit("clear", clear, lambda _: self.model.reset_pages())
 
+    def _clear_page_cache(self):
+        self.files.cancel("prefetch")
+        self.pages = PageStore()
+        self.active_page = None
+
     def clear_preview(self):
         self.seq += 1
+        self.files.cancel("prefetch")
+        self.ed_loading_thumb.clear()
+        self.ed_loading_thumb.hide()
         self.stash()
+        if self.active_page and self.active_page.doc is self.canvas.doc:
+            self.pages.put(self.active_page)
+        self.active_page = None
         self.frame = self.identity = self.preview_key = None
         if self.canvas.doc is not None:
             self.canvas.attach(None)
@@ -508,6 +529,7 @@ class Window(Editor, QMainWindow):
     def invalidate(self):
         if self.tasks.current and self.tasks.current[0] in ("match", "preview", "preflight"):
             self.tasks.cancel()
+        self._clear_page_cache()
         self.pairs = Pairs()
         self.saved_pages.clear()
         self.editor_queue_model.refresh()
@@ -543,8 +565,8 @@ class Window(Editor, QMainWindow):
         else:
             self.candidate.set_target_page(-1, "")
 
-    def refresh(self, i=0):
-        self.model.reset_pages()
+    def refresh(self, i=0, *, new_book=False):
+        self.model.reset_pages(keep_cache=not new_book)
         if self.pairs.rows:
             p_idx = self.proxy.mapFromSource(self.model.index(i, 0))
             if p_idx.isValid():
@@ -707,12 +729,13 @@ class Window(Editor, QMainWindow):
         self.submit("match", job, self.matched)
 
     def matched(self, result):
+        self._clear_page_cache()
         self.pairs.install(*result)
         self.saved_pages.clear()
         self.editor_queue_model.refresh()
         self.failed_rows.clear()
         self.clear_preview()
-        self.refresh()
+        self.refresh(new_book=True)
         self.say(self.counts("excluded" if p.decision.excluded else p.decision.status.value for p in self.pairs.rows))
 
     def save_plan(self):
@@ -730,54 +753,102 @@ class Window(Editor, QMainWindow):
     def step(self, delta):
         dest = self.table.currentIndex().row() + delta
         if 0 <= dest < self.proxy.rowCount() and self.can_switch_page():
+            self._browse_direction = 1 if delta > 0 else -1
             self.table.selectRow(dest)
-            self.preview()
+            self.preview(browse=True)
 
-    def preview(self, stage=None):
+    def preview(self, stage=None, *, browse=False):
         i = self.current()
         if i < 0:
             return self.say(self.trx("请先选择一页", "Select a page"))
-        pair = self.pairs.rows[i]
         if self.tasks.current and self.tasks.current[0] != "preview":
             return
         self.tasks.cancel()
         self.clear_preview()
+        pair = self.pairs.rows[i]
         self.identity = pair.raw.page_id
         self.title.setText(pair.raw.relative_path)
         self.stack.setCurrentIndex(1)
         if not pair.top or pair.decision.excluded:
             return self.say(self.state_text("excluded" if pair.decision.excluded else "unmatched"))
         seq = self.seq
+        if not browse or stage:
+            self.pages.discard(self.identity)
+        candidate = self.pages.get(self.identity)
 
         def render(w, t, n, u, p):
-            w.runner.recompute = stage
-            try:
-                out = w.render(pair, t)
-            finally:
-                w.runner.recompute = None
-            if t.is_cancelled():
-                return None
-            layers = out.layers
-            doc = Document(layers, pair.raw, pair.top) if isinstance(layers, PageLayers) else None
-            image = qimage(layers.flattened), out.status.value, sorted({r.device for r in out.reports})
-            return self.preview_signature(pair, w.runner.config), image, doc
+            key = self.preview_signature(pair, w.runner.config)
+            if browse and not stage:
+                if candidate and candidate.valid(key, pair):
+                    return key, candidate, None
+                saved = read_saved(pair, key, w.runner.config, p[2], w.models, t.is_cancelled)
+                if saved:
+                    return key, saved, None
+            return self._render_preview(w, t, stage, pair, key)
 
-        def show(result):
-            key, image, doc = result
-            if seq != self.seq:
-                return
-            index = self.current()
-            if self.identity != pair.raw.page_id or index < 0 or key != self.preview_signature(
-                self.pairs.rows[index], self.values()[0]
-            ):
-                self.clear_preview()
-                return self.say(self.trx("页面或设置已改变，请重新预览", "Preview changed · refresh"))
-            self.preview_key = key
-            if doc is not None:
-                self.canvas.attach(doc)
-            self.display(image)
+        self.submit("preview", render, lambda result: self._accept_preview(seq, pair, result))
+        self.show_loading_thumb(self.identity)
 
-        self.submit("preview", render, show)
+    @staticmethod
+    def _render_preview(work, token, stage, pair, key):
+        if token.is_cancelled():
+            return None
+        work.runner.recompute = stage
+        try:
+            out = work.render(pair, token)
+        finally:
+            work.runner.recompute = None
+        if token.is_cancelled():
+            return None
+        layers = out.layers
+        devices = tuple(sorted({r.device for r in out.reports}))
+        if isinstance(layers, PageLayers):
+            doc = Document(layers, pair.raw, pair.top)
+            return key, ReadyPage(key, doc, out.status.value, devices), None
+        return key, None, (qimage(layers.flattened), out.status.value, devices)
+
+    def _accept_preview(self, seq, pair, result):
+        if seq != self.seq:
+            return
+        key, page, image = result
+        index = self.current()
+        cfg = self.values()[0]
+        if self.identity != pair.raw.page_id or index < 0 or key != self.preview_signature(self.pairs.rows[index], cfg):
+            self.clear_preview()
+            return self.say(self.trx("页面或设置已改变，请重新预览", "Preview changed · refresh"))
+        self.preview_key = key
+        self.ed_loading_thumb.hide()
+        if page:
+            self.pages.discard(self.identity)
+            self.active_page = page
+            self.canvas.attach(page.doc)
+            image = self.canvas.composite_image(), page.state, page.devices
+            self._prefetch_neighbor(cfg)
+        self.display(image)
+
+    def _prefetch_neighbor(self, cfg):
+        output = self.paths[2].text().strip()
+        row = self.table.currentIndex().row() + self._browse_direction
+        if not output or not 0 <= row < self.proxy.rowCount():
+            return
+        idx = self.proxy.mapToSource(self.proxy.index(row, 0)).row()
+        if idx < 0:
+            return
+        pair = self.pairs.rows[idx]
+        if not pair.top or pair.decision.excluded or not pair.raw.path or self.pages.get(pair.raw.page_id):
+            return
+        key = self.preview_signature(pair, cfg)
+        models = self.tasks.models
+
+        def read(stop):
+            return read_saved(pair, key, cfg, output, models, stop.is_set)
+
+        def ready(page):
+            if page and page.doc.raw.page_id != self.identity:
+                self.pages.put(page, prefetch=True)
+                log("info", "editor_prefetch_completed", cached=self.pages.get(pair.raw.page_id) is page)
+
+        self.files.submit("prefetch", read, ready)
 
     def display(self, result):
         self.frame, state, devices = result
@@ -1039,6 +1110,7 @@ class Window(Editor, QMainWindow):
             return
         self.timer.stop()
         self.wakeup.close()
+        self._clear_page_cache()
         self.files.close()
         self.tasks.close()
         self.model.close()

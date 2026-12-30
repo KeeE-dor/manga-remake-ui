@@ -1,5 +1,6 @@
 """Offline Qt responsiveness benchmark. No models or user files required."""
 import argparse
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -78,7 +79,7 @@ class Probe:
         return (submit - start) * 1000, (self.paint_end - start) * 1000, max(self.gaps)
 
 
-def measure(window, count):
+def measure(window, count, renderer=None):
     paint = Canvas.paintEvent
     probe = Probe(window)
 
@@ -91,6 +92,8 @@ def measure(window, count):
         probe.switch(1)
         probe.switch(-1)
         probe.resets = 0
+        if renderer is not None:
+            renderer.reset_mock()
         records = [probe.switch(1 if i % 2 == 0 else -1) for i in range(count)]
     probe.timer.stop()
     return dict(queue_resets=probe.resets, **dict(zip(
@@ -120,7 +123,17 @@ def interactions(window, count):
     canvas.doc.finish()
     assert canvas.doc.dirty
     canvas.doc.confirm(canvas.doc.version)  # Synthetic page, no save on close.
-    return dict(zoom_ms=summary(zoom), soft_brush_ms=summary(brush))
+    overlay = []
+    canvas.mask_overlay = True
+    for _ in range(count):
+        canvas._overlay_img = None
+        start = perf_counter()
+        canvas.repaint()
+        assert canvas._overlay_img is not None
+        overlay.append(1000 * (perf_counter() - start))
+    canvas.mask_overlay = False
+    return dict(zoom_ms=summary(zoom), soft_brush_ms=summary(brush),
+                overlay_first_paint_ms=summary(overlay))
 
 
 def thumbnails(window, root, count):
@@ -155,6 +168,16 @@ def run(root, pages, count):
         with patch.object(Workspace, "render", return_value=prepared_result()):
             result.update(measure(window, count))
         result.update(interactions(window, count))
+        # Bind actual files so the page cache has to validate both input fingerprints.
+        image = root / "thumb.jpg"
+        fields = dict(path=image, content_fingerprint=digest(image))
+        for i, pair in enumerate(rows[:2]):
+            rows[i] = replace(pair, raw=replace(pair.raw, **fields), top=replace(pair.top, **fields))
+        window.matched((rows, [row.top for row in rows]))
+        QApplication.processEvents()
+        with patch.object(Workspace, "render", return_value=prepared_result()) as render:
+            result["warm_navigation"] = measure(window, count, render)
+            result["warm_navigation"]["render_calls"] = render.call_count
         if os.name == "nt":
             from tools.reference.editor_checks import memory
             result.update(memory())
@@ -163,6 +186,8 @@ def run(root, pages, count):
         window.close()
         window.tasks.pool.shutdown(wait=True)
         window.model.pool.shutdown(wait=True)
+        window.files.pool.shutdown(wait=True)
+        window.saves.pool.shutdown(wait=True)
 
 
 def main():

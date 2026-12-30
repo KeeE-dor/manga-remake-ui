@@ -1,10 +1,11 @@
 """Qt canvas with cursor anchored zoom, soft brush cursor and reference sync."""
-import numpy as np
-from PyQt6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QTransform
+from PyQt6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QRegion, QTransform, qRgba
 from PyQt6.QtWidgets import QWidget
 
 from . import TILE
+
+_OVERLAY_COLORS = [qRgba(239, 68, 68, i * 115 // 255) for i in range(256)]
 
 
 def _image_scale(widget, doc, zoom):
@@ -48,16 +49,19 @@ class Canvas(QWidget):
         self.preview_on_space = True
         self._space_pan = self._panned = False
         self._stroke_button = None
-        self._overlay_key = self._overlay_rgba = self._overlay_img = None
-        self.settle = QTimer(self)
-        self.settle.setSingleShot(True)
-        self.settle.timeout.connect(self.update)
+        self._overlay_img = None
+        self._images = ()
 
     def attach(self, doc):
         self.doc = doc
         self.pen = self.drag = self._stroke_button = None
-        self._overlay_key = self._overlay_img = self._overlay_rgba = None
+        self._overlay_img = None
+        self._images = tuple(map(_qimage, (doc.composite, doc.layers.base, doc.layers.top,
+                                           doc.mask, doc.auto))) if doc else ()
         self.fit()
+
+    def composite_image(self):
+        return self._images[0]
 
     def fit(self):
         self.zoom = 1.0
@@ -95,26 +99,13 @@ class Canvas(QWidget):
             e.accept()
 
     def _ensure_overlay(self):
-        d = self.doc
-        key = (d.id, d.version)
-        if self._overlay_key == key and self._overlay_img is not None:
-            return self._overlay_img
-        h, w = d.mask.shape
-        rgba = np.empty((h, w, 4), np.uint8)
-        rgba[..., :3] = (239, 68, 68)
-        rgba[..., 3] = (d.mask.astype(np.uint16) * 115 // 255).astype(np.uint8)
-        self._overlay_rgba = rgba
-        self._overlay_img = QImage(rgba.data, w, h, rgba.strides[0], QImage.Format.Format_RGBA8888)
-        self._overlay_key = key
+        # Indexed8 reads the live mask. Only its 256-entry color table is allocated.
+        if self._overlay_img is None:
+            mask = self.doc.mask
+            h, w = mask.shape
+            self._overlay_img = QImage(mask.data, w, h, mask.strides[0], QImage.Format.Format_Indexed8)
+            self._overlay_img.setColorTable(_OVERLAY_COLORS)
         return self._overlay_img
-
-    def _refresh_overlay_tiles(self, dirty):
-        d = self.doc
-        if not dirty or self._overlay_rgba is None or self._overlay_key != (d.id, d.version):
-            return
-        for x, y in dirty:
-            roi = d.region(x, y)
-            self._overlay_rgba[roi][..., 3] = (d.mask[roi].astype(np.uint16) * 115 // 255).astype(np.uint8)
 
     def _active_value(self, button):
         if button == Qt.MouseButton.RightButton:
@@ -165,15 +156,10 @@ class Canvas(QWidget):
         if not self.doc:
             painter.end()
             return
-        d = self.doc
-        if self.layer == 0:
-            a = d.composite
-        else:
-            a = (d.composite, d.layers.base, d.layers.top, d.mask, d.auto)[self.layer]
-        image = _qimage(a)
+        image = self._images[self.layer]
         painter.setTransform(self.transform())
         if self.layer == 0 and self.top_opacity < 100:
-            painter.drawImage(0, 0, _qimage(d.layers.base))
+            painter.drawImage(0, 0, self._images[1])
             painter.setOpacity(self.top_opacity / 100)
         painter.drawImage(0, 0, image)
         painter.setOpacity(1.0)
@@ -186,11 +172,18 @@ class Canvas(QWidget):
         end = self.position(p)
         val = self._active_value(self._stroke_button)
         dirty = self.doc.paint(self.pen, end, self.radius, val, self.hardness)
-        self._refresh_overlay_tiles(dirty)
-        for x, y in dirty:
-            box = self.transform().mapRect(QRectF(x, y, TILE, TILE)).toAlignedRect()
-            self.update(box.adjusted(-2, -2, 2, 2))
+        self._update_tiles(dirty)
         self.pen = end
+
+    def _update_tiles(self, dirty):
+        if not dirty:
+            return
+        transform = self.transform()
+        region = QRegion()
+        for x, y in dirty:
+            box = transform.mapRect(QRectF(x, y, TILE, TILE)).toAlignedRect()
+            region |= QRegion(box.adjusted(-2, -2, 2, 2))
+        self.update(region)
 
     def enterEvent(self, e):
         self._cursor_pos = e.position()
@@ -269,19 +262,16 @@ class Canvas(QWidget):
         if self.pen is not None:
             self.segment(e.position())
             self.doc.finish()
-            if self._overlay_rgba is not None:
-                self._overlay_key = (self.doc.id, self.doc.version)
             self.edited.emit()
-            self.settle.start(90)
         self.pen = self.drag = self._stroke_button = None
         self._update_cursor_region(old_rect)
 
     def history(self, redo=False):
         if self.doc:
-            self.doc.change(redo)
-            self._overlay_key = self._overlay_img = self._overlay_rgba = None
-            self.edited.emit()
-            self.update()
+            dirty = self.doc.change(redo)
+            if dirty:
+                self._update_tiles(dirty)
+                self.edited.emit()
 
 
 class ReferenceCanvas(QWidget):
@@ -292,6 +282,7 @@ class ReferenceCanvas(QWidget):
         self.setMinimumSize(80, 100)
         self.doc = None
         self.mode = "base"
+        self._images = {}
         self.zoom = 1.0
         self.offset = QPointF()
         self.drag = None
@@ -299,6 +290,7 @@ class ReferenceCanvas(QWidget):
 
     def attach(self, doc):
         self.doc = doc
+        self._images = dict(base=_qimage(doc.layers.base), top=_qimage(doc.layers.top)) if doc else {}
         self.drag = None
         self.zoom = 1.0
         self.offset = QPointF()
@@ -359,9 +351,6 @@ class ReferenceCanvas(QWidget):
         if not self.doc:
             painter.end()
             return
-        a = self.doc.layers.base if self.mode == "base" else self.doc.layers.top
-        if a is not None:
-            image = _qimage(a)
-            painter.setTransform(self.transform())
-            painter.drawImage(0, 0, image)
+        painter.setTransform(self.transform())
+        painter.drawImage(0, 0, self._images[self.mode])
         painter.end()

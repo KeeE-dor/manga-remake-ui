@@ -295,6 +295,11 @@ class Editor:
         box = QVBoxLayout(page)
         box.setAlignment(Qt.AlignmentFlag.AlignCenter)
         box.setSpacing(10)
+        self.ed_loading_thumb = QLabel()
+        self.ed_loading_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ed_loading_thumb.hide()
+        self.model.thumbnailReady.connect(self.show_loading_thumb)
+        box.addWidget(self.ed_loading_thumb)
         self.ed_empty_label = QLabel(tr("暂无可编辑页面", "No editable page"))
         self.ed_empty_label.setObjectName("muted")
         self.ed_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -303,6 +308,17 @@ class Editor:
         box.addWidget(self.ed_empty_label)
         box.addWidget(self.ed_empty_btn, 0, Qt.AlignmentFlag.AlignCenter)
         return page
+
+    def show_loading_thumb(self, pid):
+        if pid != self.identity or self.canvas.doc or not self.tasks.current or self.tasks.current[0] != "preview":
+            return
+        idx = self.current()
+        if idx < 0 or self.pairs.rows[idx].raw.page_id != pid:
+            return
+        pixmap = self.model.thumbnail(self.pairs.rows[idx].raw)
+        if pixmap is not None:
+            self.ed_loading_thumb.setPixmap(pixmap)
+            self.ed_loading_thumb.show()
 
     def _build_ed_well(self) -> QFrame:
         tr = self._tr
@@ -493,9 +509,11 @@ class Editor:
             if not p_idx.isValid() and hasattr(self, "find") and self.find.text():
                 self.find.clear()
                 p_idx = proxy.mapFromSource(self.model.index(src_row, 0))
-            if p_idx.isValid():
-                table.selectRow(p_idx.row())
-        self.preview()
+            if not p_idx.isValid():
+                return
+            self._browse_direction = 1 if p_idx.row() > table.currentIndex().row() else -1
+            table.selectRow(p_idx.row())
+        self.preview(browse=True)
 
     def _make_menu(self) -> QMenu:
         menu = QMenu(self.editor_page)
@@ -610,6 +628,7 @@ class Editor:
             loading = bool(self.tasks.current and self.tasks.current[0] == "preview")
             self.ed_empty_label.setText(self._tr("正在加载...", "Loading...") if loading else self._tr("暂无可编辑页面", "No editable page"))
             if not loading:
+                self.ed_loading_thumb.hide()
                 self.title.setText(self._tr("选择配对页预览，或打开工程", "Preview a pair or open a project"))
         self.ed_zoom_label.setText(f"{round(self.canvas.zoom * 100)}%")
         self.title.setToolTip(self.title.text())
