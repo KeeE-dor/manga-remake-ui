@@ -126,7 +126,10 @@ def preprocess_ctd_1024_rgb(
         scale = min(target_size / max(1, w), target_size / max(1, h))
         nw = max(1, min(target_size, math.floor(w * scale + 0.5)))
         nh = max(1, min(target_size, math.floor(h * scale + 0.5)))
-        resized = np.asarray(Image.fromarray(rgb).resize((nw, nh), Image.Resampling.BILINEAR))
-        out[idx, :, :nh, :nw] = np.transpose(resized.astype(np.float32) / 255.0, (2, 0, 1))
+        # Most CTD tiles are already target-sized strided views into a larger page.
+        resized = rgb
+        if (nw, nh) != (w, h) or rgb.dtype != np.uint8:
+            resized = np.asarray(Image.fromarray(rgb).resize((nw, nh), Image.Resampling.BILINEAR))
+        np.divide(resized.transpose(2, 0, 1), np.float32(255), out=out[idx, :, :nh, :nw], dtype=np.float32)
         meta.append((h, w, nh, nw))
     return out, meta

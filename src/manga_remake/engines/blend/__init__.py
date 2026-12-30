@@ -24,6 +24,13 @@ def blend_soft_alpha(base, top, mask):
         return out
     mask = _require_mask_u8(mask, "mask", mask.shape, STAGE)
     h, w = min(h, mask.shape[0]), min(w, mask.shape[1])
+    # Automatic masks are binary. A single partial brush pixel requires exact soft blending.
+    alpha = mask[:h, :w]
+    opaque = alpha == 255
+    if not ((alpha != 0) & ~opaque).any():
+        for channel in range(3):
+            np.copyto(out[:h, :w, channel], top[:h, :w, channel], where=opaque)
+        return out
     # The weighted sum plus the rounding bias never exceeds 65152.
     for start in range(0, h, 256):
         roi = np.s_[start:min(h, start + 256), :w]

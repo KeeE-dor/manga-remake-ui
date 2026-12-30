@@ -13,14 +13,30 @@ from .protocol import BUBBLE, PANEL
 
 def grow(m, n):
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * n + 1, 2 * n + 1))
-    return cv2.dilate(m.astype(np.uint8), k) > 0
+    src = m.astype(np.uint8, copy=False)
+    if n < 24:
+        return cv2.dilate(src, k) > 0
+
+    # OpenCV's ellipse has symmetric, nested row spans. Each new width starts
+    # a centered rectangle ending at the reflected row. Dilation distributes
+    # over this union, and OpenCV has a separable path for filled rectangles.
+    widths = k[:n + 1].sum(axis=1, dtype=np.int32)
+    out = np.zeros_like(src, order="C")
+    for row, width in enumerate(widths):
+        if row and width == widths[row - 1]:
+            continue
+        rect = np.ones((2 * (n - row) + 1, width), np.uint8)
+        cv2.bitwise_or(out, cv2.dilate(src, rect), dst=out)
+    return out > 0
 
 
 def _mask_bbox(mask):
-    ys, xs = np.where(mask)
-    if ys.size == 0:
+    # Reduce each axis instead of materializing two int64 coordinates per ink pixel.
+    ys = np.flatnonzero(mask.any(axis=1))
+    if not ys.size:
         return None
-    return int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+    xs = np.flatnonzero(mask.any(axis=0))
+    return int(ys[0]), int(ys[-1]) + 1, int(xs[0]), int(xs[-1]) + 1
 
 
 def _as_roi(item):
@@ -175,7 +191,8 @@ def select_connected(mask, seed, connectivity=8):
         return np.zeros_like(mask, dtype=bool)
     n_lbl, lbl = cv2.connectedComponents(mask.astype(np.uint8), connectivity=connectivity)
     hit = np.zeros(n_lbl, dtype=bool)
-    hit[np.unique(lbl[mask & seed])] = True
+    # Repeated labels all write True. No sort or change to global connectivity.
+    hit[lbl[mask & seed]] = True
     hit[0] = False
     return hit[lbl]
 
