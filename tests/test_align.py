@@ -239,3 +239,155 @@ def test_disabling_roma_consumes_processed_pixels_once(monkeypatch):
     np.testing.assert_array_equal(result.aligned_top, expected)
     np.testing.assert_array_equal(result.warped_prior, np.maximum(data["base_rgb"][..., 0], expected[..., 0]))
     assert result.route == "ctd_direct"
+
+
+def _reference_cubic_axis(coords, size):
+    start = np.floor(coords).astype(int)
+    frac = (coords - start)[..., None]
+    f2, f3 = frac**2, frac**3
+    weights = (-.5*frac + f2 - .5*f3, 1 - 2.5*f2 + 1.5*f3,
+               .5*frac + 2*f2 - 1.5*f3, -.5*f2 + .5*f3)
+    return [((start + i - 1).clip(0, size - 1), w) for i, w in enumerate(weights)]
+
+
+def _reference_sample(rgb, xy, fill=255):
+    h, w = rgb.shape[:2]
+    x, y = xy[..., 0], xy[..., 1]
+    inside = (x >= 0) & (x <= w - 1) & (y >= 0) & (y <= h - 1)
+    xs = _reference_cubic_axis(np.where(inside, x, 0.), w)
+    ys = _reference_cubic_axis(np.where(inside, y, 0.), h)
+    acc = np.zeros((*inside.shape, 3), float)
+    for iy, wy in ys:
+        acc += wy * sum(rgb[iy, ix] * wx for ix, wx in xs)
+    return np.where(inside[..., None], np.floor(acc + .5).clip(0, 255), fill).astype(np.uint8)
+
+
+def _reference_warp(rgb, shape, inverse, fill=None):
+    h, w = shape
+    out = np.empty((h, w, 3), np.uint8)
+    for y in range(0, h, 48):
+        rows = slice(y, min(y + 48, h))
+        xy = np.stack(np.meshgrid(np.arange(w), np.arange(y, rows.stop)), -1)
+        out[rows] = _reference_sample(rgb, inverse(xy), 255 if fill is None else fill[rows])
+    return out
+
+
+def _assert_warp_exact(rgb, shape, inverse, base):
+    for fill in (None, base):
+        expected = _reference_warp(rgb, shape, inverse, fill=fill)
+        actual = sampling.warp(rgb, shape, inverse, fill=fill)
+        np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("matrix", [
+    np.eye(3, dtype=np.float64),
+    np.array([[1.0, 0.0, 3.0], [0.0, 1.0, -2.0], [0.0, 0.0, 1.0]]),
+    np.array([[1.0, 0.0, 0.5], [0.0, 1.0, -0.5], [0.0, 0.0, 1.0]]),
+])
+def test_warp_exact_identity_and_translations(matrix):
+    rng = np.random.default_rng(101)
+    rgb = rng.integers(0, 256, (73, 64, 3), np.uint8)
+    base = rng.integers(0, 256, (73, 64, 3), np.uint8)
+    _assert_warp_exact(rgb, base.shape[:2], lambda xy, m=matrix: geometry.project(m, xy), base)
+
+
+def test_warp_exact_random_perspective_and_singular_divisor():
+    rng = np.random.default_rng(2026)
+    rgb = rng.integers(0, 256, (97, 89, 3), np.uint8)
+    base = rng.integers(0, 256, (97, 89, 3), np.uint8)
+    homography = np.eye(3, dtype=np.float64)
+    homography[:2, :2] += rng.uniform(-0.08, 0.08, (2, 2))
+    homography[:2, 2] = rng.uniform(-6.0, 6.0, 2)
+    homography[2, :2] = rng.uniform(-4e-4, 4e-4, 2)
+    _assert_warp_exact(rgb, base.shape[:2], lambda xy: geometry.project(homography, xy), base)
+
+    near_singular = np.array([
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [2e-13, 0.0, -6e-12],
+    ], dtype=np.float64)
+    _assert_warp_exact(rgb, base.shape[:2], lambda xy: geometry.project(near_singular, xy), base)
+
+    probe_xy = np.array([[0.0, 1.0], [29.0, 1.0], [30.0, 1.0], [31.0, 1.0], [36.0, 1.0]])
+    proj = geometry.project(near_singular, probe_xy)
+    assert np.isnan(proj[1]).all() and np.isnan(proj[2]).all() and np.isnan(proj[3]).all()
+    assert np.isfinite(proj[0]).all() and np.isfinite(proj[4]).all()
+
+
+def test_sample_exact_nonfinite_oob_and_tight_boundaries():
+    rng = np.random.default_rng(303)
+    rgb = rng.integers(0, 256, (17, 23, 3), np.uint8)
+    h, w = rgb.shape[:2]
+    xs = [
+        np.nan, np.inf, -np.inf, -10.0, -1e-12, 0.0, 1e-12,
+        w - 1 - 1e-12, float(w - 1), w - 1 + 1e-12, w + 5.0,
+    ]
+    ys = [
+        np.nan, np.inf, -np.inf, -5.0, -1e-12, 0.0, 1e-12,
+        h - 1 - 1e-12, float(h - 1), h - 1 + 1e-12, h + 3.0,
+    ]
+    grid_x, grid_y = np.meshgrid(np.array(xs, dtype=np.float64), np.array(ys, dtype=np.float64))
+    xy = np.stack((grid_x, grid_y), axis=-1)
+    base_fill = rng.integers(0, 256, (*xy.shape[:-1], 3), np.uint8)
+    for fill in (255, base_fill):
+        np.testing.assert_array_equal(sampling.sample(rgb, xy, fill=fill),
+                                      _reference_sample(rgb, xy, fill=fill))
+    np.testing.assert_array_equal(sampling.sample(rgb, xy.reshape(-1, 2), fill=255),
+                                  _reference_sample(rgb, xy.reshape(-1, 2), fill=255))
+    empty = np.empty((0, 2), dtype=np.float64)
+    out_empty = sampling.sample(rgb, empty)
+    assert out_empty.shape == (0, 3) and out_empty.dtype == np.uint8
+
+
+def test_warp_exact_noncontiguous_narrow_and_tail_blocks():
+    rng = np.random.default_rng(404)
+    raw = rng.integers(0, 256, (120, 110, 3), np.uint8)
+    matrix = np.array([[1.02, -0.03, 1.25], [0.02, 0.98, -0.75], [2e-4, -1e-4, 1.0]])
+    inv = lambda xy: geometry.project(matrix, xy)
+    for view in (raw[:, ::-1, :], raw[::2, ::2, :], np.transpose(raw, (1, 0, 2))):
+        base = rng.integers(0, 256, view.shape, np.uint8)
+        _assert_warp_exact(view, view.shape[:2], inv, base)
+
+    for shape in ((1, 1), (100, 2), (2, 100), (49, 37), (73, 41), (100, 33)):
+        img = rng.integers(0, 256, (*shape, 3), np.uint8)
+        base = rng.integers(0, 256, (*shape, 3), np.uint8)
+        _assert_warp_exact(img, shape, lambda xy: xy + np.array([0.5, -0.5]), base)
+
+
+def test_warp_exact_white_checkerboard_thin_strokes_and_tps():
+    h, w = 73, 64
+    white = np.full((h, w, 3), 255, np.uint8)
+    base = np.full((h, w, 3), 180, np.uint8)
+    pattern = np.full((h, w, 3), 255, np.uint8)
+    yy, xx = np.indices((h, w))
+    pattern[(yy + xx) % 2 == 0] = 0
+    pattern[:, 17] = 0
+    pattern[29, :] = 0
+    pattern[np.arange(min(h, w)), np.arange(min(h, w))] = 0
+
+    shift = lambda xy: xy + np.array([0.5, -0.25])
+    _assert_warp_exact(white, (h, w), shift, base)
+    _assert_warp_exact(pattern, (h, w), shift, base)
+
+    ctrl = np.indices((6, 6)).reshape(2, -1).T.astype(np.float64) * 11.0
+    dst = ctrl + np.column_stack((np.sin(ctrl[:, 1] * 0.08) * 1.5, np.cos(ctrl[:, 0] * 0.08) * 1.2))
+    tps = geometry.fit_tps(ctrl, dst)
+    tps_inv = geometry.grid_inverse(tps, (h, w), step=16)
+    _assert_warp_exact(pattern, (h, w), tps_inv, base)
+
+
+def test_warp_exact_block_rows_and_parallel_workers():
+    rng = np.random.default_rng(505)
+    shape = (520, 520)
+    rgb = rng.integers(0, 256, (*shape, 3), np.uint8)
+    base = rng.integers(0, 256, (*shape, 3), np.uint8)
+    matrix = np.array([[1.01, -0.02, 2.5], [0.015, 0.99, -1.75], [1e-4, -1.5e-4, 1.0]])
+    inv = lambda xy: geometry.project(matrix, xy)
+
+    for fill in (None, base):
+        expected = _reference_warp(rgb, shape, inv, fill=fill)
+        for block_rows in (24, 48, 96, 192):
+            serial = sampling._warp_blocks(rgb, shape, inv, fill=fill, block_rows=block_rows, workers=1)
+            np.testing.assert_array_equal(serial, expected)
+        parallel = sampling._warp_blocks(rgb, shape, inv, fill=fill, block_rows=48, workers=4)
+        np.testing.assert_array_equal(parallel, expected)

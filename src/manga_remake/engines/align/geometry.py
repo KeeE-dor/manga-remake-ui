@@ -3,9 +3,11 @@ import numpy as np
 
 
 def project(matrix, xy):
-    points = xy @ matrix[:2, :2].T + matrix[:2, 2]
-    divisor = xy @ matrix[2, :2] + matrix[2, 2]
-    return points / np.where(abs(divisor) < 1e-12, np.nan, divisor)[..., None]
+    coords = np.asarray(xy, dtype=np.float64)
+    points = coords @ matrix[:2, :2].T + matrix[:2, 2]
+    divisor = coords @ matrix[2, :2] + matrix[2, 2]
+    points /= np.where(abs(divisor) < 1e-12, np.nan, divisor)[..., None]
+    return points
 
 
 def _normalize(xy):
