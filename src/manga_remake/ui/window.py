@@ -29,7 +29,7 @@ from ..application.flow import Flow
 from ..application.workflow import match_state, save_state
 from ..domain.config import ConfigV2
 from ..domain.errors import EngineError, PipelineStage
-from ..domain.types import PageLayers, PageOutcome, StageReport
+from ..domain.types import PageLayers, PageOutcome, StageReport, PageBusinessStatus, VersionGuard
 from ..editor import Document
 from ..engines.match import load_rgb
 from ..pipeline.manager import (
@@ -89,6 +89,15 @@ class Window(Editor, QMainWindow):
     def __init__(self, path, models=None):
         super().__init__()
         self.prefs = Preferences(path)
+        self._missing_plugin = None
+        try:
+            compile_plan(self.prefs.cfg)
+        except ValueError as exc:
+            if not any(name.startswith("local.") for _, name, _ in self.prefs.cfg.operations):
+                raise
+            self._missing_plugin = str(exc)
+            self.prefs.cfg = replace(self.prefs.cfg, operations=(), stage_order=())
+            self.prefs.ui.pop("active_preset_id", None)
         self.tasks = Tasks(models)
         self.queue = deque()
         self.retry_batch = None
@@ -104,6 +113,9 @@ class Window(Editor, QMainWindow):
         self.message = ""
         self._closing = False
         self._pipeline_seq = 0
+        self._diag_keys = {}
+        self._render_target = None
+        self._canvas_cfg = None
         self._active_preset_id: str | None = self.prefs.ui.get("active_preset_id")
         self._selected_page_id = None
         self._page_reports: dict[Any, tuple[StageReport, ...]] = {}
@@ -129,6 +141,8 @@ class Window(Editor, QMainWindow):
         self.editor()
         self.configure(self.prefs.cfg, self.prefs.ui)
         self._init_pipeline_panel()
+        if self._missing_plugin:
+            self.pipeline_panel.show_conflict(self._missing_plugin)
         self._bind_path_watchers()
         self.apply_theme()
         self._bind_app_shortcuts()
@@ -521,6 +535,7 @@ class Window(Editor, QMainWindow):
         self.seq += 1
         if stash:
             self.stash()
+        self._canvas_cfg = None
         self.frame = self.identity = self.preview_key = None
         self.canvas.attach(None)
         self.title.clear()
@@ -613,11 +628,14 @@ class Window(Editor, QMainWindow):
         paths = tuple(f.text().strip() for f in self.paths)
         cfg, ui = self.controls.values(paths)
         ui.update(split=self.split.isChecked(), strategy=read(self.strategy))
+        ui.pop("active_preset_id", None)
         if self._active_preset_id:
             ui["active_preset_id"] = self._active_preset_id
         return cfg, ui, paths
 
     def submit(self, name, job, done, *, cfg_override=None):
+        if self._missing_plugin and name in {"preview", "dry_run", "ab_compare", "preflight", "export", "save"}:
+            return self.fail(ValueError(self._missing_plugin), task=name)
         try:
             if cfg_override is not None:
                 cfg = cfg_override
@@ -634,6 +652,9 @@ class Window(Editor, QMainWindow):
             if not self.tasks.submit(name, cfg, run, done):
                 self.say(self.trx("请先完成或取消当前任务", "Finish or cancel the current task"))
                 return
+            if name in ("preview", "dry_run"):
+                pair = self.pairs.rows[self.current()]
+                self._render_target = self.preview_signature(pair, cfg)
             self.status_bar.set_running(True, pausable=name == "export")
             self.remake_view.set_matching_enabled(False)
             if hasattr(self, "pipeline_panel"):
@@ -643,6 +664,21 @@ class Window(Editor, QMainWindow):
             self.last = None
         except Exception as exc:
             self.fail(exc, task=name)
+
+    def _record_failure(self, exc):
+        i = self.current()
+        if not 0 <= i < len(self.pairs.rows):
+            return
+        pair, cfg = self.pairs.rows[i], self._current_cfg_safe()
+        if self.preview_signature(pair, cfg) != self._render_target:
+            return
+        pid = pair.raw.page_id
+        outcome = PageOutcome(pid, PageBusinessStatus.FAILED, VersionGuard("failed", self.seq, 0), error=exc)
+        self._last_page_outcome = outcome
+        self._page_reports.pop(pid, None)
+        self._diag_keys[pid] = self._render_target
+        self._page_diagnostics[pid] = diagnose_page_outcome(pair, outcome, cfg)
+        self.sync_pipeline_panel()
 
     def fail(self, exc, task="ui"):
         log("error", "desktop_error", task=task, reason=type(exc).__name__)
@@ -704,6 +740,8 @@ class Window(Editor, QMainWindow):
             done(result)
             self.status_bar.set_retry_count(len(self.retry_batch[0]) if self.retry_batch else 0)
         except Exception as exc:
+            if name in ("preview", "dry_run") and not token.is_cancelled():
+                self._record_failure(exc)
             self.fail(exc, task=name)
         finally:
             if not self._closing:
@@ -835,6 +873,8 @@ class Window(Editor, QMainWindow):
                 self.clear_preview()
                 return self.say(self.trx("页面或设置已改变，请重新预览", "Preview changed · refresh"))
             self.preview_key = key
+            self._canvas_cfg = self.values()[0]
+            self._diag_keys[pair.raw.page_id] = key
             self._page_reports[pair.raw.page_id] = reports
             self._page_diagnostics[pair.raw.page_id] = diag
             if isinstance(out, PageOutcome):
@@ -1131,6 +1171,11 @@ class Window(Editor, QMainWindow):
         idx = self.current()
         pair = self.pairs.rows[idx] if 0 <= idx < len(self.pairs.rows) else None
         pid = pair.raw.page_id if pair is not None else None
+        if pair and self._diag_keys.get(pid) != self.preview_signature(pair, cfg):
+            self._page_reports.pop(pid, None)
+            self._page_diagnostics.pop(pid, None)
+            if self._last_page_outcome and self._last_page_outcome.page_id == pid:
+                self._last_page_outcome = None
         reports = self._page_reports.get(pid, ()) if pid is not None else ()
         outcome = (
             self._last_page_outcome
@@ -1216,10 +1261,19 @@ class Window(Editor, QMainWindow):
         if geom_changed and not self.confirm_unsaved_edit_replacement(reason):
             self.sync_pipeline_panel()
             return False
+        if self._missing_plugin and not (preset_id or reason in ("reset_default", "import_preset")):
+            self.pipeline_panel.show_conflict(self._missing_plugin)
+            self.sync_pipeline_panel()
+            return False
+        self._missing_plugin = None
         self.controls.apply_config(target_cfg)
         self.remake_view.set_threshold_silent(target_cfg.matching.similar_threshold)
         self._active_preset_id = preset_id
         if geom_changed:
+            self.pipeline_panel.clear_ab_result()
+            self._page_reports.clear()
+            self._page_diagnostics.clear()
+            self._last_page_outcome = None
             self._pipeline_seq += 1
             if self.tasks.current and self.tasks.current[0] in _PREVIEW_TASKS:
                 self.tasks.cancel()
@@ -1353,6 +1407,7 @@ class Window(Editor, QMainWindow):
             reports = tuple(getattr(outcome, "reports", ()) or ())
             diag = diagnose_page_outcome(pair, outcome if isinstance(outcome, PageOutcome) else reports, cfg)
             self._page_reports[pair.raw.page_id] = reports
+            self._diag_keys[pair.raw.page_id] = self.preview_signature(pair, cfg)
             self._page_diagnostics[pair.raw.page_id] = diag
             if isinstance(outcome, PageOutcome):
                 self._last_page_outcome = outcome
@@ -1361,13 +1416,22 @@ class Window(Editor, QMainWindow):
 
         self.submit("dry_run", job, done, cfg_override=cfg)
 
-    def pipeline_ab_compare(self, cfg_a: ConfigV2, cfg_b: ConfigV2, label_a: str, label_b: str) -> None:
+    def pipeline_ab_compare(self, cfg_a: ConfigV2 | None, cfg_b: ConfigV2, label_a: str, label_b: str) -> None:
         pair = self._selected_paired_page()
         if pair is None:
             return
         if self.tasks.current and self.tasks.current[0] not in _PREVIEW_TASKS:
             self.say(self.trx("请先完成或取消当前任务", "Finish or cancel the current task"))
             return
+        captured = None
+        doc = self.canvas.doc
+        if cfg_a is None:
+            if not doc or doc.raw != pair.raw or doc.top != pair.top or self._canvas_cfg is None:
+                self.pipeline_panel.show_conflict(self.trx("请先预览当前页，或选择流水线配置", "Preview this page or select a config"))
+                return
+            cfg_a = self._canvas_cfg
+            captured = PageOutcome(pair.raw.page_id, PageBusinessStatus.COMPLETED,
+                                   VersionGuard("canvas", self.seq, doc.version), layers=doc.freeze())
         try:
             da, db = compile_plan(cfg_a).digest, compile_plan(cfg_b).digest
         except (EngineError, ValueError) as exc:
@@ -1383,7 +1447,7 @@ class Window(Editor, QMainWindow):
             try:
                 n("ab_a", 1, 2)
                 w.runner.config = cfg_a
-                out_a = w.render_inputs(pair, t, inputs)
+                out_a = captured or w.render_inputs(pair, t, inputs)
                 n("ab_b", 2, 2)
                 w.runner.config = cfg_b
                 out_b = w.render_inputs(pair, t, inputs)
@@ -1398,7 +1462,8 @@ class Window(Editor, QMainWindow):
                 self._closing
                 or seq != self._pipeline_seq
                 or not (0 <= cur_idx < len(self.pairs.rows))
-                or self.pairs.rows[cur_idx].raw.page_id != pair.raw.page_id
+                or self.pairs.rows[cur_idx] != pair
+                or (captured and (self.canvas.doc is not doc or doc.version != captured.guard.edit_version))
             ):
                 log("info", "pipeline_ab_discarded", page_fp=pair.raw.content_fingerprint[:12])
                 return

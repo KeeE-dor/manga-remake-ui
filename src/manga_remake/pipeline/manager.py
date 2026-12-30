@@ -701,7 +701,7 @@ class PresetStore:
 
     def list_presets(self) -> list[PresetEntry]:
         entries: list[PresetEntry] = [
-            self._entry_from_data("builtin:compat_default", export_preset(ConfigV2(), "兼容默认"), "builtin", None)
+            self._entry_from_data("builtin:compat_default", export_preset(ConfigV2(), "兼容默认", include_params=True), "builtin", None)
         ]
         found_builtin: set[str] = set()
         if self.builtin_dir is not None and self.builtin_dir.is_dir():

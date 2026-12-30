@@ -1,0 +1,19 @@
+{
+  "api": 1,
+  "id": "local.multiply",
+  "version": "1.0.0",
+  "slot": "enhance.filter",
+  "ports": [
+    "rgb8.base",
+    "rgb8.base"
+  ],
+  "params": {
+    "gain": 2
+  },
+  "entry": "plugin.py:run",
+  "models": [],
+  "sample": {
+    "input": 20,
+    "output": 40
+  }
+}

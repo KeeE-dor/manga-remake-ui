@@ -58,6 +58,7 @@ class Module:
     factory: Callable
     version: str = "1"
     api: int = 1
+    verify: Callable | None = None
 
 
 class Registry:
@@ -73,6 +74,8 @@ class Registry:
     def resolve(self, slot, implementation, version=None):
         module = self._items.get((slot, implementation))
         if not module or (version is not None and version != module.version):
+            if isinstance(implementation, str) and implementation.startswith("local."):
+                raise ValueError(f"插件缺失或指纹不符 {implementation} ({version})。请核对后用 --trust-plugin 重新启用，或选择兼容预设另存。")
             raise ValueError(f"Unknown module/version: {slot} / {implementation} / {version}")
         return module
 
@@ -114,6 +117,8 @@ def _builtins():
         c is None or bool(c.align.top_sharpen))))
     registry.register(Module("enhance.clean_oob", "builtin.bounds", lambda m, l, c: CleanBounds()))
     registry.register(Module("blend.soft_alpha", Id.BLEND_SOFT_ALPHA, lambda m, l, c: BlendEngine()))
+    from ..engines.mask.engine import SerialFilter, contrast
+    registry.register(Module("enhance.filter", "builtin.contrast", lambda *_: SerialFilter(contrast)))
     return registry
 
 
@@ -421,13 +426,21 @@ def _apply_slot_params(cfg: ConfigV2, slot: str, params: Any) -> ConfigV2:
 
 def apply_preset(cfg: ConfigV2, preset: dict[str, Any]) -> ConfigV2:
     """Normalize once into the existing Qt/CLI configuration, with no shadow copy."""
-    if not isinstance(preset, dict) or set(preset) - {"template", "schema_version", "name", "overrides", "order"}:
+    if not isinstance(preset, dict) or set(preset) - {"template", "schema_version", "name", "overrides", "order", "snapshot"}:
         raise ValueError("Invalid preset keys")
     rows = preset.get("overrides")
     if (type(preset.get("schema_version")) is not int or preset["schema_version"] != 1
             or preset.get("template") != TEMPLATE or not isinstance(rows, list)
             or not isinstance(preset.get("name", ""), str)):
         raise ValueError("Unsupported preset schema/template")
+    if type(preset.get("snapshot", False)) is not bool:
+        raise ValueError("Invalid preset snapshot flag")
+    # Recognise complete v1 snapshots written before the explicit flag existed.
+    legacy_full = all(any(isinstance(r, dict) and r.get("slot") == slot
+                          and isinstance(r.get("params"), dict) and keys <= r["params"].keys()
+                          for r in rows) for slot, keys in _PARAM_ALLOWLIST.items())
+    if preset.get("snapshot", legacy_full):
+        cfg = replace(cfg, operations=(), stage_order=())
     seen: set[str] = set()
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("slot"), str) or row["slot"] in seen:
@@ -461,6 +474,7 @@ def _override_filter(cfg: ConfigV2, row: dict[str, Any]) -> ConfigV2:
         rows[slot] = (slot, row["implementation"], row["version"])
     else:
         rows.pop(slot, None)
+        cfg = replace(cfg, stage_order=())
     return replace(cfg, operations=tuple(sorted(rows.values())))
 
 
@@ -593,6 +607,8 @@ def export_preset(cfg: ConfigV2, name: str = "custom", *, include_params: bool =
         overrides.append(op_row)
 
     preset: dict[str, Any] = dict(schema_version=1, template=TEMPLATE, name=name, overrides=overrides)
+    if include_params:
+        preset["snapshot"] = True
     if cfg.stage_order:
         preset["order"] = list(cfg.stage_order)
     return preset
@@ -648,6 +664,14 @@ def validate_stage_order(cfg: ConfigV2, registry: Registry = BUILTINS) -> None:
     plan = _compile_plan_raw(cfg, registry)
     probe = SimpleNamespace(requested_device="auto" if cfg.resource.use_gpu_directml else "cpu")
     plan.build(probe, probe, cfg)
+
+
+def verify_extensions(cfg):
+    """Verify pinned files in the worker before rendering, even on a page cache hit."""
+    for slot, name, version in cfg.operations:
+        module = BUILTINS.resolve(slot, name, version)
+        if module.verify:
+            module.verify()
 
 
 def _compile_plan_raw(cfg: ConfigV2, registry: Registry = BUILTINS) -> PagePlan:

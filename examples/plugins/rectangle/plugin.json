@@ -1,0 +1,25 @@
+{
+  "api": 1,
+  "id": "local.rectangle",
+  "version": "1.0.0",
+  "slot": "mask.modify",
+  "ports": [
+    "mask8.base",
+    "mask8.base"
+  ],
+  "params": {
+    "x": 3,
+    "y": 5,
+    "width": 7,
+    "height": 9
+  },
+  "entry": "plugin.py:run",
+  "models": [],
+  "sample": {
+    "shape": [
+      24,
+      24
+    ],
+    "added": 63
+  }
+}

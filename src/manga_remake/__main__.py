@@ -24,11 +24,20 @@ EXPORTS = {"psd": Id.EXPORT_NATIVE_PSD, "layers": Id.EXPORT_LAYERED_DIR}
 def parser():
     root = argparse.ArgumentParser(prog="manga_remake")
     commands = root.add_subparsers(dest="cmd", required=True)
-    for name in ("modules", "validate-preset", "show-plan", "gui", "doctor", "verify", "match", "render", "inspect-project"):
+    for name in ("plugin-scan", "plugin-preset", "export-project", "modules", "validate-preset", "show-plan", "gui", "doctor", "verify", "match", "render", "inspect-project"):
         p = commands.add_parser(name)
         p.add_argument("--models", type=Path)
         p.add_argument("--settings", type=Path, default=portable_config_dir()/"settings.json")
-        if name in ("match", "render", "validate-preset", "show-plan"):
+        if name in ("modules", "show-plan", "validate-preset", "render", "gui", "plugin-preset"):
+            p.add_argument("--trust-plugin", action="append", type=Path, default=[],
+                           help="Trust a reviewed local extension directory for this process (full app permissions)")
+        if name == "plugin-scan":
+            p.add_argument("directory", type=Path)
+        if name in ("plugin-preset", "export-project"):
+            p.add_argument("--out", type=Path, required=True)
+        if name == "export-project":
+            p.add_argument("path", type=Path)
+        if name in ("match", "render", "validate-preset", "show-plan", "plugin-preset"):
             p.add_argument("--preset", type=Path, required=name == "validate-preset")
         if name == "inspect-project":
             p.add_argument("path", type=Path)
@@ -81,6 +90,16 @@ def describe_plan(cfg):
 
 
 def run(args):
+    if args.cmd == "plugin-scan":
+        from .pipeline.plugins import scan
+        return dict(ok=True, plugins=scan(args.directory))
+    if args.cmd == "export-project":
+        from .storage.files import atomic, image_bytes
+        _, layers = open_project(args.path)
+        if args.out.suffix.lower() != ".png":
+            raise ValueError("Use a new PNG file")
+        atomic(args.out, image_bytes(layers.flattened))
+        return dict(ok=True, source="saved_layers")
     if args.cmd == "inspect-project":
         meta, layers = open_project(args.path)
         return dict(ok=True, metadata=meta, edited=bool(layers.edit_version), review=layers.review_text is not None)
@@ -92,6 +111,14 @@ def run(args):
     cfg, _ = settings(args.settings)
     if args.preset:
         cfg = apply_preset(cfg, read_json(args.preset))
+    if args.cmd == "plugin-preset":
+        from .pipeline.plugins import bind
+        from .pipeline.plan import export_preset
+        from .storage.files import atomic, json_bytes
+        cfg = bind(cfg, args.extensions)
+        plan = describe_plan(cfg)
+        atomic(args.out, json_bytes(export_preset(cfg, args.out.stem, include_params=True)))
+        return plan
     if args.cmd in ("validate-preset", "show-plan"):
         return describe_plan(cfg)
     if args.cmd == "render":
@@ -114,6 +141,8 @@ def run(args):
 def main():
     args = parser().parse_args()
     try:
+        from .pipeline.plugins import enable
+        args.extensions = enable(getattr(args, "trust_plugin", ()), args.models)
         if args.cmd == "gui":
             from .ui.window import launch
             return launch(args.settings, args.models)

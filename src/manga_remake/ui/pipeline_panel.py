@@ -1644,7 +1644,13 @@ class PipelinePanel(QWidget):
         self.btn_reset_default = self._bar_btn(self._tr("恢复默认", "Reset"), self.resetDefaultRequested.emit)
         self.btn_dry_run = self._bar_btn(self._tr("试运行当前页", "Dry-run"), self.dryRunRequested.emit, primary=True)
         self.btn_ab_compare = self._bar_btn(self._tr("A/B 对比", "Compare A/B"), self._on_open_ab_tab)
+        self.btn_filter = self._bar_btn(self._tr("对比度 +10%", "Contrast +10%"), self._toggle_filter)
         root.addWidget(self.preset_bar)
+
+    def _toggle_filter(self):
+        enabled = not any(row[0] == "enhance.filter" for row in self._cfg.operations)
+        self._apply_override_and_emit(dict(slot="enhance.filter", implementation="builtin.contrast",
+                                           version="1", enabled=enabled), "toggle:enhance.filter")
 
     def _bar_btn(self, label: str, slot_fn: Callable[[], Any], *, primary: bool = False) -> QPushButton:
         btn = QPushButton(label, self.preset_bar)
@@ -2249,10 +2255,10 @@ class PipelinePanel(QWidget):
     def _on_open_ab_tab(self) -> None:
         self.inspector_tabs.set_current_index(1)
 
-    def _resolve_ab_choice(self, combo: ChoiceBox) -> tuple[ConfigV2, str]:
+    def _resolve_ab_choice(self, combo: ChoiceBox) -> tuple[ConfigV2 | None, str]:
         data = combo.currentData()
         if data == "__current_outcome__":
-            return (self._baseline_cfg or self._cfg), combo.currentText()
+            return None, combo.currentText()
         if data == "__current_cfg__":
             return self._cfg, combo.currentText()
         if isinstance(data, PresetEntry):
@@ -2319,6 +2325,7 @@ class PipelinePanel(QWidget):
         self.stage_list.set_busy(not config_enabled)
         self._dep_tab.set_busy(not config_enabled)
         self._ab_tab.set_busy(self._busy, allow_adopt=config_enabled)
+        self.btn_filter.setEnabled(not self._busy or allow_config)
         self._diag_tab.set_busy(self._busy)
         self._refresh_move_buttons()
 

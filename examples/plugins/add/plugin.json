@@ -1,0 +1,19 @@
+{
+  "api": 1,
+  "id": "local.add",
+  "version": "1.0.0",
+  "slot": "top.sharpen",
+  "ports": [
+    "rgb8.base",
+    "rgb8.base"
+  ],
+  "params": {
+    "bias": 10
+  },
+  "entry": "plugin.py:run",
+  "models": [],
+  "sample": {
+    "input": 20,
+    "output": 30
+  }
+}

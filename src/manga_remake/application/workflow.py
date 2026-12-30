@@ -6,7 +6,7 @@ from pathlib import Path
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..domain.types import CropRegion, MatchStatus, PairDecision, PageRef, VersionGuard
 from ..engines.match import load_rgb, scan_pages
-from ..pipeline.plan import BUILTINS, compile_plan
+from ..pipeline.plan import BUILTINS, compile_plan, verify_extensions
 from ..pipeline.operations import Steps
 from ..inference.manifest import resolve_models_dir
 from ..pipeline import BoundedMemoryCache, CancelToken, SerialPipelineRunner
@@ -163,6 +163,7 @@ class Workspace:
 
     def render_inputs(self,pair,token,inputs):
         token.check_cancelled(PipelineStage.ALIGN)
+        verify_extensions(self.runner.config)
         plan = compile_plan(self.runner.config)
         if self.layout is None:
             from ..inference.layout_service import LayoutInferenceService

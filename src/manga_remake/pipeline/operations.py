@@ -10,7 +10,7 @@ SLOTS = {
                        "align.warp", "align.tone", "align.rim", "align.prior"),
     "mask.detect_top": ("layout.top",),
     "mask.coverage": ("mask.rooms", "mask.evidence", "mask.regions", "mask.policy",
-                      "mask.extend", "mask.protect", "mask.prune"),
+                      "mask.extend", "mask.protect", "mask.prune", "mask.modify", "mask.observe"),
     "enhance.sharpen": ("top.sharpen",),
     "enhance.clean_oob": ("top.bounds",),
     "blend.soft_alpha": ("blend.binary", "blend.full", "blend.blank"),

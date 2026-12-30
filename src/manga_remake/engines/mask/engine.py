@@ -1,5 +1,6 @@
 """P5 stages. All inputs use base coordinates, including the already merged prior."""
 import time
+from types import MappingProxyType
 
 import cv2
 import numpy as np
@@ -159,6 +160,9 @@ class MaskEngine:
         oob = None
         if cover is not None and source != Id.MASK_BLANK_PROJECT:
             cover = cv2.threshold(cover, 127, 255, cv2.THRESH_BINARY)[1]
+            if "mask.modify" in steps.bound:
+                modified = steps.run("mask.modify", None, as_readonly_view(cover))
+                cover = cv2.threshold(modified, 127, 255, cv2.THRESH_BINARY)[1]
             if text is not None:
                 oob = np.where(aligned.valid_mask, np.uint8(0), cover)
         failure = inputs["detection_failure"]
@@ -179,6 +183,11 @@ class MaskEngine:
             total_px=total_px,
             in_bounds_pct=round(100.0 * valid_px / max(1, total_px), 2),
         )
+        if "mask.observe" in steps.bound:
+            counts = MappingProxyType(dict(mask_px=mask_px, total_px=total_px, oob_px=oob_px,
+                                           valid_px=valid_px, full_top=cover is None))
+            observed = steps.run("mask.observe", None, counts)
+            steps.records[-1]["statistics"] = dict(observed)
         if mask_px == 0:
             diag["objs_in_valid"] = _count_objs_in_valid(
                 inputs.get("raw_layout"), inputs.get("translated"), aligned.valid_mask
@@ -232,6 +241,31 @@ class Sharpen:
         sharp = steps.run("top.sharpen", enhance._apply_top_sharpen, top, level)
         report = _report(ctx, ENH, start, "sharpen", operations=steps.records)
         return dict(sharp_top=as_readonly_view(sharp), report=report)
+
+
+def contrast(image):
+    """Increase contrast by 10% around middle gray, with saturation."""
+    lut = np.clip(np.rint((np.arange(256) - 128) * 1.1 + 128), 0, 255).astype(np.uint8)
+    return cv2.LUT(image, lut)
+
+
+class SerialFilter:
+    spec = StageSpec("enhance.filter", "1", ENH, ("selected_top",), ("filtered",),
+                     optional=True, has_passthrough=True, passthrough=(("filtered", "selected_top"),),
+                     port_types=(("selected_top", "rgb8.base"), ("filtered", "rgb8.base")),
+                     coord_space="base_aligned", reorder_group="enhance.top_rgb",
+                     serial_port=("selected_top", "filtered"))
+
+    def __init__(self, fn):
+        self.fn = fn
+
+    def run(self, inputs, ctx):
+        ctx.cancel_token.check_cancelled(ENH)
+        top = inputs["selected_top"]
+        result = _require_rgb_u8(self.fn(as_readonly_view(top)), "filter", ENH)
+        if result.shape != top.shape:
+            raise EngineError(ENH, ErrorCode.INVALID_SHAPE, "Filter changed geometry")
+        return {"filtered": as_readonly_view(result)}
 
 
 class CleanBounds:
