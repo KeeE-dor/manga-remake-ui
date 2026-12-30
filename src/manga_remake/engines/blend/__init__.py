@@ -9,6 +9,7 @@ from ...domain.errors import EngineError, ErrorCode, PipelineStage, WARN_MASK_EM
 from ...domain.types import PageLayers, StageReport, _require_mask_u8, _require_rgb_u8
 from ...inference.device import emit_inference_log
 from ...pipeline.stage import StageSpec
+from ...pipeline.operations import Steps
 
 STAGE = PipelineStage.BLEND
 
@@ -55,10 +56,13 @@ class BlendEngine:
         special = result.source in (Id.MASK_BLANK_PROJECT, Id.MASK_FULL_TOP)
         actual = result.source if special else Id.BLEND_SOFT_ALPHA
         warnings = (WARN_MASK_EMPTY,) if not special and mask is not None and not mask.any() else ()
-        flattened = blend_soft_alpha(base, top, mask)
+        steps = Steps(ctx.config, ctx.cancel_token, STAGE)
+        slot = {Id.MASK_FULL_TOP: "blend.full", Id.MASK_BLANK_PROJECT: "blend.blank"}.get(result.source, "blend.binary")
+        flattened = steps.run(slot, blend_soft_alpha, base, top, mask)
         ctx.cancel_token.check_cancelled(STAGE)
         ms = round((time.monotonic() - start) * 1000)
-        report = StageReport(None, STAGE, ctx.config.output.blend_id, actual, "cpu", ms, warnings)
+        report = StageReport(None, STAGE, ctx.config.output.blend_id, actual, "cpu", ms, warnings,
+                             details={"operations": steps.records})
         layers = PageLayers(base, top, mask, flattened=flattened)
         emit_inference_log("warning" if warnings else "info", "blend_complete",
                            algorithm=actual, elapsed_ms=ms, warning_codes=warnings)

@@ -249,7 +249,10 @@ def _run(work, job, token, action, progress):
         return dict(status="completed")
     return dict(status=outcome.status.value, warnings=outcome.warnings,
                 stages=[dict(stage=r.stage.value, algorithm=r.actual_algorithm, device=r.device,
-                             ms=r.elapsed_ms, cached=r.cache_hit) for r in outcome.reports])
+                             ms=r.elapsed_ms, cached=r.cache_hit,
+                             operations=[] if r.cache_hit else r.details.get("operations", []),
+                             counters={k: v for k, v in r.details.items() if k.endswith("_px") or k == "rooms"})
+                         for r in outcome.reports])
 
 
 def _row(job):

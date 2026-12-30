@@ -7,6 +7,7 @@ from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..domain.types import CropRegion, MatchStatus, PairDecision, PageRef, VersionGuard
 from ..engines.match import load_rgb, scan_pages
 from ..pipeline.plan import BUILTINS, compile_plan
+from ..pipeline.operations import Steps
 from ..inference.manifest import resolve_models_dir
 from ..pipeline import BoundedMemoryCache, CancelToken, SerialPipelineRunner
 from ..storage.files import atomic, digest, json_bytes, read_json, log
@@ -141,8 +142,9 @@ class Workspace:
     def match(self, raw, top, strategy, split=False, manual=None, token=None, outputs=()):
         m = self.runner.config.matching
         opts = dict(split_spreads=split, output_dirs=outputs, cancel_token=token)
-        pages = scan_pages(raw, "raw", recursive=m.raw_recursive, **opts)
-        candidates = scan_pages(top, "top", recursive=m.top_recursive, **opts)
+        steps = Steps(self.runner.config, token, PipelineStage.SCAN)
+        pages = steps.run("match.scan", scan_pages, raw, "raw", recursive=m.raw_recursive, **opts)
+        candidates = steps.run("match.scan", scan_pages, top, "top", recursive=m.top_recursive, **opts)
         if not pages or not candidates:
             raise ValueError("目录中未找到可用图像")
         algorithm = m.matcher_id if strategy == "model" else strategy

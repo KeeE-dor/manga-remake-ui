@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from ..pipeline.operations import Steps
+
 from .protocol import (
     TEXT, EFFECT, BUBBLE,
     MASK_COMPACT, MASK_STANDARD, MASK_WIDE,
@@ -58,7 +60,6 @@ MASK_THRESH = {
 }
 
 # 最近一次 compose 的诊断统计（供 `_emit_page_log` 上报）
-_LAST_COMPOSE_STATS = {'recovered_ink_px': 0, 'oob_plain_px': 0}
 
 
 @dataclass(frozen=True)
@@ -852,9 +853,10 @@ def _finalize_non_plain_cover(ws, ev, r):
     return recovered_ink_px
 
 
-def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top, mask_coverage=MASK_COVERAGE_TEXT_ONLY):
+def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top, mask_coverage=MASK_COVERAGE_TEXT_ONLY, *, steps=None):
+    steps = steps or Steps()
     h, w = base_gray.shape[:2]
-    ev = build_ink_evidence(base_gray, top_gray, valid_top)
+    ev = steps.run("mask.evidence", build_ink_evidence, base_gray, top_gray, valid_top)
     ws = _new_workspace(h, w)
     _collect_changed_glyph_cover(raw, translated, rooms, room_parents, ev, r, ws)
     active_bubble_union = _build_active_bubble_union(ws.active_room_indices, room_parents, h, w)
@@ -867,7 +869,7 @@ def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_g
     if prior_pad.any():
         ws.non_plain_cover |= prior_pad
         ws.text |= prior_pad
-    _apply_active_rooms(ws, rooms, room_parents, ev, prior, r, mask_coverage=mask_coverage)
+    steps.run("mask.policy", _apply_active_rooms, ws, rooms, room_parents, ev, prior, r, mask_coverage=mask_coverage)
     recovered_ink_px = _finalize_non_plain_cover(ws, ev, r)
     ws.plain_cover &= valid_top
     ws.non_plain_cover &= valid_top
@@ -893,38 +895,50 @@ def _protect_external_lineart(cover, active_plain_cores, base_gray, top_gray, gl
 
 
 def compose(base, top, raw, translated, prior, valid_bounds=None, mask_expand=MASK_STANDARD, mask_coverage=MASK_COVERAGE_TEXT_ONLY):
+    """Legacy two-array API."""
+    return compose_result(base, top, raw, translated, prior, valid_bounds, mask_expand, mask_coverage)[:2]
+
+
+def _rooms(raw, translated, r, h, w):
+    bubbles = _solidify_and_merge_bubbles_roi(raw[BUBBLE], translated[BUBBLE], h, w)
+    return _extract_bubble_rooms(bubbles, r, h, w)
+
+
+def compose_result(base, top, raw, translated, prior, valid_bounds=None, mask_expand=MASK_STANDARD,
+                   mask_coverage=MASK_COVERAGE_TEXT_ONLY, *, steps=None):
     """蒙版合成总流水线：
 
     1. 按分辨率与 `mask_expand` 计算膨胀半径，并确定有效区 `valid_top`（或自动探测白边）。
     2. 双图气泡填孔合并与粘连分室，提取气泡房间及父掩膜。
     3. 收集变更区域（字形 -> 上游先验 -> 激活房间双模式分支 -> 局部墨迹追踪/闭运算/晕边与白框吸收）。
     4. 对跨出 `valid_top` 的激活白气泡做越界延拓，供后续 `_clean_oob_pixels` 涂纸白擦除残留日文。
-    5. 扣除外部共享未改动线稿并剪除零强墨迹碎片，输出 `(mask, text)`。
+    5. 扣除外部共享未改动线稿并剪除零强墨迹碎片，输出 `(mask, text, stats)`。
     """
     h, w = base.shape[:2]
     base_r = max(2, min(9, round(min(h, w) / 430)))
     r = max(2, base_r - 2) if mask_expand == MASK_COMPACT else (min(12, base_r + 2) if mask_expand == MASK_WIDE else base_r)
     base_gray, top_gray = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY), cv2.cvtColor(top, cv2.COLOR_RGB2GRAY)
     valid_top = valid_bounds.copy() if valid_bounds is not None else ~_detect_oob_border(base_gray, top_gray)
-    bubbles = _solidify_and_merge_bubbles_roi(raw[BUBBLE], translated[BUBBLE], h, w)
-    rooms, room_parents = _extract_bubble_rooms(bubbles, r, h, w)
-    cover, plain_cover, text, active_plain_cores, strong, glyph_shield, recovered_ink_px = _collect_changed_regions(
-        raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top, mask_coverage=mask_coverage,
+    steps = steps or Steps()
+    rooms, room_parents = steps.run("mask.rooms", _rooms, raw, translated, r, h, w)
+    cover, plain_cover, text, active_plain_cores, strong, glyph_shield, recovered_ink_px = steps.run(
+        "mask.regions", _collect_changed_regions, raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top,
+        mask_coverage=mask_coverage, steps=steps,
     )
     oob_plain_px = 0
     if valid_bounds is not None and (~valid_top).any() and active_plain_cores.any():
-        oob_ext = _extend_oob_plain_bubbles(active_plain_cores, rooms, room_parents, base_gray, valid_top, r, mask_coverage=mask_coverage)
+        oob_ext = steps.run("mask.extend", _extend_oob_plain_bubbles, active_plain_cores, rooms, room_parents, base_gray, valid_top, r, mask_coverage=mask_coverage)
         oob_plain_px = int(np.count_nonzero(oob_ext))
         if oob_plain_px > 0:
             plain_cover |= oob_ext
             cover |= oob_ext
             text |= oob_ext
             active_plain_cores |= oob_ext
-    _LAST_COMPOSE_STATS.update(recovered_ink_px=recovered_ink_px, oob_plain_px=oob_plain_px)
-    protected_shared = _protect_external_lineart(cover, active_plain_cores, base_gray, top_gray, glyph_shield=glyph_shield)
+    stats = dict(recovered_ink_px=int(recovered_ink_px), oob_plain_px=oob_plain_px, rooms=len(rooms))
+    protected_shared = steps.run("mask.protect", _protect_external_lineart, cover, active_plain_cores, base_gray, top_gray, glyph_shield=glyph_shield)
     if cover.any():
-        result = _prune_zero_strong_fragments(cover & ~protected_shared, plain_cover, strong).astype(np.uint8) * 255
+        result = steps.run("mask.prune", _prune_zero_strong_fragments, cover & ~protected_shared, plain_cover, strong).astype(np.uint8) * 255
     else:
         result = np.where(valid_top, prior, 0).astype(np.uint8)
         result[protected_shared] = 0
-    return result, text.astype(np.uint8) * 255
+    return result, text.astype(np.uint8) * 255, stats

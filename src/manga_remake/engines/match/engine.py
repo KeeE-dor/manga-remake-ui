@@ -10,12 +10,37 @@ from ...inference.preprocess import (extract_dinov2_cls_embedding, l2_normalize_
                                     preprocess_imagenet_letterbox_rgb)
 from ...pipeline.cache import StageCacheKey, BoundedMemoryCache
 from ...pipeline.stage import StageSpec
+from ...pipeline.operations import Steps
 from .assignment import assign, simple_match
 from .manual import ManualPairs
 from .pages import load_rgb
 
 MODELS = {AlgorithmId.MATCHER_RESNET50: "matcher_resnet50.onnx",
           AlgorithmId.MATCHER_DINOV2: "dinov2_vits14.onnx"}
+
+
+def extract_batch(manager, pages, model, token):
+    tensor = preprocess_imagenet_letterbox_rgb([load_rgb(page) for page in pages])
+    out = manager.run_batch(model, tensor, cancel_token=token)
+    features = (extract_dinov2_cls_embedding(out["last_hidden_state"])
+                if model == MODELS[AlgorithmId.MATCHER_DINOV2] else out["embedding"])
+    return l2_normalize_embeddings(features)
+
+
+def score_matrix(raw_features, top_features):
+    return raw_features @ top_features.T
+
+
+def preserve_locks(raw, decisions, locks):
+    checked = []
+    for page, result in zip(raw, decisions, strict=True):
+        if result.raw_page != page.page_id:
+            raise ValueError("Assignment changed page order")
+        pin = locks.get(page.page_id)
+        if pin and (not result.locked or result.matched_page != pin.matched_page or result.excluded != pin.excluded):
+            raise ValueError("Assignment changed a manual decision")
+        checked.append(result)
+    return checked
 
 
 class MatchEngine:
@@ -35,7 +60,7 @@ class MatchEngine:
         self.matrix_hit = False
         self.device = "cpu"
 
-    def _features(self, pages, keys, model, token):
+    def _features(self, pages, keys, model, token, steps):
         table, missing = {}, {}
         for page,key in zip(pages,keys):
             if key in table or key in missing:
@@ -50,37 +75,45 @@ class MatchEngine:
             if token:
                 token.check_cancelled(PipelineStage.MATCH)
             batch = pending[start:start+self.batch_size]
-            tensor = preprocess_imagenet_letterbox_rgb([load_rgb(missing[key]) for key in batch])
-            out = self.manager.run_batch(model, tensor, cancel_token=token)
-            features = (extract_dinov2_cls_embedding(out["last_hidden_state"])
-                        if model == MODELS[AlgorithmId.MATCHER_DINOV2] else out["embedding"])
-            for key,vec in zip(batch, l2_normalize_embeddings(features), strict=True):
+            features = steps.run("match.features", extract_batch, self.manager,
+                                 [missing[key] for key in batch], model, token)
+            if token:
+                token.check_cancelled(PipelineStage.MATCH)
+            for key,vec in zip(batch, features, strict=True):
                 table[key] = vec.copy()
                 self.cache.put(key, table[key], size_bytes=vec.nbytes)
             self.extracted += len(batch)
         return np.stack([table[k] for k in keys])
 
-    def similarity(self, raw, tops, matcher_id, token=None):
+    def similarity(self, raw, tops, matcher_id, token=None, *, steps=None):
+        steps = steps or Steps(token=token, stage=PipelineStage.MATCH)
         if token:
             token.check_cancelled(PipelineStage.MATCH)
         self.matrix_hit = False
         if not raw or not tops:
             return np.empty((len(raw), len(tops)), np.float32)
         model = MODELS[matcher_id]
-        session = self.manager.get_session(model)
-        self.device = session.actual_device
+        if "match.features" in steps.bound:
+            self.device, session_key = "custom", model
+        else:
+            session = self.manager.get_session(model)
+            self.device, session_key = session.actual_device, repr(session.key)
         pages = (*raw,*tops)
-        keys = [StageCacheKey("match.feature","1",(p.content_fingerprint,),p.region.value,
-                              "rgb224",repr(session.key),"lanczos-cls",device_key=self.device)
+        keys = [StageCacheKey("match.feature",repr(steps.version("match.features")),(p.content_fingerprint,),p.region.value,
+                              "rgb224",session_key,"lanczos-cls",device_key=self.device)
                 for p in pages]
-        key = StageCacheKey("match.similarity","1",tuple(k.digest() for k in keys),
+        key = StageCacheKey("match.similarity",repr(steps.version("match.score")),tuple(k.digest() for k in keys),
                             "all","batch",matcher_id,str(len(raw)),device_key=self.device)
         cached = self.cache.get(key)
         if cached is not None:
             self.matrix_hit = True
             return cached
-        features = self._features(pages, keys, model, token)
-        scores = features[:len(raw)] @ features[len(raw):].T
+        features = self._features(pages, keys, model, token, steps)
+        scores = steps.run("match.score", score_matrix, features[:len(raw)], features[len(raw):])
+        if scores.shape != (len(raw), len(tops)):
+            raise ValueError("Wrong score matrix dimensions")
+        if token:
+            token.check_cancelled(PipelineStage.MATCH)
         scores.setflags(write=False)
         self.cache.put(key, scores, size_bytes=scores.nbytes)
         return scores
@@ -89,22 +122,24 @@ class MatchEngine:
         start = time.perf_counter()
         ctx.cancel_token.check_cancelled(PipelineStage.MATCH)
         raw, tops = inputs["raw_pages"], inputs["top_pages"]
+        steps = Steps(ctx.config, ctx.cancel_token, PipelineStage.MATCH)
         locks = self.manual.active(raw, tops)
         cfg = ctx.config.matching
         count = self.extracted
         self.matrix_hit = False
         if self.strategy == "model":
             check_provider_policy(self.manager, ctx.config, PipelineStage.MATCH)
-            scores = self.similarity(raw, tops, cfg.matcher_id, ctx.cancel_token)
-            decisions = assign(raw, tops, scores, cfg.similar_threshold,
+            scores = self.similarity(raw, tops, cfg.matcher_id, ctx.cancel_token, steps=steps)
+            decisions = steps.run("match.assign", assign, raw, tops, scores, cfg.similar_threshold,
                                one_to_one=cfg.use_hungarian_matching, locks=locks, cancel_token=ctx.cancel_token)
         else:
-            decisions = simple_match(raw, tops, self.strategy, locks)
+            decisions = steps.run("match.simple", simple_match, raw, tops, self.strategy, locks)
+        decisions = preserve_locks(raw, decisions, locks)
         details = dict(pages=len(raw), locked=len(locks), extracted=self.extracted-count,
                        matched=sum(d.matched_page is not None for d in decisions), matrix_hit=self.matrix_hit)
         elapsed = (time.perf_counter()-start)*1000
         algorithm = cfg.matcher_id if self.strategy == "model" else self.strategy
         emit_inference_log("info","match_completed",algorithm=algorithm,elapsed_ms=elapsed,device=self.device,**details)
         report = StageReport(None, PipelineStage.MATCH, algorithm, algorithm, self.device, elapsed,
-                             cache_hit=self.matrix_hit, details=details)
+                             cache_hit=self.matrix_hit, details=dict(details, operations=steps.records))
         return {"decisions":list(decisions), "report":report}

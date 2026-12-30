@@ -163,18 +163,21 @@ def _post_align_top(
     opts: dict[str, Any],
     prior: np.ndarray,
     warped_top_prior: np.ndarray | None,
+    *, steps=None,
 ) -> tuple[np.ndarray, np.ndarray, str, np.ndarray]:
     import cv2
 
-    top, tone_status = enhance_mod._apply_top_tone_match(base, top, in_bounds, opts["tone_match"])
-    in_bounds, rim_trim_px = enhance_mod._trim_white_scan_rim(
+    from ..pipeline.operations import Steps
+    steps = steps or Steps()
+    top, tone_status = steps.run("align.tone", enhance_mod._apply_top_tone_match, base, top, in_bounds, opts["tone_match"])
+    in_bounds, rim_trim_px = steps.run("align.rim", enhance_mod._trim_white_scan_rim,
         cv2.cvtColor(base, cv2.COLOR_RGB2GRAY), cv2.cvtColor(top, cv2.COLOR_RGB2GRAY), in_bounds
     )
     metrics["rim_trim_px"] = rim_trim_px
     metrics["in_bounds_pct"] = round(float(in_bounds.mean()) * 100.0, 2)
     merged_prior = prior
     if warped_top_prior is not None:
-        merged_prior = np.maximum(prior, np.where(in_bounds, warped_top_prior, np.uint8(0)))
+        merged_prior = steps.run("align.prior", np.maximum, prior, np.where(in_bounds, warped_top_prior, np.uint8(0)))
     return top, in_bounds, tone_status, merged_prior
 
 
@@ -367,12 +370,18 @@ class LayoutInferenceService:
         return warp, confidence
 
     def prepare_alignment(self, base, top_in, raw, opts, prior_copy, top_prior_copy, run_roma, cancel_token):
-        """Return pre-sharpening geometry and the merged prior, without masking."""
+        from ..pipeline.operations import Steps
+        return self.prepare_components(base, top_in, raw, opts, prior_copy, top_prior_copy,
+                                       run_roma, cancel_token, steps=Steps(token=cancel_token))
+
+    def prepare_components(self, base, top_in, raw, opts, prior_copy, top_prior_copy,
+                           run_roma, cancel_token, *, steps):
+        """Sample native RGB and prior together before tone and rim correction."""
         from ..layout import align, enhance
 
         detector = self.get_detector()
         h, w = base.shape[:2]
-        aligned, in_bounds, metrics, roma_ms, warped_top_prior = _align_page_top(
+        aligned, in_bounds, metrics, roma_ms, warped_top_prior = steps.run("align.warp", _align_page_top,
             align, opts, base, top_in, raw, self._root_for_layout(),
             detector, run_roma, w, h, top_prior_copy,
             device_override=self._requested_device,
@@ -384,7 +393,7 @@ class LayoutInferenceService:
             cancel_token.check_cancelled(PipelineStage.ALIGN)
         self._roma_device = self._runtime_state.roma_device
         aligned, in_bounds, tone_status, merged_prior = _post_align_top(
-            enhance, base, aligned, in_bounds, metrics, opts, prior_copy, warped_top_prior
+            enhance, base, aligned, in_bounds, metrics, opts, prior_copy, warped_top_prior, steps=steps
         )
         return aligned, in_bounds, metrics, roma_ms, tone_status, merged_prior
 
@@ -442,14 +451,12 @@ class LayoutInferenceService:
             if cancel_token is not None:
                 cancel_token.check_cancelled(PipelineStage.SEGMENT)
             t3 = time.perf_counter()
-            mask_mod._LAST_COMPOSE_STATS.update(recovered_ink_px=0, oob_plain_px=0)
-            out_mask, out_text = mask_mod.compose(
+            out_mask, out_text, c_stats = mask_mod.compose_result(
                 base, aligned, raw, translated, merged_prior, valid_bounds=in_bounds,
                 mask_expand=opts["mask_expand"], mask_coverage=opts["mask_coverage"],
             )
             compose_ms = round((time.perf_counter() - t3) * 1000)
             top_objs = sum(len(g) for g in translated)
-            c_stats = dict(mask_mod._LAST_COMPOSE_STATS)
         final_top = enhance._clean_oob_pixels(
             base, enhance._apply_top_sharpen(aligned, opts["sharpen_level"]), in_bounds, out_mask
         )

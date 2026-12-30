@@ -7,6 +7,7 @@ from ..domain.config import (AlgorithmId as Id, MaskCoverageMode, TopSharpenLeve
                              SUPPORTED_EXPORTER_IDS, SUPPORTED_MATCHER_IDS)
 from .cache import _stable_hash, align_params_fingerprint, mask_params_fingerprint
 from .stage import PipelineGraph
+from .operations import OWNERS, resolve_operations
 
 TEMPLATE = "builtin.compat.v1"
 COVERAGE = {"builtin.text_only": MaskCoverageMode.TEXT_ONLY,
@@ -115,6 +116,14 @@ def _override(cfg, row):
     name = row["implementation"]
     if not isinstance(name, str):
         raise ValueError("Invalid implementation")
+    if slot in OWNERS:
+        rows = {r[0]: r for r in cfg.operations}
+        if name == "builtin" and row["version"] == "1":
+            rows.pop(slot, None)
+        else:
+            BUILTINS.resolve(slot, name, row["version"])
+            rows[slot] = (slot, name, row["version"])
+        return replace(cfg, operations=tuple(sorted(rows.values())))
     BUILTINS.resolve(slot, name, row["version"])
     if slot == "mask.coverage":
         if name in COVERAGE:
@@ -129,10 +138,19 @@ def _override(cfg, row):
     raise ValueError(f"Not configurable in this template: {slot}")
 
 
+def _stage_params(spec, fingerprint, cfg):
+    # Direct graph callers can change runner.config without recompiling a plan.
+    from .runner import _params_hash_for_stage
+    base = fingerprint(cfg) if fingerprint else _params_hash_for_stage(spec.pipeline_stage, cfg)
+    ops = sorted(row for row in cfg.operations if OWNERS[row[0]] == spec.stage_id)
+    return _stable_hash([base, ops]) if ops else base
+
+
 @dataclass(frozen=True)
 class PagePlan:
     modules: tuple[Module, ...]
     digest: str
+    operations: tuple = ()
 
     def build(self, manager, layout, config):
         nodes = []
@@ -141,7 +159,9 @@ class PagePlan:
             if node.spec.stage_id != module.slot:
                 raise ValueError(f"Invalid stage binding for {module.slot}")
             version = f"{module.implementation}@{module.version}/{node.spec.version}"
-            node.spec = replace(node.spec, version=version)
+            node.spec = replace(node.spec, version=f"{version}/12")
+            fingerprint = getattr(node, "params_fingerprint", None)
+            node.params_fingerprint = partial(_stage_params, node.spec, fingerprint)
             nodes.append(node)
         graph = PipelineGraph(nodes, frozenset({"base_rgb", "top_rgb"}))
         if not any("layers" in spec.outputs for spec in graph.ordered_specs):
@@ -151,11 +171,13 @@ class PagePlan:
 
 def compile_plan(cfg, registry=BUILTINS):
     """Exclude paths and desktop state from the immutable render identity."""
-    return _compile(cfg.align, cfg.mask, cfg.resource, cfg.output.blend_id, registry)
+    resolve_operations(cfg)
+    rows = tuple(sorted(r for r in cfg.operations if OWNERS[r[0]] != "match.pages"))
+    return _compile(cfg.align, cfg.mask, cfg.resource, cfg.output.blend_id, registry, rows)
 
 
 @lru_cache(maxsize=64)
-def _compile(align, mask, resource, blend_id, registry):
+def _compile(align, mask, resource, blend_id, registry, rows):
     from ..domain.config import ConfigV2, OutputConfig
     cfg = ConfigV2(align=align, mask=mask, resource=resource, output=OutputConfig(blend_id=blend_id))
     coverage = next(key for key, mode in COVERAGE.items() if cfg.mask.mask_coverage == mode)
@@ -169,7 +191,7 @@ def _compile(align, mask, resource, blend_id, registry):
              ("enhance.sharpen", "builtin.sharpen"), ("enhance.clean_oob", "builtin.bounds"),
              ("blend.soft_alpha", cfg.output.blend_id))
     modules = tuple(registry.resolve(*key) for key in slots)
-    digest = _stable_hash(dict(template=TEMPLATE, modules=[(m.slot, m.implementation, m.version) for m in modules],
+    digest = _stable_hash(dict(template=TEMPLATE, revision=12, operations=rows, modules=[(m.slot, m.implementation, m.version) for m in modules],
                                align=align_params_fingerprint(cfg), mask=mask_params_fingerprint(cfg),
                                sharpen=int(cfg.align.top_sharpen), gpu=cfg.resource.use_gpu_directml))
-    return PagePlan(modules, digest)
+    return PagePlan(modules, digest, rows)

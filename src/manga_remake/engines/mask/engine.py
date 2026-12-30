@@ -12,6 +12,7 @@ from ...inference.ctd import predict_prob_map
 from ...layout import enhance, mask
 from ...pipeline.cache import align_params_fingerprint
 from ...pipeline.stage import StageSpec
+from ...pipeline.operations import Steps
 
 SEG = PipelineStage.SEGMENT
 ENH = PipelineStage.ENHANCE
@@ -31,6 +32,13 @@ def _report(ctx, stage, start, actual, *, device="cpu", warnings=(), reason=None
     return StageReport(None, stage, requested, actual, device, ms, warnings, reason, details=details)
 
 
+def _backup_ctd(manager, coarse, cfg, token):
+    token.check_cancelled(SEG)
+    session = manager.get_session("ctd.onnx").session
+    return predict_prob_map(session, coarse, tiled_inference=cfg.tiled_inference,
+                            tile_size=cfg.tile_size, tile_overlap=cfg.tile_overlap)
+
+
 class DetectionStage:
     """Detect once before sharpening. On worker failure use the original coarse CTD path."""
     params_fingerprint = staticmethod(align_params_fingerprint)
@@ -41,7 +49,7 @@ class DetectionStage:
                               ("translated", "detection_failure"), device_requirement=layout.requested_device,
                               nullable=("translated", "detection_failure"))
 
-    def _fallback(self, inputs, ctx, error):
+    def _fallback(self, inputs, ctx, error, steps):
         if isinstance(error, EngineError) and error.code != ErrorCode.EXTERNAL_TOOL_FAILED:
             raise error
         ctx.cancel_token.check_cancelled(SEG)
@@ -53,35 +61,35 @@ class DetectionStage:
         cfg = ctx.config.mask
         if cfg.roma_refine:
             check_provider_policy(self.manager, ctx.config, SEG)
-            session = self.manager.get_session("ctd.onnx").session
-            dual = predict_prob_map(session, coarse, tiled_inference=cfg.tiled_inference,
-                                    tile_size=cfg.tile_size, tile_overlap=cfg.tile_overlap)
-            prior = np.maximum(prior, dual)
+            dual = steps.run("ctd.top", _backup_ctd, self.manager, coarse, cfg, ctx.cancel_token)
+            prior = steps.run("align.prior", np.maximum, prior, dual)
         return coarse, prior, type(error).__name__
 
     def run(self, inputs, ctx):
         start = time.monotonic()
         ctx.cancel_token.check_cancelled(SEG)
         aligned = inputs["align_result"]
+        steps = Steps(ctx.config, ctx.cancel_token, SEG)
         failure, translated, device = None, None, "cpu"
         if _mode(ctx.config.mask) == Id.MASK_HYBRID_TEXT_BUBBLE and aligned.route not in CTD_ROUTES:
             check_provider_policy(self.layout, ctx.config, SEG)
             try:
-                detector = self.layout.get_detector()
-                translated = detector.detect(aligned.aligned_top)
-                device = str(detector.device)
+                detector = None if "layout.top" in steps.bound else self.layout.get_detector()
+                translated = steps.run("layout.top", detector.detect if detector else None, aligned.aligned_top)
+                device = str(detector.device) if detector else "custom"
             except (EngineError, RuntimeError, FileNotFoundError, cv2.error) as error:
-                failure = self._fallback(inputs, ctx, error)
+                failure = self._fallback(inputs, ctx, error, steps)
             else:
                 from ...layout.runtime import _trim_cuda_cache
-                _trim_cuda_cache(detector)
+                if detector is not None:
+                    _trim_cuda_cache(detector)
         report = _report(ctx, SEG, start, "detect_top" if translated is not None else "skip_top",
                          device=device, reason=failure[2] if failure else None,
-                         top_objs=sum(map(len, translated or [])))
+                         top_objs=sum(map(len, translated or [])), operations=steps.records)
         return dict(translated=translated, detection_failure=failure, report=report, cacheable=not failure)
 
 
-def _coverage(inputs, ctx, aligned, shape):
+def _coverage(inputs, ctx, aligned, shape, steps, stats):
     cfg = ctx.config.mask
     mode = _mode(cfg)
     if mode == Id.MASK_FULL_TOP:
@@ -103,9 +111,10 @@ def _coverage(inputs, ctx, aligned, shape):
     raw, translated = inputs["raw_layout"], inputs["translated"]
     if not raw or not translated:
         raise EngineError(SEG, ErrorCode.INVALID_SHAPE, "Missing layout groups")
-    cover, text = mask.compose(inputs["base_rgb"], aligned.aligned_top, raw, translated, prior,
+    cover, text, counters = mask.compose_result(inputs["base_rgb"], aligned.aligned_top, raw, translated, prior,
                                valid_bounds=aligned.valid_mask, mask_expand=cfg.mask_expand,
-                               mask_coverage=cfg.mask_coverage)
+                               mask_coverage=cfg.mask_coverage, steps=steps)
+    stats.update(counters)
     warnings = () if any(map(len, raw)) and any(map(len, translated)) else ("overlay.no_layout",)
     return cover, text, "koharu_highres+hybrid", warnings, None
 
@@ -123,7 +132,8 @@ class MaskEngine:
         if base.shape != aligned.aligned_top.shape:
             raise EngineError(SEG, ErrorCode.INVALID_SHAPE, "Unaligned mask inputs")
         shape = base.shape[:2]
-        cover, text, source, warnings, reason = _coverage(inputs, ctx, aligned, shape)
+        steps, stats = Steps(ctx.config, ctx.cancel_token, SEG), {}
+        cover, text, source, warnings, reason = _coverage(inputs, ctx, aligned, shape, steps, stats)
         oob = None
         if cover is not None and source != Id.MASK_BLANK_PROJECT:
             cover = cv2.threshold(cover, 127, 255, cv2.THRESH_BINARY)[1]
@@ -131,7 +141,8 @@ class MaskEngine:
                 oob = np.where(aligned.valid_mask, np.uint8(0), cover)
         report = _report(ctx, SEG, start, source, warnings=warnings, reason=reason,
                          coverage=int(ctx.config.mask.mask_coverage), expand=int(ctx.config.mask.mask_expand),
-                         mask_px=int(np.count_nonzero(cover)), oob_px=int(np.count_nonzero(oob)))
+                         mask_px=int(np.count_nonzero(cover)), oob_px=int(np.count_nonzero(oob)),
+                         operations=steps.records, **stats)
         result = MaskResult(cover, text, oob, source, shape, report)
         return dict(mask_result=result, report=report, cacheable=source != "ctd_fallback")
 
@@ -169,7 +180,11 @@ class Sharpen:
         top = inputs["selected_top"]
         if not inputs["enhance_active"] or not level:
             return dict(sharp_top=top, transient_view=True)
-        return dict(sharp_top=as_readonly_view(enhance._apply_top_sharpen(top, level)))
+        start = time.monotonic()
+        steps = Steps(ctx.config, ctx.cancel_token, ENH)
+        sharp = steps.run("top.sharpen", enhance._apply_top_sharpen, top, level)
+        report = _report(ctx, ENH, start, "sharpen", operations=steps.records)
+        return dict(sharp_top=as_readonly_view(sharp), report=report)
 
 
 class CleanBounds:
@@ -184,10 +199,11 @@ class CleanBounds:
         top = inputs["sharp_top"]
         _validate_top(top, aligned)
         active = inputs["enhance_active"]
+        steps = Steps(ctx.config, ctx.cancel_token, ENH)
         if active:
-            top = enhance._clean_oob_pixels(inputs["base_rgb"], top, aligned.valid_mask, result.coverage_mask)
+            top = steps.run("top.bounds", enhance._clean_oob_pixels, inputs["base_rgb"], top, aligned.valid_mask, result.coverage_mask)
         report = _report(ctx, ENH, start, "clean_oob" if active else "passthrough",
-                         sharpen=int(ctx.config.align.top_sharpen) if active else 0)
+                         sharpen=int(ctx.config.align.top_sharpen) if active else 0, operations=steps.records)
         return dict(processed_top=as_readonly_view(top), report=report)
 
 

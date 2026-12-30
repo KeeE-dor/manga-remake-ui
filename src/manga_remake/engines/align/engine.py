@@ -13,6 +13,7 @@ from ...inference.manifest import load_models_manifest
 from ...inference.device import check_provider_policy, emit_inference_log, inference_failure, provider_key
 from ...layout import protocol
 from ...pipeline.stage import StageSpec
+from ...pipeline.operations import Steps
 from .coarse import coarse_align
 
 STAGE = PipelineStage.ALIGN
@@ -89,23 +90,26 @@ class AlignmentEngine:
                               ("align_result", "raw_layout", "ctd_backup"), device_requirement=layout.requested_device,
                               nullable=("raw_layout", "ctd_backup"))
 
-    def _refine(self, base, selected, prior, native_prior, manual, ctx):
+    def _refine(self, base, selected, prior, native_prior, manual, ctx, steps):
         cfg, token = ctx.config, ctx.cancel_token
         opts = protocol._parse_align_options(encode_khl1_options(cfg.align, cfg.mask))
         roma = cfg.mask.roma_refine
         flags = _flags(base, selected, native_prior is not None, manual, roma)
         token.check_cancelled(STAGE)
         start = time.monotonic()
-        raw = self.layout.get_detector().detect(base)
+        raw = steps.run("layout.base", lambda image: self.layout.get_detector().detect(image), base)
         raw_ms = round((time.monotonic() - start) * 1000)
         token.check_cancelled(STAGE)
-        image, valid, details, ms, tone, merged = self.layout.prepare_alignment(
-            base, selected, raw, opts, prior, native_prior, roma, token
-        )
+        args = (base, selected, raw, opts, prior, native_prior, roma, token)
+        if hasattr(self.layout, "prepare_components"):
+            output = self.layout.prepare_components(*args, steps=steps)
+        else:
+            output = self.layout.prepare_alignment(*args)
+        image, valid, details, ms, tone, merged = output
         details.update(raw_ms=raw_ms, roma_ms=ms, tone_status=tone, flags=flags)
         return Prepared(image, valid, merged, raw, details, self.layout.actual_device)
 
-    def _prepare(self, base, top, processed, ctx):
+    def _prepare(self, base, top, processed, ctx, steps):
         cfg, token = ctx.config.mask, ctx.cancel_token
         manual = cfg.manual_mode or cfg.model_id == Id.MASK_BLANK_PROJECT
         roma = cfg.koharu_layout and cfg.roma_refine
@@ -117,15 +121,16 @@ class AlignmentEngine:
             check_provider_policy(self.manager, ctx.config, STAGE)
         if cfg.koharu_layout:
             check_provider_policy(self.layout, ctx.config, STAGE)
-        prior = np.zeros(base.shape[:2], np.uint8) if manual else _ctd(self.manager, base, cfg, token)
+        prior = (np.zeros(base.shape[:2], np.uint8) if manual
+                 else steps.run("ctd.base", _ctd, self.manager, base, cfg, token))
         selected = top if roma else processed
-        second = None if manual else _ctd(self.manager, selected, cfg, token)
+        second = None if manual else steps.run("ctd.top", _ctd, self.manager, selected, cfg, token)
         if not roma:
-            prior, second = np.maximum(prior, second), None
+            prior, second = steps.run("align.prior", np.maximum, prior, second), None
         if not cfg.koharu_layout:
             return _local(processed, prior, "ctd_direct")
         try:
-            prepared = self._refine(base, selected, prior, second, manual, ctx)
+            prepared = self._refine(base, selected, prior, second, manual, ctx, steps)
             if not manual:
                 prepared.backup = (processed, prior)
             return prepared
@@ -138,7 +143,8 @@ class AlignmentEngine:
                     raise
                 raise inference_failure(STAGE, "Layout alignment failed", error) from error
             if second is not None:
-                prior = np.maximum(prior, _ctd(self.manager, processed, cfg, token))
+                dual = steps.run("ctd.top", _ctd, self.manager, processed, cfg, token)
+                prior = steps.run("align.prior", np.maximum, prior, dual)
             reason = type(error).__name__
             emit_inference_log("warning", "alignment_layout_failed", error=reason, manual=manual)
             return _local(processed, prior, "align_only" if manual else "ctd_fallback", reason)
@@ -151,13 +157,15 @@ class AlignmentEngine:
             raise EngineError(STAGE, ErrorCode.INVALID_SHAPE, "Empty alignment image")
         if ctx.config.align.algorithm_id != Id.ALIGN_DIRECT_RESIZE:
             check_provider_policy(self.manager, ctx.config, STAGE)
-        coarse = coarse_align(base, top, self.manager, ctx)
+        steps = Steps(ctx.config, ctx.cancel_token, STAGE)
+        coarse = coarse_align(base, top, self.manager, ctx, steps=steps)
         coarse_ms = round((time.monotonic()-start)*1000)
         ctx.cancel_token.check_cancelled(STAGE)
-        prepared = self._prepare(base, top, coarse.image, ctx)
+        prepared = self._prepare(base, top, coarse.image, ctx, steps)
         ctx.cancel_token.check_cancelled(STAGE)
         elapsed = round((time.monotonic()-start)*1000)
         report = _report(coarse, prepared, ctx.config, elapsed, coarse_ms, inputs.get("page_id"))
+        report.details["operations"] = steps.records
         route = prepared.details["mode"]
         metrics = {k: v for k, v in prepared.details.items() if isinstance(v, (int, float))}
         result = AlignResult(prepared.image, prepared.valid, "base_to_top_sampling", route,

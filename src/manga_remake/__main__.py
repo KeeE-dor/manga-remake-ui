@@ -12,6 +12,7 @@ from .domain.config import AlgorithmId as Id, MaskCoverageMode, OutputFormat
 from .domain.errors import EngineError
 from .inference.manifest import verify_all_models
 from .paths import portable_config_dir
+from .pipeline.operations import SLOTS
 from .pipeline.plan import BUILTINS, apply_preset, compile_plan
 from .storage.files import read_json
 from types import SimpleNamespace
@@ -65,7 +66,9 @@ def describe_plan(cfg):
     service = SimpleNamespace(requested_device="auto" if cfg.resource.use_gpu_directml else "cpu")
     graph = plan.build(service, service, cfg)
     implementations = {m.slot: m.implementation for m in plan.modules}
-    stages = [dict(slot=s.stage_id, implementation=implementations[s.stage_id], enabled=s.enabled,
+    selected = {row[0]: row[1:] for row in cfg.operations}
+    stages = [dict(slot=s.stage_id, operations={k: selected.get(k, ("builtin", "1"))
+                                                for k in SLOTS.get(s.stage_id, ())}, implementation=implementations[s.stage_id], enabled=s.enabled,
                    inputs=s.inputs, outputs=s.outputs, bypass=dict(s.passthrough) if not s.enabled else {})
               for s in graph.ordered_specs]
     values = config_dict(cfg)
@@ -81,7 +84,7 @@ def run(args):
         checks = verify_all_models(args.models)
         return dict(ok=checks["all_ok"], python=sys.version.split()[0], models=checks)
     if args.cmd == "modules":
-        return dict(ok=True, modules=BUILTINS.describe())
+        return dict(ok=True, modules=BUILTINS.describe(), operations=SLOTS)
     cfg, _ = settings(args.settings)
     if args.preset:
         cfg = apply_preset(cfg, read_json(args.preset))

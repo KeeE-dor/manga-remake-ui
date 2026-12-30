@@ -365,11 +365,17 @@ class ConfigV2:
     resource: ResourceConfig = field(default_factory=ResourceConfig)
     unknown_fields: dict[str, Any] = field(default_factory=dict)
     warnings: tuple[str, ...] = field(default_factory=tuple)
+    operations: tuple[tuple[str, str, str], ...] = ()
 
     def __post_init__(self) -> None:
         self.validate()
 
     def validate(self) -> None:
+        if (not isinstance(self.operations, tuple)
+                or any(not isinstance(row, tuple) or len(row) != 3 or
+                       not all(isinstance(v, str) and v for v in row) for row in self.operations)
+                or len({row[0] for row in self.operations}) != len(self.operations)):
+            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Invalid operations")
         impl, version = self.mask.coverage_impl, self.mask.coverage_version
         if not isinstance(impl, str) or not isinstance(version, str) or bool(impl) != bool(version):
             raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Incomplete mask implementation")
@@ -451,7 +457,7 @@ def encode_khl1_options(align: AlignConfig, mask: MaskConfig) -> bytes:
     )
 
 
-_V2_KNOWN_TOP_KEYS = frozenset({"version", "matching", "align", "mask", "output", "resource", "enhance"})
+_V2_KNOWN_TOP_KEYS = frozenset({"operations", "version", "matching", "align", "mask", "output", "resource", "enhance"})
 _V1_MATCHER_TO_ID = {
     MatcherModel.RESNET50: AlgorithmId.MATCHER_RESNET50,
     MatcherModel.DINOV2: AlgorithmId.MATCHER_DINOV2,
@@ -475,6 +481,9 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
     if unknown:
         warnings.append("preserved unknown top-level keys: " + ", ".join(sorted(unknown)))
 
+    rows = raw.get("operations", ())
+    if not isinstance(rows, (tuple, list)) or not all(isinstance(row, (tuple, list)) for row in rows):
+        raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Expected operation list")
     ms = _require_section(raw, "matching")
     al = _require_section(raw, "align")
     mk = _require_section(raw, "mask")
@@ -564,6 +573,7 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
     return ConfigV2(
         version=CONFIG_V2_VERSION,
         matching=matching,
+        operations=tuple(tuple(row) for row in rows),
         align=align,
         mask=mask,
         output=output,

@@ -38,14 +38,22 @@ def psd(layers):
     return header + bytes(8) + sections + bytes(2) + b"".join(rgb(layers.flattened))
 
 
+def _jpeg(array, output):
+    return image_bytes(array, "JPEG", quality=output.jpeg_quality, subsampling=0)
+
+
+ENCODERS = {
+    "png": lambda array, output: image_bytes(array, compress_level=output.png_compress_level),
+    "jpg": _jpeg,
+    "jpeg": _jpeg,
+    "webp": lambda array, output: image_bytes(array, "WEBP", lossless=True),
+}
+
+
 def encode(array, fmt, output):
-    if fmt == "png":
-        return image_bytes(array, compress_level=output.png_compress_level)
-    if fmt in ("jpg", "jpeg"):
-        return image_bytes(array, "JPEG", quality=output.jpeg_quality, subsampling=0)
-    if fmt == "webp":
-        return image_bytes(array, "WEBP", lossless=True)
-    raise ValueError(f"Unsupported output {fmt}")
+    if fmt not in ENCODERS:
+        raise ValueError(f"Unsupported output {fmt}")
+    return ENCODERS[fmt](array, output)
 
 
 def layered(layers, output):

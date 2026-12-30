@@ -33,7 +33,17 @@ def test_ported_policy(case, monkeypatch):
         for name, obj in vars(module).items():
             if getattr(obj, "__module__", None) == module.__name__ and hasattr(policy.kl, name):
                 monkeypatch.setattr(policy.kl, name, obj)
-    monkeypatch.setattr(policy.kl, "_LAST_COMPOSE_STATS", mask._LAST_COMPOSE_STATS)
+    # Only the external Rust fixture reads a mutable last-call mapping.
+    local = {}
+    original = mask.compose_result
+
+    def capture(*args, **kwargs):
+        result = original(*args, **kwargs)
+        local.update(result[2])
+        return result
+
+    monkeypatch.setattr(mask, "compose_result", capture)
+    monkeypatch.setattr(policy.kl, "_LAST_COMPOSE_STATS", local)
     assert policy.kl.compose is mask.compose
     assert policy.kl._clean_oob_pixels is enhance._clean_oob_pixels
     case.debug()
