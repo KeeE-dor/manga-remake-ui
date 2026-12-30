@@ -719,3 +719,22 @@ def test_palette_contrast_and_assets(app):
             assert all(contrast(a, b) >= 4.5 for a, b in pairs)
             assert contrast(p.accent, p.bg_input) >= 3
             assert contrast(p.checkbox_border, p.bg_hover) >= 3
+
+
+def test_load_preset_keeps_pair_paths_and_rekeys_preview(window, monkeypatch):
+    from pathlib import Path
+    from PyQt6.QtWidgets import QFileDialog
+    path = Path(__file__).resolve().parents[1] / "presets" / "bubble.json"
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
+    cfg, _, paths = window.values()
+    pair = window.pairs.rows[0]
+    before = window.preview_signature(pair, cfg)
+    window.import_file()
+    wait(window)
+    updated, _, new_paths = window.values()
+    assert paths == new_paths and window.pairs.rows[0] == pair
+    assert updated.mask.mask_coverage == 1 and updated.align.top_sharpen == 0
+    assert window.preview_signature(pair, updated) != before
+    window.save()
+    wait(window)
+    assert Preferences(window.prefs.path).cfg.mask == updated.mask

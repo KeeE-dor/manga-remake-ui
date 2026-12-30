@@ -59,7 +59,7 @@ def test_same_name_new_pixels_invalidate_every_stage(images, ref, monkeypatch):
     assert not any(stage.cache_hit for stage in third.reports)
     assert np.all(second.layers.base == 0) and np.all(third.layers.base == 3)
     replay = _run(runner, graph, images, ref=ref)
-    assert all(stage.cache_hit for stage in replay.reports)
+    assert [r.cache_hit for r in replay.reports] == [True, True, True, False, False, True, True]
 
 
 def test_wrong_ref_rejected_before_cached_render(images):

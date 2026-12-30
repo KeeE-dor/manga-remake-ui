@@ -43,6 +43,25 @@ class StageSpec:
     has_passthrough: bool = False
     device_requirement: str = "cpu"
     enabled: bool = True
+    passthrough: tuple[tuple[str, str], ...] = ()
+    nullable: tuple[str, ...] = ()
+    port_types: tuple[tuple[str, str], ...] = ()
+
+    def validate_ports(self):
+        if not set(self.nullable).issubset(self.outputs):
+            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, f"{self.stage_id}: unknown nullable port")
+        if self.enabled and not self.passthrough:
+            return
+        routes = dict(self.passthrough)
+        types = dict(self.port_types)
+        if any(types.get(src) != types.get(dst) for dst, src in routes.items()):
+            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Incompatible bypass types")
+        valid = (self.optional and self.has_passthrough and bool(routes)
+                 and len(routes) == len(self.passthrough) and routes.keys() == set(self.outputs)
+                 and set(routes.values()).issubset(self.inputs))
+        if not valid:
+            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG,
+                              f"{self.stage_id}: incomplete or invalid bypass mapping")
 
 
 @dataclass
@@ -81,22 +100,21 @@ class PipelineGraph:
         producers: dict[str, str] = {}
         for stage in self.stages.values():
             spec = stage.spec
-            if not spec.enabled:
-                if not spec.optional or not spec.has_passthrough:
-                    raise EngineError(
-                        PipelineStage.CONFIG,
-                        ErrorCode.INVALID_CONFIG,
-                        f"stage '{spec.stage_id}' cannot be disabled (optional={spec.optional}, has_passthrough={spec.has_passthrough})",
-                    )
+            spec.validate_ports()
             for out_name in spec.outputs:
-                if out_name in producers:
+                if out_name in producers or out_name in self.initial_inputs:
                     raise EngineError(
                         PipelineStage.CONFIG,
                         ErrorCode.INVALID_CONFIG,
-                        f"duplicate output producer for '{out_name}': '{producers[out_name]}' and '{spec.stage_id}'",
+                        f"duplicate output producer for '{out_name}': '{producers.get(out_name, 'input')}' and '{spec.stage_id}'",
                     )
                 producers[out_name] = spec.stage_id
 
+        types = {}
+        for stage in self.stages.values():
+            for port, kind in stage.spec.port_types:
+                if port not in stage.spec.inputs + stage.spec.outputs or types.setdefault(port, kind) != kind:
+                    raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, f"Incompatible port {port}")
         deps: dict[str, set[str]] = {sid: set() for sid in self.stages}
         for stage in self.stages.values():
             for inp in stage.spec.inputs:

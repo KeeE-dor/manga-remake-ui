@@ -5,7 +5,8 @@ from pathlib import Path
 
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..domain.types import CropRegion, MatchStatus, PairDecision, PageRef, VersionGuard
-from ..engines.match import MatchEngine, load_rgb, scan_pages
+from ..engines.match import load_rgb, scan_pages
+from ..pipeline.plan import BUILTINS, compile_plan
 from ..inference.manifest import resolve_models_dir
 from ..pipeline import BoundedMemoryCache, CancelToken, SerialPipelineRunner
 from ..storage.files import atomic, digest, json_bytes, read_json, log
@@ -114,6 +115,7 @@ class Workspace:
     def __init__(self, config, models=None):
         self.models = resolve_models_dir(models)
         self.runner = SerialPipelineRunner(config)
+        self.plan_digest = None
         self.manager = self.layout = self.graph = None
         self.match_cache = BoundedMemoryCache(max_entries=4096)
         force_cpu = os.environ.get("MANGA_LAYOUT_FORCE_CPU") == "1"
@@ -143,7 +145,9 @@ class Workspace:
         candidates = scan_pages(top, "top", recursive=m.top_recursive, **opts)
         if not pages or not candidates:
             raise ValueError("目录中未找到可用图像")
-        engine = MatchEngine(self.sessions() if strategy == "model" else None, strategy=strategy,
+        algorithm = m.matcher_id if strategy == "model" else strategy
+        factory = BUILTINS.resolve("match.pages", algorithm).factory
+        engine = factory(self.sessions() if strategy == "model" else None, strategy=strategy,
                              manual=manual, cache=self.match_cache)
         decisions, _ = self.runner.run_batch_match(pages, candidates, engine, token)
         lookup = {p.page_id: p for p in candidates}
@@ -157,11 +161,14 @@ class Workspace:
 
     def render_inputs(self,pair,token,inputs):
         token.check_cancelled(PipelineStage.ALIGN)
-        if self.graph is None:
-            from ..engines.mask import build_page_graph
+        plan = compile_plan(self.runner.config)
+        if self.layout is None:
             from ..inference.layout_service import LayoutInferenceService
             self.layout = LayoutInferenceService(self.models, **self.options)
-            self.graph = build_page_graph(self.sessions(), self.layout)
+        if self.graph is None or self.plan_digest != plan.digest:
+            self.graph = plan.build(self.sessions(), self.layout, self.runner.config)
+            self.plan_digest = plan.digest
+            log("info", "page_plan_compiled", digest=plan.digest, stages=len(plan.modules))
         out = self.runner.run_page(self.graph, pair.raw, pair.decision, inputs,
                                    VersionGuard("render", 1, 0), token, matched_ref=pair.top)
         if out.error:

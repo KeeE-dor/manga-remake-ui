@@ -68,6 +68,7 @@ def json_bytes(obj):
 
 def config_dict(config, original=None):
     obj = dict(original or {})
+    obj.pop("config", None)
     fields = asdict(config)
     obj.update(fields.pop("unknown_fields"))
     fields.pop("warnings")
@@ -78,8 +79,12 @@ def config_dict(config, original=None):
     return obj
 
 
-def settings(path):
+def settings(path, *, base=None, desktop=None):
     obj = read_json(path) if path.exists() else {}
+    if isinstance(obj, dict) and "schema_version" in obj and "overrides" in obj:
+        from ..pipeline.plan import apply_preset
+        config = apply_preset(base or load_config_dict({"version": 2}), obj)
+        return config, dict(config_dict(config), desktop=desktop or {})
     config = load_config_dict(obj or {"version": 2})
     known = config_dict(config)
     for key in ("matching", "align", "mask", "output", "resource"):

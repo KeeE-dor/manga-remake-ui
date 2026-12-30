@@ -63,6 +63,8 @@ def _params_hash_for_stage(stage: PipelineStage, config: ConfigV2) -> str:
         return align_params_fingerprint(config)
     if stage == PipelineStage.SEGMENT:
         return mask_params_fingerprint(config)
+    if stage == PipelineStage.BLEND:
+        return config.output.blend_id
     if stage == PipelineStage.ENHANCE:
         return str(int(config.align.top_sharpen))
     return export_params_fingerprint(config)
@@ -90,9 +92,29 @@ def _page_input_fingerprints(page_ref, decision, matched_ref, inputs, ctx):
     return tuple(fps)
 
 
+def _readonly(value):
+    if isinstance(value, np.ndarray):
+        value = value.view()
+        value.flags.writeable = False
+    return value
+
+
+def _check_outputs(spec, result):
+    if not isinstance(result, dict):
+        raise EngineError(spec.pipeline_stage, ErrorCode.INVALID_SHAPE, f"{spec.stage_id}: expected mapping")
+    for name in spec.outputs:
+        if name not in result or (result[name] is None and name not in spec.nullable):
+            raise EngineError(spec.pipeline_stage, ErrorCode.INVALID_SHAPE, f"{spec.stage_id}: missing output {name}")
+        if name == "layers" and (not isinstance(result[name], PageLayers) or result[name].flattened is None):
+            raise EngineError(spec.pipeline_stage, ErrorCode.INVALID_SHAPE, f"{spec.stage_id}: incomplete layers")
+
+
 def _invoke_stage(stage, state, ctx):
     spec = stage.spec
-    inputs = {name: state[name] for name in spec.inputs if name in state}
+    inputs = {name: state[name] for name in spec.inputs}
+    if not spec.enabled:
+        emit_inference_log("info", "stage_bypassed", stage=spec.stage_id)
+        return {out: _readonly(inputs[src]) for out, src in spec.passthrough}
     try:
         return stage.run(inputs, ctx)
     except EngineError:
@@ -208,26 +230,27 @@ class SerialPipelineRunner:
         state = dict(initial_inputs)
         reports: list[StageReport] = []
         warnings: list[str] = []
-        upstream_digests: list[str] = []
+        producers = {}
+        dirty = set()
 
         try:
             token.check_cancelled(PipelineStage.ALIGN, page_id=page_id)
             input_fps = _page_input_fingerprints(page_ref, decision, matched_ref, state, ctx)
-            refresh = False
             for spec in graph.ordered_specs:
-                refresh |= spec.stage_id == self.recompute
+                refresh = spec.stage_id == self.recompute or bool(dirty.intersection(spec.inputs))
+                if refresh:
+                    dirty.update(spec.outputs)
                 token.check_cancelled(spec.pipeline_stage, page_id=page_id)
-                if not spec.enabled:
-                    continue
+                parents = tuple(f"{name}:{producers.get(name, 'input')}" for name in spec.inputs)
                 if self.progress:
                     self.progress(spec.stage_id)
                 outputs, report, key_digest = self._run_stage(
-                    graph, spec, state, page_ref, input_fps, ctx, tuple(upstream_digests), refresh
+                    graph, spec, state, page_ref, input_fps, ctx, parents, refresh
                 )
                 state.update(outputs)
                 reports.append(report)
                 warnings.extend(report.warning_codes)
-                upstream_digests.append(key_digest)
+                producers.update(dict.fromkeys(spec.outputs, key_digest))
         except EngineError as exc:
             status = PageBusinessStatus.CANCELLED if exc.code == ErrorCode.CANCELLED else PageBusinessStatus.FAILED
             error = exc.with_page_id(page_id) if exc.page_id is None else exc
@@ -252,7 +275,7 @@ class SerialPipelineRunner:
         fingerprint = getattr(stage, "params_fingerprint", None)
         return StageCacheKey(
             stage_id=spec.stage_id,
-            stage_version=spec.version,
+            stage_version=repr((spec.version, spec.enabled, spec.passthrough, spec.outputs, spec.nullable, spec.port_types)),
             input_fingerprints=input_fingerprints,
             crop_region=page_ref.region.value,
             coord_space="base_aligned",
@@ -276,9 +299,12 @@ class SerialPipelineRunner:
         stage = graph.stages[spec.stage_id]
         key = self._stage_key(stage, page_ref, input_fingerprints, upstream_keys)
         key_digest = key.digest()
-        cached = None if refresh else ctx.cache.get(key)
+        if not set(spec.inputs).issubset(state):
+            raise EngineError(spec.pipeline_stage, ErrorCode.INVALID_SHAPE, f"{spec.stage_id}: missing inputs")
+        cached = None if refresh or not spec.enabled else ctx.cache.get(key)
         if cached is not None:
             outputs, report = cached
+            _check_outputs(spec, outputs)
             ctx.cache_hits += 1
             hit_report = replace(report, page_id=page_ref.page_id, elapsed_ms=0.0, cache_hit=True,
                                  simulated=self.simulated, details=dict(report.details))
@@ -288,13 +314,16 @@ class SerialPipelineRunner:
         raw_out = _invoke_stage(stage, state, ctx)
         ctx.cancel_token.check_cancelled(spec.pipeline_stage, page_ref.page_id)
         elapsed = (time.perf_counter() - t0) * 1000.0
+        _check_outputs(spec, raw_out)
         report = raw_out.get("report")
         if report is None:
-            report = StageReport(page_ref.page_id, spec.pipeline_stage, spec.stage_id, spec.stage_id,
-                                 spec.device_requirement, elapsed, simulated=self.simulated)
+            report = StageReport(page_ref.page_id, spec.pipeline_stage, spec.stage_id,
+                                 spec.stage_id if spec.enabled else "passthrough", spec.device_requirement, elapsed, simulated=self.simulated)
         elif report.page_id is None:
             report = replace(report, page_id=page_ref.page_id)
         filtered = {k: raw_out[k] for k in spec.outputs if k in raw_out}
+        if not spec.enabled or raw_out.get("transient_view"):
+            return filtered, report, key_digest
         if raw_out.get("cacheable", True):
             ctx.cache.put(key, (filtered, report))
         else:

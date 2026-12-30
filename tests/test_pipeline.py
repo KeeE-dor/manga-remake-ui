@@ -99,7 +99,7 @@ def test_stage_graph_validation_rules() -> None:
 
     # Disabled optional stage WITH passthrough is allowed
     opt_ok = _DummyStage(
-        StageSpec("opt2", "1", PipelineStage.ENHANCE, ("x",), ("y",), optional=True, has_passthrough=True, enabled=False)
+        StageSpec("opt2", "1", PipelineStage.ENHANCE, ("x",), ("y",), optional=True, has_passthrough=True, enabled=False, passthrough=(("y", "x"),))
     )
     g_ok = PipelineGraph([opt_ok], initial_inputs=frozenset({"x"}))
     assert len(g_ok.ordered_specs) == 1
@@ -219,7 +219,7 @@ def test_synthetic_pipeline_replay_determinism_and_cache_hits() -> None:
     assert reused_out.status == PageBusinessStatus.REUSED
 
     class _WarnStage:
-        spec = StageSpec("warn.align", "1", PipelineStage.ALIGN, ("base_rgb",), ("align_result",))
+        spec = StageSpec("warn.align", "1", PipelineStage.ALIGN, ("base_rgb",), ("align_result",), nullable=("align_result",))
 
         def run(self, inputs: dict[str, Any], ctx: StageContext) -> dict[str, Any]:
             return {

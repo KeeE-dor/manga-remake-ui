@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "template": "builtin.compat.v1",
+  "name": "text",
+  "overrides": [
+    {
+      "slot": "mask.coverage",
+      "implementation": "builtin.text_only",
+      "version": "1"
+    },
+    {
+      "slot": "enhance.sharpen",
+      "enabled": false
+    }
+  ]
+}

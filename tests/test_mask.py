@@ -142,9 +142,9 @@ def test_switch_reuses_match_roma_and_detections(monkeypatch):
     again = run(MaskCoverageMode.TEXT_ONLY)
     assert match.call_count == prepare.call_count == 1 and detect.call_count == 2
     assert prepare.call_args.args[6] is True
-    assert [r.cache_hit for r in second.reports] == [True, True, False, False, False]
-    assert [r.cache_hit for r in sharp.reports] == [True, True, True, False, False]
-    assert all(r.cache_hit for r in again.reports)
+    assert [r.cache_hit for r in second.reports] == [True, True, False, False, False, False, False]
+    assert [r.cache_hit for r in sharp.reports] == [True, True, True, False, False, False, False]
+    assert [r.cache_hit for r in again.reports] == [True, True, True, False, False, True, True]
     assert not np.array_equal(first.layers.mask, second.layers.mask)
     np.testing.assert_array_equal(first.layers.flattened, again.layers.flattened)
     np.testing.assert_array_equal(sample.top, detect.call_args.args[0])
@@ -161,7 +161,7 @@ def test_transient_top_failure_never_poison_downstream(monkeypatch):
     assert recovered.layers.mask.any()
     assert recovered.reports[0].cache_hit and not any(r.cache_hit for r in recovered.reports[1:])
     assert prepare.call_count == 1 and detect.call_count == 3
-    assert all(r.cache_hit for r in run(MaskCoverageMode.TEXT_ONLY).reports)
+    assert [r.cache_hit for r in run(MaskCoverageMode.TEXT_ONLY).reports] == [True, True, True, False, False, True, True]
 
 
 def test_cancelled_detection_does_not_downgrade(monkeypatch):

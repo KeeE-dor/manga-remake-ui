@@ -9,7 +9,7 @@ from .workflow import PlanFailure
 from ..domain.config import AlgorithmId as Id
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..engines.match import load_rgb
-from ..export import encode, layered, psd
+from ..pipeline.plan import BUILTINS, compile_plan
 from ..inference.manifest import compute_sha256_cached, load_models_manifest
 from ..pipeline import CancelToken
 from ..storage.files import atomic, config_dict, digest, image_bytes, json_bytes, log, project_bytes, read_json
@@ -29,6 +29,7 @@ class Job:
     edited: object = None
     renderer: object = None
     writer: object = None
+    snapshot: object = None
 
 
 def _paths(pair, root, cfg, action, suffix):
@@ -69,6 +70,8 @@ def _signature(work, action):
     cfg["output"].pop("overwrite_existing_remake")
     models = {}
     if action == "render":
+        cfg["page_plan_digest"] = compile_plan(work.runner.config).digest
+        cfg["encoder_version"] = BUILTINS.resolve("export", work.runner.config.output.exporter_id).version
         for name in sorted(load_models_manifest()):
             path = work.models / name
             models[name] = compute_sha256_cached(path)[1] if path.is_file() else None
@@ -154,7 +157,7 @@ def preflight(work, pairs, root, action="render", policy="fail", token=None, edi
         while policy == "version" and any(p.exists() or p in used for p in paths.values()):
             version += 1
             paths = _paths(pair, root, cfg, action, f"_v{version}")
-        job = Job(pair, paths, key=_key(pair, signature))
+        job = Job(pair, paths, key=_key(pair, signature), snapshot=(cfg, action))
         job.edited = (edits or {}).get(pair.raw.page_id)
         if job.edited is not None:
             stamp = sha256(job.edited.mask).hexdigest()+sha256(job.edited.top).hexdigest()
@@ -187,12 +190,8 @@ def _artifacts(job, layers, cfg, action):
         yield "copy", (source.path.read_bytes() if source.region.value == "full"
                        else image_bytes(load_rgb(source)))
         return
-    if "image" in job.paths:
-        yield "image", encode(layers.flattened, cfg.output.output_format.value.lower(), cfg.output)
-    elif "psd" in job.paths:
-        yield "psd", psd(layers)
-    else:
-        yield from layered(layers, cfg.output)
+    encoder = BUILTINS.resolve("export", cfg.output.exporter_id)
+    yield from encoder.factory(layers, cfg.output)
     saved = job.paths.get("image", job.paths.get("preview.png"))
     yield "project", project_bytes(layers, a, b, saved)
 
@@ -227,6 +226,8 @@ def _verify_inputs(job):
 
 
 def _run(work, job, token, action, progress):
+    if job.snapshot and job.snapshot != (work.runner.config, action):
+        raise ValueError("Plan changed after preflight")
     _verify_inputs(job)
     if job.status == "reused":
         for key, path in job.paths.items():

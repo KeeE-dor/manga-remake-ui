@@ -332,6 +332,8 @@ class MaskConfig:
     manual_mode: bool = False
     mask_expand: MaskExpandLevel = MaskExpandLevel.STANDARD
     mask_coverage: MaskCoverageMode = MaskCoverageMode.TEXT_ONLY
+    coverage_impl: str = ""
+    coverage_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -368,6 +370,9 @@ class ConfigV2:
         self.validate()
 
     def validate(self) -> None:
+        impl, version = self.mask.coverage_impl, self.mask.coverage_version
+        if not isinstance(impl, str) or not isinstance(version, str) or bool(impl) != bool(version):
+            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Incomplete mask implementation")
         m = self.matching
         if not math.isfinite(m.similar_threshold) or not (0.0 <= m.similar_threshold <= 1.0):
             raise EngineError(
@@ -511,6 +516,8 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
         top_sharpen=_parse_wire_enum(al.get("top_sharpen", TopSharpenLevel.OFF), TopSharpenLevel, "align.top_sharpen"),
     )
     mask = MaskConfig(
+        coverage_impl=mk.get("coverage_impl", ""),
+        coverage_version=mk.get("coverage_version", ""),
         model_id=_normalize_id(
             mk.get("model_id", AlgorithmId.MASK_HYBRID_TEXT_BUBBLE),
             SUPPORTED_MASK_IDS,
@@ -666,6 +673,18 @@ def load_config_dict(raw: Any) -> ConfigV2:
             "config root must be a JSON object",
         )
     warnings: list[str] = []
+    if "config" in raw:
+        inner = _require_section(raw, "config")
+        if not isinstance(raw["config"], dict) or not inner.keys() & _V1_KNOWN_KEYS:
+            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Invalid desktop config")
+        overlap = raw.keys() & (_V1_KNOWN_KEYS | (_V2_KNOWN_TOP_KEYS - {"version"}))
+        if overlap or raw.get("version") == CONFIG_V2_VERSION:
+            fields = ", ".join(sorted(overlap or {"version"}))
+            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG,
+                              f"Conflicting desktop config and root fields: {fields}")
+        warnings.append("imported Rust desktop config")
+        outer = {k: v for k, v in raw.items() if k != "config"}
+        return _build_from_v1({**outer, **inner}, warnings)
     if raw.get("version") == CONFIG_V2_VERSION or any(
         key in raw for key in ("matching", "align", "mask", "output", "resource", "enhance")
     ):

@@ -12,6 +12,9 @@ from .domain.config import AlgorithmId as Id, MaskCoverageMode, OutputFormat
 from .domain.errors import EngineError
 from .inference.manifest import verify_all_models
 from .paths import portable_config_dir
+from .pipeline.plan import BUILTINS, apply_preset, compile_plan
+from .storage.files import read_json
+from types import SimpleNamespace
 from .storage.files import open_project, settings
 
 EXPORTS = {"psd": Id.EXPORT_NATIVE_PSD, "layers": Id.EXPORT_LAYERED_DIR}
@@ -20,10 +23,12 @@ EXPORTS = {"psd": Id.EXPORT_NATIVE_PSD, "layers": Id.EXPORT_LAYERED_DIR}
 def parser():
     root = argparse.ArgumentParser(prog="manga_remake")
     commands = root.add_subparsers(dest="cmd", required=True)
-    for name in ("gui", "doctor", "verify", "match", "render", "inspect-project"):
+    for name in ("modules", "validate-preset", "show-plan", "gui", "doctor", "verify", "match", "render", "inspect-project"):
         p = commands.add_parser(name)
         p.add_argument("--models", type=Path)
         p.add_argument("--settings", type=Path, default=portable_config_dir()/"settings.json")
+        if name in ("match", "render", "validate-preset", "show-plan"):
+            p.add_argument("--preset", type=Path, required=name == "validate-preset")
         if name == "inspect-project":
             p.add_argument("path", type=Path)
         if name == "match":
@@ -45,13 +50,27 @@ def parser():
 
 def configured(cfg, mode, fmt):
     if mode:
-        cfg = replace(cfg, mask=replace(cfg.mask, mask_coverage=MaskCoverageMode(int(mode == "bubble"))))
+        cfg = replace(cfg, mask=replace(cfg.mask, coverage_impl="", coverage_version="", mask_coverage=MaskCoverageMode(int(mode == "bubble"))))
     if fmt:
         output = replace(cfg.output, exporter_id=EXPORTS.get(fmt, Id.EXPORT_IMAGE))
         if fmt not in EXPORTS:
             output = replace(output, output_format=OutputFormat(fmt.title()))
         cfg = replace(cfg, output=output)
     return cfg
+
+
+def describe_plan(cfg):
+    from .storage.files import config_dict
+    plan = compile_plan(cfg)
+    service = SimpleNamespace(requested_device="auto" if cfg.resource.use_gpu_directml else "cpu")
+    graph = plan.build(service, service, cfg)
+    implementations = {m.slot: m.implementation for m in plan.modules}
+    stages = [dict(slot=s.stage_id, implementation=implementations[s.stage_id], enabled=s.enabled,
+                   inputs=s.inputs, outputs=s.outputs, bypass=dict(s.passthrough) if not s.enabled else {})
+              for s in graph.ordered_specs]
+    values = config_dict(cfg)
+    return dict(ok=True, digest=plan.digest, stages=stages, alignment=values["align"],
+                mask=values["mask"], matcher=cfg.matching.matcher_id, exporter=cfg.output.exporter_id)
 
 
 def run(args):
@@ -61,7 +80,13 @@ def run(args):
     if args.cmd in ("doctor", "verify"):
         checks = verify_all_models(args.models)
         return dict(ok=checks["all_ok"], python=sys.version.split()[0], models=checks)
+    if args.cmd == "modules":
+        return dict(ok=True, modules=BUILTINS.describe())
     cfg, _ = settings(args.settings)
+    if args.preset:
+        cfg = apply_preset(cfg, read_json(args.preset))
+    if args.cmd in ("validate-preset", "show-plan"):
+        return describe_plan(cfg)
     if args.cmd == "render":
         cfg = configured(cfg, args.mode, args.format)
     work = Workspace(cfg, args.models)

@@ -86,7 +86,8 @@ class AlignmentEngine:
             model_digest = sha256(hashes.encode()).hexdigest()
         version = f"3:{model_digest}:{provider_key(manager)}:{provider_key(layout)}"
         self.spec = StageSpec("align.geometry", version, STAGE, ("base_rgb", "top_rgb"),
-                              ("align_result", "raw_layout", "ctd_backup"), device_requirement=layout.requested_device)
+                              ("align_result", "raw_layout", "ctd_backup"), device_requirement=layout.requested_device,
+                              nullable=("raw_layout", "ctd_backup"))
 
     def _refine(self, base, selected, prior, native_prior, manual, ctx):
         cfg, token = ctx.config, ctx.cancel_token

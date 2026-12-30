@@ -38,7 +38,8 @@ class DetectionStage:
     def __init__(self, manager, layout):
         self.manager, self.layout = manager, layout
         self.spec = StageSpec("mask.detect_top", "1", SEG, ("align_result", "ctd_backup"),
-                              ("translated", "detection_failure"), device_requirement=layout.requested_device)
+                              ("translated", "detection_failure"), device_requirement=layout.requested_device,
+                              nullable=("translated", "detection_failure"))
 
     def _fallback(self, inputs, ctx, error):
         if isinstance(error, EngineError) and error.code != ErrorCode.EXTERNAL_TOOL_FAILED:
@@ -135,22 +136,68 @@ class MaskEngine:
         return dict(mask_result=result, report=report, cacheable=source != "ctd_fallback")
 
 
-class EnhancementStage:
-    spec = StageSpec("enhance.top", "1", ENH,
-                     ("base_rgb", "align_result", "mask_result", "detection_failure"), ("processed_top",))
+def _validate_top(top, aligned):
+    _require_rgb_u8(top, "enhancement input", ENH)
+    if top.shape != aligned.aligned_top.shape:
+        raise EngineError(ENH, ErrorCode.INVALID_SHAPE, "Enhancement requires base coordinates")
+
+
+class SelectTop:
+    spec = StageSpec("enhance.top", "2", ENH, ("align_result", "mask_result", "detection_failure"),
+                     ("selected_top", "enhance_active"))
+
+    def run(self, inputs, ctx):
+        aligned, result = inputs["align_result"], inputs["mask_result"]
+        failure = inputs["detection_failure"]
+        top = failure[0] if failure else aligned.aligned_top
+        _validate_top(top, aligned)
+        manual = result.source == Id.MASK_BLANK_PROJECT and aligned.route != "align_only"
+        return dict(selected_top=as_readonly_view(top), enhance_active=result.text_mask is not None or manual,
+                    transient_view=True)
+
+
+class Sharpen:
+    def __init__(self, enabled=True):
+        self.spec = StageSpec("enhance.sharpen", "1", ENH, ("selected_top", "enhance_active"),
+                              ("sharp_top",), optional=True, has_passthrough=True, enabled=enabled,
+                              passthrough=(("sharp_top", "selected_top"),),
+                              port_types=(("selected_top", "rgb8.base"), ("sharp_top", "rgb8.base"),
+                                          ("enhance_active", "bool")))
+
+    def run(self, inputs, ctx):
+        level = ctx.config.align.top_sharpen
+        top = inputs["selected_top"]
+        if not inputs["enhance_active"] or not level:
+            return dict(sharp_top=top, transient_view=True)
+        return dict(sharp_top=as_readonly_view(enhance._apply_top_sharpen(top, level)))
+
+
+class CleanBounds:
+    spec = StageSpec("enhance.clean_oob", "1", ENH,
+                     ("base_rgb", "align_result", "mask_result", "sharp_top", "enhance_active"),
+                     ("processed_top",))
 
     def run(self, inputs, ctx):
         start = time.monotonic()
         ctx.cancel_token.check_cancelled(ENH)
         aligned, result = inputs["align_result"], inputs["mask_result"]
-        failure = inputs["detection_failure"]
-        top = failure[0] if failure else aligned.aligned_top
-        manual_worker = result.source == Id.MASK_BLANK_PROJECT and aligned.route != "align_only"
-        level = ctx.config.align.top_sharpen
-        active = result.text_mask is not None or manual_worker
+        top = inputs["sharp_top"]
+        _validate_top(top, aligned)
+        active = inputs["enhance_active"]
         if active:
-            sharp = enhance._apply_top_sharpen(top, level)
-            top = enhance._clean_oob_pixels(inputs["base_rgb"], sharp, aligned.valid_mask, result.coverage_mask)
-        report = _report(ctx, ENH, start, "sharpen_clean_oob" if active else "passthrough",
-                         sharpen=int(level) if active else 0)
+            top = enhance._clean_oob_pixels(inputs["base_rgb"], top, aligned.valid_mask, result.coverage_mask)
+        report = _report(ctx, ENH, start, "clean_oob" if active else "passthrough",
+                         sharpen=int(ctx.config.align.top_sharpen) if active else 0)
         return dict(processed_top=as_readonly_view(top), report=report)
+
+
+class EnhancementStage:
+    """Legacy direct-call interface for fixed-input comparisons."""
+    spec = StageSpec("enhance.top", "2", ENH,
+                     ("base_rgb", "align_result", "mask_result", "detection_failure"), ("processed_top",))
+
+    def run(self, inputs, ctx):
+        data = dict(inputs)
+        data.update(SelectTop().run(data, ctx))
+        data.update(Sharpen().run(data, ctx))
+        return CleanBounds().run(data, ctx)

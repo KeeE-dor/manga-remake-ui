@@ -477,7 +477,8 @@ class Window(Editor, QMainWindow):
 
     @staticmethod
     def preview_signature(pair, cfg):
-        return (pair.raw, pair.top, pair.decision.excluded, cfg.align, cfg.mask, cfg.resource)
+        from ..pipeline.plan import compile_plan
+        return (pair.raw, pair.top, pair.decision.excluded, compile_plan(cfg).digest)
 
     def invalidate(self):
         if self.tasks.current and self.tasks.current[0] in ("match", "preview", "preflight"):
@@ -638,7 +639,9 @@ class Window(Editor, QMainWindow):
     def import_file(self):
         path = QFileDialog.getOpenFileName(self, "Settings", "", "JSON (*.json)")[0]
         if path:
-            self.submit("import", lambda *args: settings(Path(path)), self.imported)
+            def load_copy(work, token, notify, ui, paths):
+                return settings(Path(path), base=work.runner.config, desktop=ui)
+            self.submit("import", load_copy, self.imported)
 
     def imported(self, items):
         cfg, original = items

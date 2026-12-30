@@ -6,10 +6,7 @@ __all__ = ["DetectionStage", "MaskEngine", "EnhancementStage", "build_page_graph
 
 def build_page_graph(manager, layout):
     """One bound P4/P5 graph, shared across preview and batch renders."""
-    from ..align import AlignmentEngine
-    from ..blend import BlendEngine
-    from ...pipeline.stage import PipelineGraph
-
-    stages = [AlignmentEngine(manager, layout), DetectionStage(manager, layout),
-              MaskEngine(), EnhancementStage(), BlendEngine()]
-    return PipelineGraph(stages, frozenset({"base_rgb", "top_rgb"}))
+    from ...domain.config import ConfigV2
+    from ...pipeline.plan import compile_plan
+    # Direct callers may switch coverage and sharpen without rebuilding the graph.
+    return compile_plan(ConfigV2()).build(manager, layout, None)
