@@ -1,10 +1,14 @@
 """Reusable Rust-parity UI primitives with live Palette switching."""
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from PyQt6.QtCore import (
     QEasingCurve,
+    QEvent,
+    QPoint,
+    QRect,
     QRectF,
     QSize,
     Qt,
@@ -15,11 +19,13 @@ from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFrame,
     QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -28,12 +34,21 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .anim import (
+    AnimationDriver,
+    apply_dropdown_frame,
+    clamp_popup_rect,
+    driver_for,
+)
 from .theme import DARK_PALETTE, MONO_FONT, Palette
 
 
 def _should_animate(widget: QWidget) -> bool:
     from PyQt6.QtGui import QGuiApplication
 
+    drv = driver_for(widget)
+    if drv is not None and drv.anim.reduce_motion:
+        return False
     return widget.isVisible() and QGuiApplication.platformName() != "offscreen"
 
 
@@ -484,10 +499,18 @@ class FolderCard(QFrame):
 class NavButton(QPushButton):
     """36px sidebar navigation button with 3x16px accent bar when checked."""
 
-    def __init__(self, text: str = "", palette: Palette | None = None, parent: QWidget | None = None):
+    def __init__(
+        self,
+        text: str = "",
+        palette: Palette | None = None,
+        parent: QWidget | None = None,
+        *,
+        managed_indicator: bool = False,
+    ):
         super().__init__(text, parent)
         self._palette = palette or DARK_PALETTE
         self._hovered = False
+        self._managed_indicator = bool(managed_indicator)
         self.setCheckable(True)
         self.setFixedHeight(36)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -511,18 +534,26 @@ class NavButton(QPushButton):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         p = self._palette
         checked = self.isChecked()
-        if checked or self._hovered:
-            bg = QColor(p.bg_hover)
-            if not checked:
+        if self._managed_indicator:
+            if self._hovered and not checked:
+                bg = QColor(p.bg_hover)
                 bg.setAlpha(140)
-            painter.setBrush(bg)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(QRectF(self.rect()), 8.0, 8.0)
-        if checked:
-            painter.setBrush(QColor(p.accent))
-            painter.setPen(Qt.PenStyle.NoPen)
-            bar_y = (self.height() - 16.0) / 2.0
-            painter.drawRoundedRect(QRectF(8.0, bar_y, 3.0, 16.0), 2.0, 2.0)
+                painter.setBrush(bg)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(QRectF(self.rect()), 8.0, 8.0)
+        else:
+            if checked or self._hovered:
+                bg = QColor(p.bg_hover)
+                if not checked:
+                    bg.setAlpha(140)
+                painter.setBrush(bg)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(QRectF(self.rect()), 8.0, 8.0)
+            if checked:
+                painter.setBrush(QColor(p.accent))
+                painter.setPen(Qt.PenStyle.NoPen)
+                bar_y = (self.height() - 16.0) / 2.0
+                painter.drawRoundedRect(QRectF(8.0, bar_y, 3.0, 16.0), 2.0, 2.0)
         font = QFont(self.font())
         font.setWeight(QFont.Weight.DemiBold if checked else QFont.Weight.Normal)
         painter.setFont(font)
@@ -615,7 +646,7 @@ class SettingCard(QFrame):
 
 
 class SubTabBar(QWidget):
-    """Horizontal settings tab bar with centered 28x2.5px accent underline."""
+    """Horizontal settings tab bar with spring-animated 28x2.5px accent underline."""
 
     currentChanged = pyqtSignal(int)
 
@@ -624,11 +655,37 @@ class SubTabBar(QWidget):
         self._palette = palette or DARK_PALETTE
         self._tabs: list[QPushButton] = []
         self._current = -1
+        self._driver: AnimationDriver | None = None
+        self._anim_pos = 0.0
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 10)
         self._layout.setSpacing(12)
         self._layout.addStretch(1)
         self.apply_palette(self._palette)
+
+    def bind_driver(self, driver: AnimationDriver | None) -> None:
+        if self._driver is driver:
+            return
+        if self._driver is not None:
+            try:
+                self._driver.frameAdvanced.disconnect(self._on_anim_frame)
+            except TypeError:
+                pass
+        self._driver = driver
+        if driver is not None:
+            if self._current >= 0:
+                driver.anim.settings_tab.snap(float(self._current))
+                self._anim_pos = float(self._current)
+            driver.frameAdvanced.connect(self._on_anim_frame)
+            self.update()
+
+    def _on_anim_frame(self) -> None:
+        if self._driver is None:
+            return
+        pos = self._driver.anim.settings_tab.pos
+        if abs(pos - self._anim_pos) > 1e-4:
+            self._anim_pos = pos
+            self.update()
 
     def add_tab(self, label: str) -> int:
         idx = len(self._tabs)
@@ -649,12 +706,26 @@ class SubTabBar(QWidget):
         return self._current
 
     def set_current_index(self, index: int) -> None:
-        if not (0 <= index < len(self._tabs)) or index == self._current:
+        if not (0 <= index < len(self._tabs)):
             return
+        if index == self._current:
+            if self._driver is not None:
+                self._driver.set_settings_target(index)
+            return
+        first_init = self._current < 0
         self._current = index
         for idx, btn in enumerate(self._tabs):
             btn.setChecked(idx == index)
         self._refresh_tab_styles()
+        if self._driver is not None:
+            if first_init:
+                self._driver.anim.settings_tab.snap(float(index))
+                self._anim_pos = float(index)
+            else:
+                self._driver.set_settings_target(index)
+                self._anim_pos = self._driver.anim.settings_tab.pos
+        else:
+            self._anim_pos = float(index)
         self.update()
         self.currentChanged.emit(index)
 
@@ -675,6 +746,18 @@ class SubTabBar(QWidget):
         self._refresh_tab_styles()
         self.update()
 
+    def _indicator_x(self) -> float | None:
+        if not self._tabs:
+            return None
+        last = len(self._tabs) - 1
+        pos = max(0.0, min(float(last), self._anim_pos))
+        lo = int(math.floor(pos))
+        hi = min(last, lo + 1)
+        frac = pos - lo
+        cx_lo = self._tabs[lo].geometry().center().x()
+        cx_hi = self._tabs[hi].geometry().center().x()
+        return (cx_lo + (cx_hi - cx_lo) * frac) - 14.0
+
     def paintEvent(self, _event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -682,9 +765,184 @@ class SubTabBar(QWidget):
         y = self.height() - 1
         painter.setPen(QPen(QColor(p.border), 1.0))
         painter.drawLine(0, y, self.width(), y)
-        if 0 <= self._current < len(self._tabs):
-            geom = self._tabs[self._current].geometry()
-            x = geom.center().x() - 14.0
+        ind_x = self._indicator_x()
+        if ind_x is not None:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(p.accent))
-            painter.drawRoundedRect(QRectF(x, self.height() - 3.0, 28.0, 2.5), 1.25, 1.25)
+            painter.drawRoundedRect(QRectF(ind_x, self.height() - 3.0, 28.0, 2.5), 1.25, 1.25)
+
+
+class AnimatedComboBox(QComboBox):
+    """QComboBox with crisp chevron and 160 ms ease-out pull-out popup animation."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._dropdown_id = f"combo_{id(self)}"
+        self._popup_open = False
+        self._popup_target = QRect()
+        self._popup_upward = False
+        self._popup_watched = False
+        self._connected_driver: AnimationDriver | None = None
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(self.palette().buttonText().color(), 1.3))
+        x, y = self.width() - 16, self.height() // 2
+        if self._popup_open:
+            painter.drawLine(x - 3, y + 1, x, y - 2)
+            painter.drawLine(x, y - 2, x + 3, y + 1)
+        else:
+            painter.drawLine(x - 3, y - 1, x, y + 2)
+            painter.drawLine(x, y + 2, x + 3, y - 1)
+
+    def _connect_driver(self, driver: AnimationDriver | None) -> None:
+        if self._connected_driver is driver:
+            return
+        if self._connected_driver is not None:
+            try:
+                self._connected_driver.frameAdvanced.disconnect(self._sync_popup_frame)
+            except TypeError:
+                pass
+        self._connected_driver = driver
+        if driver is not None:
+            driver.frameAdvanced.connect(self._sync_popup_frame)
+
+    def showPopup(self) -> None:  # noqa: N802
+        drv = driver_for(self)
+        pre_popup = self.view().window() if self.view() is not None else None
+        if (
+            drv is not None
+            and not drv.anim.reduce_motion
+            and pre_popup is not None
+            and pre_popup is not self.window()
+        ):
+            pre_popup.setWindowOpacity(0.0)
+        super().showPopup()
+        popup = self.view().window() if self.view() is not None else None
+        if popup is None:
+            return
+        if not self._popup_watched:
+            popup.installEventFilter(self)
+            self._popup_watched = True
+        anchor = QRect(self.mapToGlobal(QPoint(0, 0)), self.size())
+        target, upward = clamp_popup_rect(popup.geometry(), anchor, prefer_above=False)
+        popup.setGeometry(target)
+        self._popup_target = target
+        self._popup_upward = upward
+        self._popup_open = True
+        self.update()
+        self._connect_driver(drv)
+        if drv is None:
+            popup.clearMask()
+            popup.setWindowOpacity(1.0)
+            return
+        drv.open_dropdown(self._dropdown_id, self.hidePopup)
+        self._sync_popup_frame()
+
+    def _sync_popup_frame(self) -> None:
+        if not self._popup_open or self._connected_driver is None:
+            return
+        popup = self.view().window() if self.view() is not None else None
+        if popup is None or not popup.isVisible():
+            self._finish_popup_close()
+            return
+        drv = self._connected_driver
+        progress = drv.anim.dropdown_progress(self._dropdown_id)
+        opacity, slide_px, height_ratio = drv.anim.dropdown_visual(self._dropdown_id)
+        apply_dropdown_frame(
+            popup, self._popup_target, self._popup_upward, opacity, slide_px, height_ratio, progress
+        )
+
+    def _finish_popup_close(self) -> None:
+        was_open = self._popup_open
+        self._popup_open = False
+        popup = self.view().window() if self.view() is not None else None
+        if popup is not None:
+            popup.clearMask()
+            popup.setWindowOpacity(1.0)
+        if self._connected_driver is not None:
+            self._connected_driver.close_dropdown(self._dropdown_id)
+        if was_open:
+            self.update()
+
+    def hidePopup(self) -> None:  # noqa: N802
+        self._finish_popup_close()
+        super().hidePopup()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() in (QEvent.Type.Hide, QEvent.Type.Close):
+            self._finish_popup_close()
+        return super().eventFilter(obj, event)
+
+
+class AnimatedMenu(QMenu):
+    """QMenu with 160 ms ease-out pull-out animation and cross-screen clamping."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        anchor: QWidget | None = None,
+        driver: AnimationDriver | None = None,
+    ):
+        super().__init__(parent)
+        self._anchor = anchor
+        self._dropdown_id = f"menu_{id(self)}"
+        self._driver = driver
+        self._connected_driver: AnimationDriver | None = None
+        self._target_rect = QRect()
+        self._upward = False
+        self._animating = False
+
+    def _connect_driver(self, driver: AnimationDriver | None) -> None:
+        if self._connected_driver is driver:
+            return
+        if self._connected_driver is not None:
+            try:
+                self._connected_driver.frameAdvanced.disconnect(self._sync_frame)
+            except TypeError:
+                pass
+        self._connected_driver = driver
+        if driver is not None:
+            driver.frameAdvanced.connect(self._sync_frame)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._anchor is not None:
+            anchor_rect = QRect(self._anchor.mapToGlobal(QPoint(0, 0)), self._anchor.size())
+        else:
+            anchor_rect = QRect(self.pos(), QSize(1, 1))
+        target, upward = clamp_popup_rect(self.geometry(), anchor_rect, prefer_above=False)
+        self.setGeometry(target)
+        self._target_rect = target
+        self._upward = upward
+        drv = self._driver or driver_for(self._anchor or self.parentWidget())
+        self._connect_driver(drv)
+        if drv is None:
+            self.clearMask()
+            self.setWindowOpacity(1.0)
+            return
+        self._animating = True
+        drv.open_dropdown(self._dropdown_id, self.close)
+        self._sync_frame()
+
+    def _sync_frame(self) -> None:
+        if not self._animating or self._connected_driver is None or not self.isVisible():
+            return
+        drv = self._connected_driver
+        progress = drv.anim.dropdown_progress(self._dropdown_id)
+        opacity, slide_px, height_ratio = drv.anim.dropdown_visual(self._dropdown_id)
+        apply_dropdown_frame(
+            self, self._target_rect, self._upward, opacity, slide_px, height_ratio, progress
+        )
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._animating = False
+        self.clearMask()
+        self.setWindowOpacity(1.0)
+        if self._connected_driver is not None:
+            self._connected_driver.close_dropdown(self._dropdown_id)
+            self._connect_driver(None)
+        super().hideEvent(event)

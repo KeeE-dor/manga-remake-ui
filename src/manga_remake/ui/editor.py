@@ -29,7 +29,7 @@ from .delegates import EditorQueueDelegate
 from .status_bar import _ElidedLabel
 from .table import ROLE_ROW_INDEX, EditorQueueModel
 from .theme import Palette, get_palette
-from .widgets import BrushSlider, StatusPill
+from .widgets import AnimatedMenu, BrushSlider, StatusPill
 
 _LAYER_SPECS = (
     ("成图", "Result"),
@@ -515,8 +515,8 @@ class Editor:
             table.selectRow(p_idx.row())
         self.preview(browse=True)
 
-    def _make_menu(self) -> QMenu:
-        menu = QMenu(self.editor_page)
+    def _make_menu(self, anchor: QWidget | None = None) -> QMenu:
+        menu = AnimatedMenu(self.editor_page, anchor=anchor)
         p = self._ed_pal
         menu.setStyleSheet(
             f"QMenu {{ background-color: {p.bg_panel}; color: {p.text_main}; "
@@ -527,7 +527,7 @@ class Editor:
         return menu
 
     def _show_remake_menu(self) -> None:
-        menu = self._make_menu()
+        menu = self._make_menu(self.ed_remake_menu_btn)
         for cn, en, stage in _REMAKE_STAGES:
             menu.addAction(self._tr(cn, en)).triggered.connect(lambda _=False, s=stage: self.preview(s))
         pos = self.ed_remake_menu_btn.mapToGlobal(self.ed_remake_menu_btn.rect().bottomLeft())
@@ -535,7 +535,7 @@ class Editor:
 
     def _show_more_menu(self) -> None:
         tr = self._tr
-        menu = self._make_menu()
+        menu = self._make_menu(self.ed_more_btn)
         menu.addAction(tr("另存工程", "Save MRP as")).triggered.connect(self.save_as)
         menu.addAction(tr("从恢复打开", "Open from recovery")).triggered.connect(self.recover)
         menu.addAction(tr("重试失败保存", "Retry failed saves")).triggered.connect(self.saves.retry)
@@ -546,7 +546,7 @@ class Editor:
         menu.exec(pos)
 
     def _show_layer_menu(self) -> None:
-        menu = self._make_menu()
+        menu = self._make_menu(self.ed_layer_btn)
         for idx, (cn, en) in enumerate(_LAYER_SPECS):
             act = menu.addAction(self._tr(cn, en))
             act.setCheckable(True)

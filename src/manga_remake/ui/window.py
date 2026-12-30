@@ -29,6 +29,7 @@ from ..domain.errors import EngineError
 from ..domain.types import PageLayers
 from ..editor import Document
 from ..storage.files import log, settings
+from .anim import AnimationDriver, TooltipController
 from .controls import Controls, EDITOR_KEYS, read
 from .dispatch import FileJobs, Wakeup
 from .editor import Editor, read_document
@@ -101,6 +102,10 @@ class Window(Editor, QMainWindow):
         self._accent_color = self.prefs.ui.get("color", "blue")
         self.zoom = self.prefs.ui.get("zoom", 100) / 100
         self.palette = get_palette(self._theme_mode, self._accent_color)
+        self.anim_driver = AnimationDriver(
+            self, reduce_motion=bool(self.prefs.ui.get("reduce_motion", False))
+        )
+        self.tooltips = TooltipController(self, self.anim_driver, self.palette, self.zoom)
 
         self.setWindowTitle("manga-remake-py")
         self.setMinimumSize(690, 540)
@@ -113,6 +118,7 @@ class Window(Editor, QMainWindow):
         self.shell()
         self.home()
         self.editor()
+        self.tooltips.register(self.title, "editor_title")
         self.configure(self.prefs.cfg, self.prefs.ui)
         self._bind_path_watchers()
         self.apply_theme()
@@ -171,7 +177,13 @@ class Window(Editor, QMainWindow):
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
+        self.anim_driver.resume()
         apply_native_titlebar(self, dark=(self._theme_mode == "dark"))
+
+    def hideEvent(self, event):  # noqa: N802
+        self.anim_driver.pause()
+        self.tooltips.cancel()
+        super().hideEvent(event)
 
     def apply_theme(self, theme: str | None = None, color: str | None = None, zoom: float | None = None):
         if theme is not None:
@@ -195,6 +207,8 @@ class Window(Editor, QMainWindow):
             self.apply_editor_palette(self.palette)
         if hasattr(self, "controls"):
             self.controls.apply_palette(self.palette)
+        if hasattr(self, "tooltips"):
+            self.tooltips.apply_palette(self.palette, self.zoom)
 
     def shell(self):
         wrap = QWidget()
@@ -207,11 +221,16 @@ class Window(Editor, QMainWindow):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
         self.sidebar = SidebarWidget(self.trx, self.palette, wrap)
+        self.sidebar.bind_driver(self.anim_driver)
+        for idx, card in enumerate(self.sidebar.folder_cards):
+            self.tooltips.register(card, f"sidebar_folder_{idx}")
         body.addWidget(self.sidebar)
         body.addWidget(self.stack, 1)
         outer.addLayout(body, 1)
 
         self.status_bar = StatusBarWidget(self.trx, self.palette, wrap)
+        self.tooltips.register(self.status_bar.badge, "status_badge")
+        self.tooltips.register(self.status_bar.info, "status_info")
         outer.addWidget(self.status_bar)
 
         self.sidebar.tabSelected.connect(self.stack.setCurrentIndex)
@@ -234,6 +253,7 @@ class Window(Editor, QMainWindow):
 
     def _on_tab_changed(self, idx: int):
         self.sidebar.set_current_tab(idx)
+        self.tooltips.cancel()
         for shortcut in getattr(self, "_app_shortcuts", ()):
             shortcut.setEnabled(idx != 2)
         if idx != 0 and hasattr(self, "candidate"):
@@ -254,6 +274,7 @@ class Window(Editor, QMainWindow):
 
     def home(self):
         self.remake_view = RemakeView(self.trx, self.palette, self)
+        self.tooltips.register(self.remake_view.stats_label, "remake_stats")
         self.stack.addWidget(self.remake_view)
 
         self.table = self.remake_view.table
@@ -412,6 +433,7 @@ class Window(Editor, QMainWindow):
         self.controls.importRequested.connect(self.import_file)
         self.controls.saveRequested.connect(self.save)
         self.controls.themePreviewRequested.connect(lambda t, c: self.apply_theme(t, c))
+        self.controls.reduceMotionChanged.connect(self.anim_driver.set_reduce_motion)
         self.controls.desktop["zoom"].currentIndexChanged.connect(
             lambda: self.apply_theme(zoom=read(self.controls.desktop["zoom"]))
         )
@@ -420,6 +442,8 @@ class Window(Editor, QMainWindow):
         self.controls.pickOutputRequested.connect(lambda: self.pick_folder_index(2))
         self.controls.savePlanRequested.connect(self.save_plan)
         self.controls.openMrpRequested.connect(self.open_file)
+        self.controls.bind_animation(self.anim_driver, self.tooltips)
+        self.anim_driver.set_reduce_motion(bool(ui.get("reduce_motion", False)))
 
         for (group, _), field in self.controls.fields.items():
             if group in ("align", "mask", "resource"):
@@ -1109,6 +1133,8 @@ class Window(Editor, QMainWindow):
             event.ignore()
             return
         self.timer.stop()
+        self.tooltips.close()
+        self.anim_driver.close()
         self.wakeup.close()
         self._clear_page_cache()
         self.files.close()

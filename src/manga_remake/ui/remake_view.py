@@ -41,7 +41,7 @@ from .table import (
     Role,
 )
 from .theme import DARK_PALETTE, Palette
-from .widgets import StatusPill, StepperControl
+from .widgets import AnimatedComboBox, StatusPill, StepperControl
 
 Translator = Callable[[str, str], str]
 
@@ -800,7 +800,7 @@ class RemakeView(QWidget):
 
         self._sub_toolbar = _SubToolbar(page)
 
-        self.sort_combo = QComboBox(self._sub_toolbar)
+        self.sort_combo = AnimatedComboBox(self._sub_toolbar)
         self.sort_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.sort_combo.setMinimumContentsLength(6)
         self.sort_combo.setMinimumWidth(104)
