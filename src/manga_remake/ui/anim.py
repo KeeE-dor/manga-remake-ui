@@ -6,7 +6,7 @@ import math
 from time import monotonic
 from typing import Callable
 
-from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QGuiApplication, QRegion
 from PyQt6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
 
@@ -541,6 +541,7 @@ class TooltipController(QObject):
         super().__init__(window)
         self._window = window
         self._driver = driver
+        self._closed = False
         self._targets: dict[str, QWidget] = {}
         self._ids: dict[int, str] = {}
         self.popup = FloatingTooltip(palette, zoom, window)
@@ -557,11 +558,22 @@ class TooltipController(QObject):
             self._ids[id(widget)] = tooltip_id
             return tooltip_id
         key = tooltip_id or f"tip_{id(widget)}"
+        old = self._targets.get(key)
+        if old is not None:
+            old.removeEventFilter(self)
+            self._forget(id(old))
         self._targets[key] = widget
         self._ids[id(widget)] = key
         widget.installEventFilter(self)
-        widget.destroyed.connect(lambda _obj=None, wid=id(widget): self._forget(wid))
+        # A Qt-owned slot survives collection of the old Python controls during deleteLater.
+        widget.setProperty("_mangaTooltipId", str(id(widget)))
+        widget.destroyed.connect(self._destroyed)
         return key
+
+    @pyqtSlot()
+    def _destroyed(self) -> None:
+        if not self._closed:
+            self._forget(int(self.sender().property("_mangaTooltipId")))
 
     def _forget(self, wid: int) -> None:
         key = self._ids.pop(wid, None)
@@ -579,15 +591,29 @@ class TooltipController(QObject):
         self.popup.apply_palette(palette, zoom)
 
     def cancel(self) -> None:
+        if self._closed:
+            return
         self._driver.clear_tooltip()
         self.popup.hide()
 
     def close(self) -> None:
+        if self._closed:
+            return
         self.cancel()
+        # Children can still receive focus and leave events after the popup's deferred delete.
+        self._closed = True
+        self._window.removeEventFilter(self)
+        self._driver.frameAdvanced.disconnect(self._sync_popup)
+        for widget in self._targets.values():
+            widget.removeEventFilter(self)
+        self._targets.clear()
+        self._ids.clear()
         self.popup.close()
         self.popup.deleteLater()
 
     def _sync_popup(self) -> None:
+        if self._closed:
+            return
         tip_id = self._driver.anim.tooltip_id
         if tip_id is None:
             if self.popup.isVisible():
@@ -606,6 +632,8 @@ class TooltipController(QObject):
         self.popup.present(widget, text, opacity)
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if self._closed:
+            return False
         etype = event.type()
         if obj is self._window:
             if etype in (QEvent.Type.WindowDeactivate, QEvent.Type.Hide, QEvent.Type.Close):

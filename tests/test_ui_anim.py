@@ -512,3 +512,28 @@ def test_import_preserves_replacement_tooltips_and_tab_selection(anim_window, qt
     tabs._tabs[1].click()
     assert tabs.current_index() == 1
     assert [i for i, tab in enumerate(tabs._tabs) if tab.isChecked()] == [1]
+
+
+def test_tooltip_events_after_import_and_close(anim_window, qt_app):
+    import gc
+
+    win = anim_window
+    win.stack.setCurrentIndex(2)
+    for _ in range(3):
+        old = win.controls._cards[0]._rows[0]._title
+        win.imported((win.prefs.cfg, {}))
+        title = win.controls._cards[0]._rows[0]._title
+        _send_enter(title)
+        _send_leave(old)
+        del old
+        gc.collect()
+        assert win.anim_driver.anim.tooltip_id == "setting_0_0"
+        qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qt_app.processEvents()
+        assert win.tooltips._targets["setting_0_0"] is title
+    win.close()
+    qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert not win.tooltips._targets and not win.tooltips._ids
+    _send_leave(title)
+    win.anim_driver.frameAdvanced.emit()
+    win.tooltips.close()

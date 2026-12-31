@@ -20,12 +20,13 @@ def _run_case(p, sample, models, name, config):
             bundle, expected_mode=config.mask.mask_coverage, expect_all_miss=True,
             allow_full_top=name in ("manual_blank", "full_top"),
         )
-        devices = [r.device for r in out.reports]
+        devices = dict(zip(bundle["planned_ids"], (r.device for r in out.reports), strict=True))
         if not p._valid_trial(digest, validation):
             raise ValueError((name, validation["reasons"], p.missing_evidence(digest)))
-        if name == "force_cpu" and set(devices) != {"cpu"}:
+        if name == "force_cpu" and set(devices.values()) != {"cpu"}:
             raise ValueError((name, devices))
-        if name == "no_cpu_fallback" and devices[:2] != ["cuda", "cuda"]:
+        if name == "no_cpu_fallback" and any(
+                devices[key] != "cuda" for key in ("align.geometry", "mask.detect_top")):
             raise ValueError((name, devices))
         return digest
     finally:

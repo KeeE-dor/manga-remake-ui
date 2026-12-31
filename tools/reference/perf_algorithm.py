@@ -110,7 +110,7 @@ _CANONICAL_STAGE_IDS = (
     "enhance.top",
     "blend.soft_alpha",
 )
-_EXPECTED_STAGES = len(_CANONICAL_STAGE_IDS)
+_SPLIT_STAGES = (*_CANONICAL_STAGE_IDS[:4], "enhance.sharpen", "enhance.clean_oob", "blend.soft_alpha")
 _SUBSTAGE_KEYS = (
     "decode",
     "fingerprint",
@@ -804,18 +804,11 @@ def compare_arrays(
 
 
 def _stage_ids_for_reports(reports: list[Any] | tuple[Any, ...], graph: Any = None) -> list[str]:
-    """Map stage reports to exact canonical 5-stage IDs without merging the two segment stages."""
+    """Disabled nodes also emit a passthrough report. Keep their position."""
     if graph is not None:
-        ordered_specs = getattr(graph, "ordered_specs", None)
-        if ordered_specs is not None:
-            spec_ids = [spec.stage_id for spec in ordered_specs if getattr(spec, "enabled", True)]
-            if len(spec_ids) == len(reports):
-                return spec_ids
-        stages_map = getattr(graph, "stages", None)
-        if isinstance(stages_map, dict) and len(stages_map) == len(reports):
-            return list(stages_map.keys())
-    if len(reports) == len(_CANONICAL_STAGE_IDS):
-        return list(_CANONICAL_STAGE_IDS)
+        return [spec.stage_id for spec in graph.ordered_specs]
+    if all(isinstance(r, dict) and "stage_id" in r for r in reports):
+        return [r["stage_id"] for r in reports]
     resolved: list[str] = []
     seg_seen = 0
     for idx, rep in enumerate(reports):
@@ -876,6 +869,9 @@ def capture_render(runner):
 
     def capture_stage(*args, **kwargs):
         result = run_stage(*args, **kwargs)
+        if len(args) >= 2 and hasattr(args[0], "ordered_specs"):
+            raw.setdefault("plan", tuple(args[0].ordered_specs))
+            raw.setdefault("observed", []).append((args[1].stage_id, result[1]))
         for key in ("align_result", "mask_result"):
             if key in result[0]:
                 raw[key] = result[0][key]
@@ -901,6 +897,18 @@ def captured_bundle(out, evidence, *, locked, stage_ids=None):
     bundle = _build_enriched_bundle(out, align_result=raw.get("align_result"),
                                     mask_result=raw.get("mask_result"), locked=locked, stage_ids=stage_ids)
     errors = []
+    if "plan" in raw:
+        specs = raw["plan"]
+        bundle["planned_ids"] = [s.stage_id for s in specs]
+        bundle["stage_ids"] = [key for key, _ in raw["observed"]]
+        if len(out.reports) != len(specs) or len(raw["observed"]) != len(specs):
+            errors.append("incomplete_execution")
+        else:
+            for spec, (_, observed), report in zip(specs, raw["observed"], out.reports, strict=True):
+                if observed is not report or report.stage != spec.pipeline_stage:
+                    errors.append("report_order:" + spec.stage_id)
+                if not spec.enabled and (report.cache_hit or report.actual_algorithm != "passthrough"):
+                    errors.append("invalid_bypass:" + spec.stage_id)
     if raw.get("align_result") is None or raw.get("mask_result") is None:
         errors.append("missing_stage_result")
     coarse_info = out.reports[0].details.get("coarse", {}) if out.reports else {}
@@ -1067,6 +1075,30 @@ def compare_render_results(expected: Any, actual: Any, *, page_id: str) -> dict[
     }
 
 
+def _matches_plan(ids, planned):
+    if not isinstance(planned, (tuple, list)) or not all(isinstance(k, str) for k in ids):
+        return False
+    if list(ids) != list(planned) or len(ids) != len(set(ids)):
+        return False
+    if tuple(ids) == _CANONICAL_STAGE_IDS:
+        return True
+    return (tuple(ids[:4]) == _SPLIT_STAGES[:4] and tuple(ids[-2:]) == _SPLIT_STAGES[-2:]
+            and "enhance.sharpen" in ids[4:-2] and all(k.startswith("enhance.") for k in ids[4:-2]))
+
+
+def _repeat_hits(graph, reports):
+    specs = graph.ordered_specs
+    if not specs or len(specs) != len(reports):
+        return False
+    split = any(s.stage_id == "enhance.clean_oob" for s in specs)
+    for spec, report in zip(specs, reports, strict=True):
+        view = split and spec.stage_id == "enhance.top"
+        inactive = spec.stage_id == "enhance.sharpen" and report.actual_algorithm == spec.stage_id
+        if report.cache_hit != (spec.enabled and not view and not inactive):
+            return False
+    return True
+
+
 def validate_effective_render(
     result: Any,
     *,
@@ -1094,9 +1126,13 @@ def validate_effective_render(
             reasons.append("empty_coverage_mask")
     reports = bundle.get("reports") or []
     stage_ids = bundle.get("stage_ids") or _stage_ids_for_reports(reports)
+    planned = bundle.get("planned_ids", _CANONICAL_STAGE_IDS)
+    if len(reports) != len(planned):
+        reasons.append(f"unexpected_stage_count:{len(reports)}")
+    if not _matches_plan(stage_ids, planned) or any(
+            isinstance(r, dict) and r.get("stage_id", key) != key for key, r in zip(stage_ids, reports)):
+        reasons.append("unexpected_stage_order")
     if expect_all_miss:
-        if len(reports) != _EXPECTED_STAGES:
-            reasons.append(f"unexpected_stage_count:{len(reports)}")
         hit_stages = [
             stage_ids[i] if i < len(stage_ids) else str(i)
             for i, r in enumerate(reports)
@@ -1158,23 +1194,42 @@ def digest_render_result(result: Any, *, graph: Any = None) -> dict[str, Any]:
         "warning_codes": sorted(set(bundle.get("warning_codes") or ())),
         "error_kind": bundle.get("error_kind"),
         "stages": stages,
+        "planned_ids": bundle.get("planned_ids", stage_ids if graph else _CANONICAL_STAGE_IDS),
     })
 
 
-def _stage_semantics(digest):
+def _stage_semantics(digest, collapse=False):
     stages = []
     for entry in digest.get("stages", []):
         data = {k: v for k, v in entry.items() if k != "elapsed_ms"}
         if "coarse" in data:
             data["coarse"] = {k: v for k, v in data["coarse"].items() if k != "coarse_ms"}
         stages.append(data)
-    return stages
+    if not collapse or tuple(s["stage_id"] for s in stages) != _SPLIT_STAGES:
+        return stages
+    # The original enhancer reported both operations in a single CPU stage.
+    source, sharp, clean = stages[3:6]
+    if any(s.get("warning_codes") != [] or s.get("cache_hit") is not False or s.get("device") != "cpu"
+           for s in stages[3:6]):
+        return stages
+    if source.get("actual_algorithm") != "enhance.top" or sharp.get("actual_algorithm") not in (
+            "sharpen", "passthrough", "enhance.sharpen"):
+        return stages
+    if clean.get("actual_algorithm") not in ("clean_oob", "passthrough"):
+        return stages
+    actual = "sharpen_clean_oob" if clean["actual_algorithm"] == "clean_oob" else "passthrough"
+    return [*stages[:3], dict(source, actual_algorithm=actual), stages[-1]]
+
+
+def _valid_plan_digest(digest):
+    ids = [s.get("stage_id") for s in digest.get("stages", [])]
+    return _matches_plan(ids, digest.get("planned_ids", _CANONICAL_STAGE_IDS))
 
 
 def missing_evidence(digest):
     """Validate required arrays by actual mask route, including two equally incomplete reports."""
     stages = digest.get("stages", [])
-    route = stages[2].get("actual_algorithm") if len(stages) >= 3 else None
+    route = next((s.get("actual_algorithm") for s in stages if s.get("stage_id") == "mask.coverage"), None)
     required = ["aligned_top", "valid_mask", "flattened"]
     if route != AlgorithmId.MASK_FULL_TOP:
         required.append("coverage_mask")
@@ -1212,7 +1267,9 @@ def compare_digests(expected: dict[str, Any], actual: dict[str, Any], *, page_id
                 "inliers_digest", "needs_review", "warning_codes", "error_kind"):
         if expected.get(key) != actual.get(key):
             mismatches.append({"field": key, "expected": expected.get(key), "actual": actual.get(key)})
-    if _stage_semantics(expected) != _stage_semantics(actual):
+    collapse = len(expected.get("stages", ())) != len(actual.get("stages", ()))
+    if (not _valid_plan_digest(expected) or not _valid_plan_digest(actual)
+            or _stage_semantics(expected, collapse) != _stage_semantics(actual, collapse)):
         mismatches.append({"field": "stages"})
     return {"page_id": page_id, "passed": not mismatches, "mismatches": mismatches}
 
@@ -1641,11 +1698,10 @@ class SubstageTimer:
 
             self._patch(_layout_service_mod, "_align_page_top", _wrapped_align_page_top)
             self._patch(layout_mask, "compose", self._wrap_callable("mask_compose", layout_mask.compose))
-            self._patch(
-                _mask_engine_mod.EnhancementStage,
-                "run",
-                self._wrap_callable("enhance", _mask_engine_mod.EnhancementStage.run),
-            )
+            for name in ("EnhancementStage", "SelectTop", "Sharpen", "SerialFilter", "CleanBounds"):
+                cls = getattr(_mask_engine_mod, name, None)
+                if cls is not None:
+                    self._patch(cls, "run", self._wrap_callable("enhance", cls.run))
             self._patch(_blend_mod, "blend_soft_alpha", self._wrap_callable("blend", _blend_mod.blend_soft_alpha))
         except Exception:
             self._restore()
@@ -1686,7 +1742,7 @@ def _run_hot_config(
     force_recompute_render(work, pairs[0], inputs_list[0], use_render_inputs=True)
 
     per_page_ms: dict[str, list[float]] = {s.page_id: [] for s in samples}
-    stage_totals: dict[str, list[float]] = {st: [] for st in _CANONICAL_STAGE_IDS}
+    stage_totals: dict[str, list[float]] = {}
     coarse_by_page: dict[str, dict[str, Any]] = {}
     substage_runs: dict[str, dict[str, list[float]]] = {
         s.page_id: {k: [] for k in _SUBSTAGE_KEYS} for s in samples
@@ -1713,7 +1769,7 @@ def _run_hot_config(
                     substage_runs[s.page_id][k].append(v)
                     substage_overall[k].append(v)
                 stage_ids = _stage_ids_for_reports(out.reports, graph=getattr(work, "graph", None))
-                for st_id, rep in zip(stage_ids, out.reports, strict=True):
+                for st_id, rep in zip(stage_ids, out.reports):
                     stage_totals.setdefault(st_id, []).append(float(rep.elapsed_ms))
                     if st_id == "align.geometry":
                         c_info = _extract_coarse_metrics(rep)
@@ -1972,7 +2028,7 @@ def run_sequence_benchmark(
         out2 = work.render_inputs(p0, CancelToken(), inp0)
         repeat_ms = (time.perf_counter() - t0) * 1000.0
         repeat_cmp = compare_render_results(out1, out2, page_id=s0.page_id)
-        all_hit = len(out2.reports) == _EXPECTED_STAGES and all(r.cache_hit for r in out2.reports)
+        all_hit = _repeat_hits(work.graph, out2.reports)
 
         mode_hits: list[dict[str, Any]] = []
         for mode in (MaskCoverageMode.TEXT_ONLY, MaskCoverageMode.PLAIN_BUBBLE, MaskCoverageMode.TEXT_ONLY):
@@ -2065,7 +2121,7 @@ def _valid_trial(digest, validation):
             and digest.get("error_kind") is None
             and all(name in arrays for name, _, _ in _ARRAY_SPECS)
             and not missing_evidence(digest)
-            and [s.get("stage_id") for s in stages] == list(_CANONICAL_STAGE_IDS)
+            and _valid_plan_digest(digest)
             and all(s.get("cache_hit") is False for s in stages))
 
 

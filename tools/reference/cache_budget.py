@@ -23,21 +23,43 @@ def _pairs(args):
 
 
 class ProbeCache(BoundedMemoryCache):
-    """Keep intermediate references only until the seven output digests are taken."""
+    """Log lookups independently of the report, including genuine eviction misses."""
 
     def __init__(self, budget):
         super().__init__(max_bytes=budget * 2**20)
-        self.outputs = {}
+        self.lookups = {}
 
     def get(self, key):
         value = super().get(key)
-        if value is not None:
-            self.outputs.update(value[0])
+        self.lookups[key.stage_id] = value is not None
         return value
 
-    def put(self, key, value, size_bytes=None):
-        self.outputs.update(value[0])
-        super().put(key, value, size_bytes)
+
+def _plan(graph):
+    return [dict(id=s.stage_id, enabled=s.enabled, inputs=list(s.inputs), outputs=list(s.outputs))
+            for s in graph.ordered_specs]
+
+
+def _expected_hits(row):
+    dirty = set()
+    expected = []
+    lookups = row["lookups"]
+    plan = row["plan"]
+    ids = [s["id"] for s in plan]
+    if not perf._matches_plan(ids, ids) or (row["force"] and row["force"] not in ids):
+        raise ValueError("Invalid render plan")
+    for spec in plan:
+        key = spec["id"]
+        forced = key == row["force"] or bool(dirty.intersection(spec["inputs"]))
+        if forced:
+            dirty.update(spec["outputs"])
+        if (key in lookups) != (spec["enabled"] and not forced):
+            raise ValueError("Unexpected lookup for " + key)
+        hit = lookups.get(key, False)
+        if key == "enhance.top" and "enhance.clean_oob" in ids and hit:
+            raise ValueError("Cached a transient source view")
+        expected.append(hit)
+    return expected
 
 
 def _instrument(stack, work, counts):
@@ -66,14 +88,19 @@ def _instrument(stack, work, counts):
 def _render(work, pair, counts, label):
     counts.clear()
     cache = work.runner.cache
-    start = time.perf_counter()
-    out = work.render(pair)
-    ms = (time.perf_counter() - start) * 1000
-    bundle = perf._build_enriched_bundle(out, align_result=cache.outputs["align_result"],
-                                         mask_result=cache.outputs["mask_result"], locked=pair.decision.locked)
-    cache.outputs.clear()
+    cache.lookups.clear()
+    with perf.capture_render(work.runner) as evidence:
+        start = time.perf_counter()
+        out = work.render(pair)
+        ms = (time.perf_counter() - start) * 1000
+    if out.error:
+        raise ValueError(f"{label}: render failed ({out.error.code})")
+    raw, _ = evidence
+    bundle = perf._build_enriched_bundle(out, align_result=raw["align_result"],
+                                         mask_result=raw["mask_result"], locked=pair.decision.locked)
     digest = perf.digest_render_result(bundle, graph=work.graph)
     return dict(label=label, ms=ms, calls=dict(counts), hits=[r.cache_hit for r in out.reports],
+                plan=_plan(work.graph), force=work.runner.recompute, lookups=dict(cache.lookups),
                 devices=[r.device for r in out.reports], cache=cache.stats(),
                 stages=cache.stage_stats() if hasattr(cache, "stage_stats") else {},
                 arrays=digest["arrays"], status=out.status.value, warnings=list(out.warnings),
@@ -122,17 +149,49 @@ def _validate_row(row, budget):
         raise ValueError("Cache budget exceeded")
     if len(row["arrays"]) != 7 or not all(row["arrays"].values()):
         raise ValueError("Incomplete automatic render")
-    for name, stage in (("roma", 0), ("align.geometry", 0), ("mask.detect_top", 1)):
-        if row["calls"].get(name, 0) != int(not row["hits"][stage]):
+    if row["hits"] != _expected_hits(row):
+        raise ValueError("Reported hits disagree with lookups")
+    hits = dict(zip((s["id"] for s in row["plan"]), row["hits"], strict=True))
+    for name in ("roma", "align.geometry", "mask.detect_top"):
+        if row["calls"].get(name, 0) != int(not hits["align.geometry" if name == "roma" else name]):
             raise ValueError(f"{row['label']} inconsistent {name} call count")
+
+
+def _validate_switches(rows, budget):
+    # Check the workload independently of cache counters. Eviction can explain a miss, never a stale hit.
+    for i, row in enumerate(rows):
+        hits = dict(zip((s["id"] for s in row["plan"]), row["hits"], strict=True))
+        if not budget and any(hits.values()):
+            raise ValueError("Hit with a zero budget")
+        if i == 2 and hits["mask.coverage"]:
+            raise ValueError("Mode change reused coverage")
+        if i == 4 and (hits.get("enhance.sharpen") or hits["blend.soft_alpha"]):
+            raise ValueError("Sharpen change reused processed pixels")
+        if not budget or row["cache"]["evictions"] or any(
+                s.get("oversize") or s.get("protected") for s in row["stages"].values()):
+            continue
+        split = "enhance.clean_oob" in hits
+        for spec in row["plan"]:
+            key = spec["id"]
+            transient = split and key == "enhance.top"
+            wanted = (i in (1, 3, 5) or (i in (2, 4, 6) and key in ("align.geometry", "mask.detect_top"))
+                      or (i == 4 and key == "mask.coverage"))
+            if i == 5 and key == "blend.soft_alpha":
+                wanted = False
+            if hits[key] != (wanted and spec["enabled"] and not transient):
+                raise ValueError(f"Unexpected reuse on {row['label']}: {key}")
 
 
 def _validate(report, reference=None):
     switches = report["switches"]
     rows = [report["warmup"], *switches]
-    expected = [[True] * n + [False] * (5 - n) for n in (5, 2, 5, 3, 4, 2, 0)]
-    if [r["hits"] for r in switches] != expected:
-        raise ValueError("Unexpected repeat, mode, sharpen or forced refresh hits")
+    if [r["label"] for r in switches] != [
+        "TEXT_ONLY", "PLAIN_BUBBLE", "TEXT_ONLY", "sharpen", "blend.soft_alpha", "mask.coverage", "align.geometry"
+    ]:
+        raise ValueError("Incomplete cache replay")
+    if [r["force"] for r in switches] != [None] * 4 + [r["label"] for r in switches[4:]]:
+        raise ValueError("Wrong forced refresh stage")
+    _validate_switches(rows, report["budget"])
     for i, j in ((0, 1), (0, 3), (4, 5), (4, 6), (4, 7)):
         if rows[i]["arrays"] != rows[j]["arrays"]:
             raise ValueError(f"Different output on {rows[j]['label']}")
@@ -157,7 +216,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("raw", "top", "baseline", "models", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--budget", type=int, choices=(256, 512, 1024), required=True)
+    parser.add_argument("--budget", type=int, choices=(0, 256, 512, 1024), required=True)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--reference", type=Path, help="Compare each render against a baseline report")
     args = parser.parse_args()
