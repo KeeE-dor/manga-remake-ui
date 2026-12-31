@@ -47,7 +47,7 @@ def accept(text):
 def walk(w, root):
     for field, name in zip(w.paths,("base","translation","desktop")):
         field.setText(str(root/name))
-    w.match_btn.click()
+    w.strategy.activated.emit(w.strategy.currentIndex())
     wait(w)
     w.show_choices()
     QTest.qWait(120)
@@ -56,9 +56,9 @@ def walk(w, root):
     w.choose("lock")
     first = w.pairs.rows[0].raw.page_id
     w.table.sortByColumn(0,Qt.SortOrder.DescendingOrder)
-    w.strategy.setCurrentIndex(1)
+    w.strategy.setCurrentIndex(w.strategy.findData('order'))
     w.controls.fields["matching","matcher_id"].setCurrentIndex(1)
-    w.match_btn.click()
+    w.strategy.activated.emit(w.strategy.currentIndex())
     wait(w)
     assert w.pairs.rows[0].decision.locked and w.pairs.rows[0].raw.page_id==first
     assert w.pairs.rows[1].decision.status.value=="needs_review"
@@ -81,7 +81,7 @@ def export_check(w, root, i, mode):
     w.paths[2].setText(str(root/("ui_"+mode)))
     w.result = None
     accept("继续")
-    w.export_btn.click()
+    w.export(False)
     wait(w)
     assert w.result and w.result["ok"],w.message
     row = w.result["rows"][0]
@@ -102,7 +102,7 @@ def export_check(w, root, i, mode):
     image.write_bytes(b"external modification")
     stamp = digest(image)
     accept("跳过冲突")
-    w.export_btn.click()
+    w.export(False)
     wait(w)
     assert w.result["counts"]=={"conflict":1} and digest(image)==stamp
     return dict(mode=mode,pixel_difference=0,stages=stages(expected),conflicts=1,exit_code=0)
@@ -126,8 +126,7 @@ def main(root, models, scale):
             QTest.qWait(70)
             assert w.stack.currentWidget().isVisible() and w.info.isVisible()
         w.stack.setCurrentIndex(0)
-        for btn in (w.export_btn,w.match_btn):
-            w.stack.currentWidget().ensureWidgetVisible(btn)
+        for btn in (w.remake_view.rename_btn, w.strategy, w.remake_view.batch_btn):
             QTest.qWait(40)
             assert btn.isVisible() and not btn.visibleRegion().isEmpty()
         if scale=="1":
@@ -148,7 +147,7 @@ def main(root, models, scale):
         win = Window(cfg,models)
         win.show()
         QTest.qWait(100)
-        assert win.export_btn.text()=="Export page" and not win.pairs.rows
+        assert win.remake_view.rename_btn.text()=="Rename" and not win.pairs.rows
         assert win.controls.fields["mask","mask_coverage"].currentIndex()==1
         win.close()
         result["restart"] = True

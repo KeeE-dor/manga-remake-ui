@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
 
 from ..application.batch import preflight
 from ..application.flow import Flow
+from ..application.rename_top import apply_renames, plan_renames
 from ..application.workflow import match_state, save_state
 from ..domain.config import ConfigV2
 from ..domain.errors import EngineError, PipelineStage
@@ -403,7 +404,6 @@ class Window(Editor, QMainWindow):
         strat = self.prefs.ui.get("strategy", "name")
         self.strategy.setCurrentIndex(max(0, self.strategy.findData(strat)))
         self.recalc = self.remake_view.recalc
-        self.export_btn = self.remake_view.export_btn
         self.candidate = self.remake_view.candidate
         self.listing = self.remake_view.candidate.listing
 
@@ -417,17 +417,19 @@ class Window(Editor, QMainWindow):
         self.table.doubleClicked.connect(lambda _idx=None: self.preview(browse=True))
         self.table.selectionModel().currentChanged.connect(self.selection_changed)
         self.remake_view.matchRequested.connect(self._match_with_strategy)
-        self.remake_view.exportSelectedRequested.connect(lambda: self.export(False))
-        self.remake_view.exportAllRequested.connect(lambda: self.export(True))
+        self.remake_view.renameRequested.connect(self.rename_tops)
+        self.remake_view.batch_btn.clicked.connect(self._batch_action)
+        self.remake_view.stop_btn.clicked.connect(self.tasks.cancel)
         self.remake_view.thresholdChanged.connect(self._on_header_threshold_changed)
         self.remake_view.rowActionRequested.connect(self._handle_row_action)
         self.remake_view.bulkActionRequested.connect(self._handle_bulk_action)
         self.remake_view.candidateReplaceRequested.connect(self._handle_candidate_replace)
 
-    @property
-    def match_btn(self):
-        key = read(self.strategy) or "name"
-        return self.remake_view.match_buttons.get(key, self.remake_view.btn_name)
+    def _batch_action(self):
+        if self.tasks.current:
+            self.pause()
+        else:
+            self.export(True)
 
     def _match_with_strategy(self, key: str):
         idx = self.strategy.findData(key)
@@ -667,6 +669,7 @@ class Window(Editor, QMainWindow):
     def pause(self):
         if self.tasks.current and self.tasks.current[0] == "export":
             self.flow.toggle()
+            self.remake_view.set_task_state("export", self.flow.paused.is_set(), self.tasks.current[2].is_cancelled())
 
     def clear_cache(self):
         self._clear_page_cache()
@@ -842,7 +845,8 @@ class Window(Editor, QMainWindow):
                 avg_sec=self.flow.avg_sec_per_page,
                 eta_sec=self.flow.eta_seconds,
             )
-            self.remake_view.set_matching_enabled(False)
+            self.remake_view.set_task_state(name)
+            self.stop.setEnabled(name != "rename")
             if hasattr(self, "pipeline_panel"):
                 self.pipeline_panel.set_busy(True, allow_config=(name == "export"))
             if name == "preview":
@@ -899,6 +903,8 @@ class Window(Editor, QMainWindow):
             avg_sec=self.flow.avg_sec_per_page,
             eta_sec=self.flow.eta_seconds,
         )
+        self.remake_view.set_task_state(name, paused, token.is_cancelled())
+        self.stop.setEnabled(name != "rename")
         self.say(f"{state} · {device} · {elapsed:.1f} s · {details} · FIFO {len(self.queue)}")
 
     def _show_progress(self):
@@ -978,11 +984,11 @@ class Window(Editor, QMainWindow):
         elapsed = monotonic() - start
         self.tasks.current = None
         self.status_bar.set_running(False)
-        self.remake_view.set_matching_enabled(True)
+        self.remake_view.set_task_state()
         if hasattr(self, "pipeline_panel"):
             self.pipeline_panel.set_busy(False)
         try:
-            if future.cancelled() or (token.is_cancelled() and name != "export"):
+            if future.cancelled() or (token.is_cancelled() and name not in ("export", "rename")):
                 self.say(self.state_text("cancelled"))
                 return
             result = future.result()
@@ -1047,6 +1053,44 @@ class Window(Editor, QMainWindow):
         self.sync_pipeline_panel()
         self.stack.setCurrentIndex(2)
         self.say(self.trx("已导入副本，请核对并保存", "Copy loaded · review and save"))
+
+    def _confirm_top_rename(self, plan):
+        box = QMessageBox(self)
+        box.setWindowTitle(self.trx("重命名顶图", "Rename top files"))
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(self.trx(f"将按底图名称修改 {len(plan)} 个顶图原文件，保留扩展名。",
+                             f"Rename {len(plan)} original top files, keeping their extensions?"))
+        box.setInformativeText(self.trx(
+            "范围为全部有效配对，包含待复核项。请展开详情核对。改名后需重新匹配。",
+            "All paired rows, including pending reviews. Check details before proceeding. Match again afterwards."))
+        box.setDetailedText("\n".join(f"{src} → {dst.name}" for src, dst in plan.items()))
+        box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        return box.exec() == QMessageBox.StandardButton.Ok
+
+    def rename_tops(self):
+        if self.tasks.current or self.queue or self.saves.pending:
+            return self.say(self.trx("请等待当前任务完成", "Wait for pending tasks"))
+        if self.canvas.doc and self.canvas.doc.dirty:
+            return self.say(self.trx("请先保存当前编辑", "Save current edits first"))
+        rows = tuple(self.pairs.rows)
+        if not rows:
+            return self.say(self.trx("请先匹配页面", "Match pages first"))
+        try:
+            plan = plan_renames(rows)
+        except (ValueError, OSError) as exc:
+            return self.fail(exc, task="rename")
+        if not plan:
+            return self.say(self.trx("没有需要重命名的顶图", "No top files need renaming"))
+        if not self._confirm_top_rename(plan) or rows != tuple(self.pairs.rows):
+            return
+
+        def completed(_):
+            self.retry_batch = None
+            self.invalidate()
+            self.say(self.trx(f"已重命名 {len(plan)} 个顶图，请重新匹配", f"Renamed {len(plan)} files. Match again."))
+
+        self.submit("rename", lambda *_: apply_renames(plan), completed)
 
     def match(self):
         pins = self.pairs.pins
@@ -2095,6 +2139,10 @@ class Window(Editor, QMainWindow):
             self.preview(browse=self._is_batch_running())
 
     def closeEvent(self, event):  # noqa: N802
+        if self.tasks.current and self.tasks.current[0] == "rename":
+            self.say(self.trx("请等待重命名完成", "Wait for renaming to finish"))
+            event.ignore()
+            return
         if self.model.closed:
             return super().closeEvent(event)
         if not self.leave():

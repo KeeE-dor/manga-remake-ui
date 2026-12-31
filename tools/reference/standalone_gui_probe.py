@@ -196,7 +196,7 @@ def _run_gui_e2e(pkg: Path, fixture: Path, legacy_mrp: Path, out_path: Path) -> 
     try:
         for field, folder in zip(win.paths, (fixture / "base", fixture / "translation", out_root / "png")):
             field.setText(str(folder))
-        win.match_btn.click()
+        win.strategy.activated.emit(win.strategy.currentIndex())
         wait(win)
         assert len(win.pairs.rows) == 2
 
@@ -337,7 +337,7 @@ def _run_gui_e2e(pkg: Path, fixture: Path, legacy_mrp: Path, out_path: Path) -> 
         win2.show()
         QTest.qWait(80)
         assert settings_path.is_file()
-        assert win2.export_btn.text() == "Export page"
+        assert win2.remake_view.rename_btn.text() == "Rename"
         report["restart_ok"] = True
     finally:
         win2.close()

@@ -41,6 +41,7 @@ from .table import (
     Role,
 )
 from .theme import DARK_PALETTE, Palette
+from .transport import TransportButton
 from .widgets import AnimatedComboBox, StatusPill, StepperControl
 
 Translator = Callable[[str, str], str]
@@ -57,9 +58,9 @@ _SORT_OPTIONS = (
 )
 
 _STRATEGY_OPTIONS = (
-    ("name", ("按名称", "Name")),
-    ("order", ("按顺序", "Order")),
-    ("model", ("模型", "Model")),
+    ("model", ("算法匹配", "AI Match")),
+    ("name", ("名字匹配", "By Name")),
+    ("order", ("页数匹配", "By Order")),
 )
 
 _RECALC_OPTIONS = (
@@ -613,8 +614,7 @@ class RemakeView(QWidget):
     """Main match & batch remake workspace with empty state, toolbar, table, and drawer."""
 
     matchRequested = pyqtSignal(str)
-    exportSelectedRequested = pyqtSignal()
-    exportAllRequested = pyqtSignal()
+    renameRequested = pyqtSignal()
     thresholdChanged = pyqtSignal(float)
     rowActionRequested = pyqtSignal(int, str)
     bulkActionRequested = pyqtSignal(str)
@@ -651,7 +651,6 @@ class RemakeView(QWidget):
             [(self._tr(cn, en), key) for key, (cn, en) in _STRATEGY_OPTIONS],
             "name",
         )
-        self.strategy.hide()
         self.recalc = combo(
             [(self._tr(cn, en), key) for key, (cn, en) in _RECALC_OPTIONS],
             "mask.coverage",
@@ -678,33 +677,51 @@ class RemakeView(QWidget):
         header.add_left(self._page_title)
         header.add_left(self.threshold_stepper)
 
-        self.btn_model = self._make_strategy_btn(self._tr("算法匹配", "AI Match"), "model", header)
-        self.btn_name = self._make_strategy_btn(self._tr("按名字匹配", "By Name"), "name", header)
-        self.btn_order = self._make_strategy_btn(self._tr("按页数匹配", "By Order"), "order", header)
-        self.match_buttons = {
-            "name": self.btn_name,
-            "order": self.btn_order,
-            "model": self.btn_model,
-        }
-
-        self.export_btn = QPushButton(self._tr("导出选中", "Export page"), header)
-        self.export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.export_btn.clicked.connect(self.exportSelectedRequested.emit)
-
-        self.batch_btn = QPushButton(self._tr("批量重制", "Export all"), header)
-        self.batch_btn.setProperty("variant", "primary")
-        self.batch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.batch_btn.clicked.connect(self.exportAllRequested.emit)
-
-        for btn in (self.btn_model, self.btn_name, self.btn_order, self.export_btn, self.batch_btn):
-            header.add_right(btn)
+        self.strategy.setParent(header)
+        self.strategy.activated.connect(lambda i: self.matchRequested.emit(self.strategy.itemData(i)))
+        self.rename_btn = QPushButton(self._tr("重命名", "Rename"), header)
+        self.rename_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rename_btn.clicked.connect(self.renameRequested.emit)
+        group = QWidget(header)
+        row = QHBoxLayout(group)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        self.batch_btn = TransportButton("play", self._palette, group)
+        self.stop_btn = TransportButton("stop", self._palette, group)
+        row.addWidget(self.batch_btn)
+        row.addWidget(self.stop_btn)
+        self.stop_btn.hide()
+        self._task_state = (None, False, False)
+        self._action_hints()
+        for control in (self.strategy, self.rename_btn, group):
+            header.add_right(control)
         return header
 
-    def _make_strategy_btn(self, label: str, key: str, parent: QWidget) -> QPushButton:
-        btn = QPushButton(label, parent)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.clicked.connect(lambda _checked=False, k=key: self._trigger_match(k))
-        return btn
+    def _action_hints(self):
+        name, paused, _ = self._task_state
+        action = self._tr("开始重嵌", "Start remake")
+        if name in ("export", "preflight"):
+            action = self._tr("继续", "Resume") if paused else self._tr("暂停", "Pause")
+        for button, hint in ((self.batch_btn, action), (self.stop_btn, self._tr("停止", "Stop")),
+                             (self.rename_btn, self._tr("按底图文件名重命名顶图", "Rename top files to match base files"))):
+            button.setToolTip(hint)
+            button.setAccessibleName(hint)
+        self.strategy.setToolTip(self._tr("选择方式并开始匹配", "Select a method to start matching"))
+
+    def set_task_state(self, name=None, paused=False, stopping=False):
+        state = (name, paused, stopping)
+        if state == self._task_state:
+            return
+        self._task_state = state
+        active = name in ("export", "preflight")
+        self.strategy.setEnabled(name is None)
+        self.rename_btn.setEnabled(name is None)
+        self.stop_btn.setVisible(active)
+        self.stop_btn.setEnabled(active and not stopping)
+        self.batch_btn.set_kind("pause" if active and not paused else "play")
+        self.batch_btn.setEnabled(name is None or (name == "export" and not stopping))
+        self._action_hints()
+        self._header.relayout()
 
     def _build_workspace(self) -> QHBoxLayout:
         body = QHBoxLayout()
@@ -731,10 +748,6 @@ class RemakeView(QWidget):
         body.addWidget(self.candidate)
         self.candidate.installEventFilter(self)
         return body
-
-    def set_matching_enabled(self, enabled):
-        for btn in self.match_buttons.values():
-            btn.setEnabled(enabled)
 
     def eventFilter(self, obj, event):
         if obj is self.candidate and event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
@@ -842,14 +855,6 @@ class RemakeView(QWidget):
         bar.hide()
         return bar
 
-    def _trigger_match(self, key: str) -> None:
-        idx = self.strategy.findData(key)
-        if idx >= 0:
-            self.strategy.blockSignals(True)
-            self.strategy.setCurrentIndex(idx)
-            self.strategy.blockSignals(False)
-        self.matchRequested.emit(key)
-
     def _on_threshold_changed(self, value: object) -> None:
         val = float(value)
         self.table.delegate.threshold = val
@@ -942,6 +947,8 @@ class RemakeView(QWidget):
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
+        self.batch_btn.apply_palette(palette)
+        self.stop_btn.apply_palette(palette)
         self._main_panel.setStyleSheet(
             f"QFrame#panel {{ background-color: {palette.bg_panel}; "
             f"border: 1px solid {palette.border}; border-radius: 14px; }}"
@@ -965,11 +972,8 @@ class RemakeView(QWidget):
         self._tr = tr
         self._page_title.setText(tr("重嵌", "Remake"))
         self.threshold_stepper._prefix.setText(tr("匹配阈值", "Threshold"))
-        self.btn_model.setText(tr("算法匹配", "AI Match"))
-        self.btn_name.setText(tr("按名字匹配", "By Name"))
-        self.btn_order.setText(tr("按页数匹配", "By Order"))
-        self.export_btn.setText(tr("导出选中", "Export page"))
-        self.batch_btn.setText(tr("批量重制", "Export all"))
+        self.rename_btn.setText(tr("重命名", "Rename"))
+        self._action_hints()
         self._empty_desc.setText(self._empty_hint())
         for idx, (_mode, (cn, en)) in enumerate(_SORT_OPTIONS):
             self.sort_combo.setItemText(idx, tr(cn, en))

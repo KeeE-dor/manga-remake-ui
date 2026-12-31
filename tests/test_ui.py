@@ -154,6 +154,52 @@ def test_superseded_preview_and_busy(window):
     assert prior[2].is_cancelled() and seen==["new"]
 
 
+def test_header_strategy_and_transport(window, monkeypatch):
+    view = window.remake_view
+    calls = []
+    monkeypatch.setattr(window, 'match', lambda: calls.append(window.strategy.currentData()))
+    assert window.strategy.isVisible()
+    for i in (0, 1, 2, 2):
+        window.strategy.activated.emit(i)
+    assert calls == ['model', 'name', 'order', 'order']
+    monkeypatch.setattr(window, 'export', calls.append)
+    view.batch_btn.click()
+    assert calls[-1] is True and view.stop_btn.isHidden()
+    release = Event()
+    window.submit('export', lambda *_: release.wait(3), lambda _: None)
+    try:
+        QApplication.processEvents()
+        assert view.batch_btn.kind == 'pause' and view.stop_btn.isVisible()
+        assert not view.strategy.isEnabled() and not view.rename_btn.isEnabled()
+        assert view.stop_btn.parentWidget().width() >= 78
+        view.batch_btn.click()
+        assert window.flow.paused.is_set() and view.batch_btn.kind == 'play'
+        view.batch_btn.click()
+        assert not window.flow.paused.is_set() and view.batch_btn.kind == 'pause'
+        view.stop_btn.click()
+        assert window.tasks.current[2].is_cancelled()
+    finally:
+        release.set()
+        wait(window)
+    assert view.batch_btn.kind == 'play' and view.stop_btn.isHidden() and view.strategy.isEnabled()
+
+
+def test_header_rename(window, monkeypatch):
+    from dataclasses import replace
+    pair = window.pairs.rows[0]
+    src = pair.top.path
+    other = src.with_name('old-top' + src.suffix)
+    src.rename(other)
+    window.pairs.rows[0] = replace(pair, top=replace(pair.top, path=other))
+    monkeypatch.setattr(window, '_confirm_top_rename', lambda plan: False)
+    window.remake_view.rename_btn.click()
+    assert other.exists() and not src.exists()
+    monkeypatch.setattr(window, '_confirm_top_rename', lambda plan: True)
+    window.remake_view.rename_btn.click()
+    wait(window)
+    assert src.exists() and not other.exists() and not window.pairs.rows
+
+
 def test_cancel(window):
     seen = []
     window.submit("preview",lambda *a:1,seen.append)
