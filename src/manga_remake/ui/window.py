@@ -83,16 +83,6 @@ def scroll(widget):
     return area
 
 
-def _parse_progress(text: str) -> tuple[int, int]:
-    for token in reversed(text.split()):
-        if "/" not in token:
-            continue
-        left, right = token.split("/", 1)
-        if left.isdigit() and right.isdigit():
-            return int(left), int(right)
-    return 0, 0
-
-
 @dataclass
 class _ReplaceSave(Save):
     """Atomically replace an existing page MRP and exported image after verifying digests."""
@@ -313,8 +303,6 @@ class Window(Editor, QMainWindow):
         outer.addLayout(body, 1)
 
         self.status_bar = StatusBarWidget(self.trx, self.palette, wrap)
-        self.tooltips.register(self.status_bar.badge, "status_badge")
-        self.tooltips.register(self.status_bar.info, "status_info")
         outer.addWidget(self.status_bar)
 
         self.sidebar.tabSelected.connect(self.stack.setCurrentIndex)
@@ -809,7 +797,17 @@ class Window(Editor, QMainWindow):
                 self._render_target = self.preview_signature(pair, cfg)
             self.tasks.current[1].add_done_callback(self.wakeup.post)
             self.timer.start(100)
-            self.status_bar.set_running(True, pausable=name == "export")
+            remaking = name == "export"
+            self.status_bar.set_running(
+                True,
+                done=self.flow.done_pages,
+                total=self.flow.total_pages,
+                paused=False,
+                pausable=remaking,
+                remaking=remaking,
+                avg_sec=self.flow.avg_sec_per_page,
+                eta_sec=self.flow.eta_seconds,
+            )
             self.remake_view.set_matching_enabled(False)
             if hasattr(self, "pipeline_panel"):
                 self.pipeline_panel.set_busy(True, allow_config=(name == "export"))
@@ -851,13 +849,22 @@ class Window(Editor, QMainWindow):
         device = work.options["requested_device"] if work else "auto"
         if work and work.layout:
             device = work.layout.actual_device or device
-        paused = name == "export" and self.flow.paused.is_set()
+        remaking = name == "export"
+        paused = remaking and self.flow.paused.is_set()
         state = "暂停 / Paused" if paused else (
             self.state_text("cancelled") if token.is_cancelled() else self.tasks.progress
         )
-        details = self.flow.timing if name == "export" else ""
-        done_n, total_n = _parse_progress(self.tasks.progress)
-        self.status_bar.set_running(True, done_n, total_n, pace=details, paused=paused, pausable=name == "export")
+        details = self.flow.timing if remaking else ""
+        self.status_bar.set_running(
+            True,
+            done=self.flow.done_pages,
+            total=self.flow.total_pages,
+            paused=paused,
+            pausable=remaking,
+            remaking=remaking,
+            avg_sec=self.flow.avg_sec_per_page,
+            eta_sec=self.flow.eta_seconds,
+        )
         self.say(f"{state} · {device} · {elapsed:.1f} s · {details} · FIFO {len(self.queue)}")
 
     def _show_progress(self):
@@ -1594,34 +1601,9 @@ class Window(Editor, QMainWindow):
             self._batch_pending_pids.clear()
 
     def decide(self, summary, jobs, cfg):
-        tr = self.trx
-        dialog = QMessageBox(self)
-        dialog.setWindowTitle(tr("导出预检", "Preflight"))
-        dialog.setText(summary)
-        dialog.setInformativeText(tr("冲突偏好 · ", "Preference · ") + cfg.output.conflict_policy.value)
-        roles = QMessageBox.ButtonRole
-        buttons = {}
-        conflicts = [j for j in jobs if j.status == "conflict"]
-        if conflicts:
-            dialog.setDetailedText("\n".join(str(p) for j in conflicts for p in j.paths.values()))
-            for label, key in (
-                (tr("跳过冲突", "Skip"), "skip"),
-                (tr("新版本", "Version"), "version"),
-                (tr("确认覆盖", "Overwrite"), "overwrite"),
-                (tr("换目录", "Folder"), "folder"),
-            ):
-                buttons[dialog.addButton(label, roles.ActionRole)] = key
-        else:
-            buttons[dialog.addButton(tr("继续", "Continue"), roles.AcceptRole)] = "fail"
-        cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
-        preferred = next((b for b, k in buttons.items() if k == "version"), cancel)
-        dialog.setDefaultButton(preferred if cfg.output.conflict_policy.value == "SaveNewVersion" else cancel)
-        dialog.exec()
-        policy = buttons.get(dialog.clickedButton())
-        if policy == "folder":
-            self.pick(self.paths[2])
-            return None
-        return policy
+        if cfg.output.overwrite_existing_remake or (len(jobs) == 1 and jobs[0].edited is not None):
+            return "overwrite"
+        return "skip"
 
     def _record_export_outcomes(self, result, jobs=None):
         ok_statuses = {"completed", "reused", "needs_review"}
@@ -1704,7 +1686,7 @@ class Window(Editor, QMainWindow):
     def _with_live_paths(self, cfg: ConfigV2) -> ConfigV2:
         paths = tuple(f.text().strip() for f in self.paths)
         matching = replace(cfg.matching, raw_dir=paths[0], candidate_dir=paths[1])
-        output = replace(cfg.output, output_root=paths[2] or None, overwrite_existing_remake=False)
+        output = replace(cfg.output, output_root=paths[2] or None)
         return replace(cfg, matching=matching, output=output)
 
     def _selected_paired_page(self):

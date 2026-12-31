@@ -80,6 +80,7 @@ GROUPS = {
             "jpeg_quality": "JPEG 质量",
             "png_compress_level": "PNG 压缩",
             "conflict_policy": "冲突偏好（覆盖仍需确认）",
+            "overwrite_existing_remake": "覆盖已存在文件",
         },
     ),
     "resource": (
@@ -283,6 +284,9 @@ class Controls(QWidget):
                 self.fields[section, key] = control(
                     key, getattr(section_cfg, key), self._palette, self._tr
                 )
+        conflict_field = self.fields["output", "conflict_policy"]
+        conflict_field.setParent(self)
+        conflict_field.hide()
 
     def _build_header(self, tr: Translator) -> QHBoxLayout:
         bar = QHBoxLayout()
@@ -538,7 +542,14 @@ class Controls(QWidget):
                 (tr("图片导出格式", "Image format"), self.fields["output", "output_format"], tr("直接导出或预览图的编码格式", "Image encoding format")),
                 (tr("JPEG 质量", "JPEG quality"), self.fields["output", "jpeg_quality"], tr("JPEG 编码压缩质量（1–100）", "JPEG quality (1-100)")),
                 (tr("PNG 压缩级别", "PNG compression"), self.fields["output", "png_compress_level"], tr("PNG 无损压缩等级（0–9）", "PNG lossless compression level (0-9)")),
-                (tr("冲突偏好", "Conflict policy"), self.fields["output", "conflict_policy"], tr("输出目录已存在同名文件时的默认策略", "Default action when output file exists")),
+                (
+                    tr("覆盖已存在文件", "Overwrite existing files"),
+                    self.fields["output", "overwrite_existing_remake"],
+                    tr(
+                        "开启后导出遇到同名旧文件直接覆盖；关闭时自动跳过已有文件",
+                        "Overwrite existing output files when enabled; skip them when disabled",
+                    ),
+                ),
             ],
         )
 
@@ -701,7 +712,7 @@ class Controls(QWidget):
         for (section, key), field in self.fields.items():
             state[section][key] = read(field)
         state["matching"].update(raw_dir=paths[0], candidate_dir=paths[1])
-        state["output"].update(output_root=paths[2] or None, overwrite_existing_remake=False)
+        state["output"].update(output_root=paths[2] or None)
         ui = {key: read(box) for key, box in self.desktop.items()}
         ui["split"] = self.split_switch.isChecked()
         if not self._check_shortcuts():

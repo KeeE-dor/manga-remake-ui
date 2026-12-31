@@ -62,6 +62,10 @@ class Flow:
         self.paused = Event()
         self.peak = 0
         self.timing = ""
+        self.done_pages: int = 0
+        self.total_pages: int = 0
+        self.avg_sec_per_page: float | None = None
+        self.eta_seconds: float | None = None
 
     def toggle(self):
         if self.paused.is_set():
@@ -71,8 +75,28 @@ class Flow:
 
     def gate(self, token):
         from time import sleep
+        if not self.paused.is_set() or token.is_cancelled():
+            return 0.0
+        pause_start = monotonic()
         while self.paused.is_set() and not token.is_cancelled():
             sleep(.05)
+        return max(0.0, monotonic() - pause_start)
+
+    def _reset_progress(self, total_pages: int) -> None:
+        self.done_pages = 0
+        self.total_pages = total_pages
+        self.avg_sec_per_page = None
+        self.eta_seconds = None
+        self.timing = ""
+
+    def _update_progress(self, start: float, paused_total: float, work_done: int, work_total: int) -> None:
+        active_elapsed = max(0.0, monotonic() - start - paused_total)
+        mean = active_elapsed / work_done
+        remaining = max(0, work_total - work_done)
+        self.done_pages = work_done
+        self.avg_sec_per_page = mean
+        self.eta_seconds = mean * remaining
+        self.timing = f"{mean:.2f} s/page · ETA {self.eta_seconds:.1f} s"
 
     def _run_async_page(self, work, job, row, idx, total, token, notify,
                         decoded, writer, pending_write, on_page_done):
@@ -121,20 +145,25 @@ class Flow:
 
     def run(self, work, jobs, policy, token, notify, on_page_done=None):
         start = monotonic()
+        paused_total = 0.0
+        work_total = sum(1 for j in jobs if j.status in ("ready", "resume"))
+        work_done = 0
+        self._reset_progress(work_total)
         rows = [_row(job) for job in jobs]
         pending_write = None
         decoded = None
         with ThreadPoolExecutor(1, "decode") as reader, ThreadPoolExecutor(1, "write") as writer:
             try:
                 for i, job in enumerate(jobs):
-                    self.gate(token)
+                    paused_total += self.gate(token)
                     notify("render", i + 1, len(jobs))
+                    initial_status = job.status
                     next_job = jobs[i + 1] if i + 1 < len(jobs) else None
                     upcoming = None
                     if next_job and eligible(next_job) and not token.is_cancelled():
                         upcoming = reader.submit(decode, next_job.pair)
                     self.peak = max(self.peak, 1 + int(upcoming is not None) + int(pending_write is not None))
-                    if job.status in ("ready", "resume", "reused"):
+                    if initial_status in ("ready", "resume", "reused"):
                         if eligible(job) and len(job.done) < len(job.paths) - 1:
                             pending_write = self._run_async_page(
                                 work, job, rows[i], i, len(jobs), token, notify,
@@ -144,8 +173,9 @@ class Flow:
                             pending_write = _settle_write(pending_write, on_page_done)
                             self._run_sync_page(work, job, rows[i], i, len(jobs), token, notify, on_page_done)
                     decoded = upcoming
-                    mean = (monotonic() - start) / (i + 1)
-                    self.timing = f"{mean:.2f} s/page · ETA {mean * (len(jobs) - i - 1):.1f} s"
+                    if initial_status in ("ready", "resume"):
+                        work_done += 1
+                        self._update_progress(start, paused_total, work_done, work_total)
             finally:
                 pending_write = _settle_write(pending_write, on_page_done)
         return _finish(rows, policy, self.peak)
