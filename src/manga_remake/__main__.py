@@ -145,7 +145,7 @@ def main():
         args.extensions = enable(getattr(args, "trust_plugin", ()), args.models)
         if args.cmd == "gui":
             from .ui.window import launch
-            return launch(args.settings, args.models)
+            return launch(args.settings, args.models, extensions=args.extensions)
         with redirect_stdout(sys.stderr):
             result = run(args)
     except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError, EngineError) as exc:

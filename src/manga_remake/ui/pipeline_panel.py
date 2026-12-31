@@ -5,7 +5,7 @@ from dataclasses import replace
 from typing import Any, Callable, Sequence
 
 import numpy as np
-from PyQt6.QtCore import QMimeData, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QMimeData, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QDrag, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -61,6 +61,7 @@ from ..pipeline.stage import StageSpec
 from ..storage.files import log
 from .controls import ChoiceBox
 from .status_bar import _ElidedLabel
+from .dispatch import FileJobs
 from .table import qimage
 from .theme import DARK_PALETTE, MONO_FONT, Palette
 from .widgets import SettingCard, StatusPill, SubTabBar, ToggleSwitch
@@ -154,11 +155,6 @@ def _fmt_bool(value: bool | None, tr: Translator) -> str:
     if value is None:
         return "--"
     return tr("是", "Yes") if value else tr("否", "No")
-
-
-def _rgb_to_pixmap(rgb: np.ndarray) -> QPixmap:
-    arr = np.ascontiguousarray(rgb, dtype=np.uint8)
-    return QPixmap.fromImage(qimage(arr))
 
 
 def _combine_side_by_side(left: np.ndarray, right: np.ndarray) -> np.ndarray:
@@ -1052,7 +1048,11 @@ class _ABCompareTab(QWidget):
         self._comparison: ABComparison | None = None
         self._outcome_a: PageOutcome | None = None
         self._outcome_b: PageOutcome | None = None
-        self._last_pixmap: QPixmap | None = None
+        self._preview_jobs = FileJobs(self)
+        self.destroyed.connect(self._preview_jobs.close)
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.timeout.connect(self._submit_preview)
         self._section_labels: list[QLabel] = []
 
         layout = QVBoxLayout(self)
@@ -1265,7 +1265,7 @@ class _ABCompareTab(QWidget):
         self._comparison = None
         self._outcome_a = None
         self._outcome_b = None
-        self._last_pixmap = None
+        self._cancel_preview()
         self.btn_adopt_a.setEnabled(False)
         self.btn_adopt_b.setEnabled(False)
         self.stage_table.setRowCount(0)
@@ -1289,25 +1289,53 @@ class _ABCompareTab(QWidget):
         for key, btn in self.mode_buttons.items():
             _set_active_prop(btn, key == self._mode)
 
+    def _cancel_preview(self):
+        self._preview_timer.stop()
+        self._preview_jobs.cancel("ab_preview")
+
     def _render_preview(self) -> None:
+        self._cancel_preview()
+        self.preview_label.clear()
+        if self._outcome_a is not None and self._outcome_b is not None:
+            self._preview_timer.start(16)
+
+    def _submit_preview(self):
         if self._outcome_a is None or self._outcome_b is None:
             return
         la, lb = self._outcome_a.layers, self._outcome_b.layers
         if la is None or lb is None:
-            self._last_pixmap = None
             self.preview_label.setPixmap(QPixmap())
             self.preview_label.setText(self._tr("至少一侧未生成图像图层，无法渲染对比预览。", "Missing image layers on one side."))
             return
         if la.base.shape != lb.base.shape:
-            self._last_pixmap = None
             self.preview_label.setPixmap(QPixmap())
             self.preview_label.setText(self._tr("A/B 图像尺寸不一致，无法叠加对比。", "A/B image dimensions differ."))
             return
 
         overlay = self.overlay_toggle.isChecked()
-        rgb = self._compose_preview_rgb(la, lb, self._mode, overlay)
-        self._last_pixmap = _rgb_to_pixmap(rgb)
-        self._apply_scaled_pixmap()
+        mode = self._mode
+        width = max(120, self.preview_label.width() - 8)
+        height = max(160, min(360, int(width * 0.75)))
+
+        def prepare(stop):
+            if stop.is_set():
+                return None
+            rgb = _ABCompareTab._compose_preview_rgb(la, lb, mode, overlay)
+            if stop.is_set():
+                return None
+            image = qimage(np.ascontiguousarray(rgb, dtype=np.uint8))
+            return image.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation)
+
+        def display(image):
+            if image is not None:
+                self.preview_label.setPixmap(QPixmap.fromImage(image))
+
+        self._preview_jobs.submit("ab_preview", prepare, display)
+
+    def fail(self, exc, task):
+        log("warning", "ab_preview_failed", reason=type(exc).__name__)
+        self.preview_label.setText(self._tr("对比预览生成失败", "Comparison preview failed"))
 
     @staticmethod
     def _compose_preview_rgb(la: PageLayers, lb: PageLayers, mode: str, overlay: bool) -> np.ndarray:
@@ -1325,23 +1353,11 @@ class _ABCompareTab(QWidget):
             return _combine_side_by_side(left, right)
         return build_ab_diff_overlay(la, lb, "diff")
 
-    def _apply_scaled_pixmap(self) -> None:
-        if self._last_pixmap is None or self._last_pixmap.isNull():
-            return
-        target_w = max(120, self.preview_label.width() - 8)
-        target_h = max(160, min(360, int(target_w * 0.75)))
-        scaled = self._last_pixmap.scaled(
-            target_w,
-            target_h,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.preview_label.setText("")
-        self.preview_label.setPixmap(scaled)
-
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        self._apply_scaled_pixmap()
+        if self._outcome_a is not None and event.size().width() != event.oldSize().width():
+            self._cancel_preview()
+            self._preview_timer.start(80)
 
     def set_busy(self, busy: bool, *, allow_adopt: bool | None = None) -> None:
         self._busy = busy
@@ -1579,6 +1595,7 @@ class PipelinePanel(QWidget):
         tr: Translator | None = None,
         palette: Palette | None = None,
         parent: QWidget | None = None,
+        *, initial_presets: Sequence[PresetEntry] | None = None,
     ):
         super().__init__(parent)
         self._tr: Translator = tr or (lambda cn, _en: cn)
@@ -1615,7 +1632,7 @@ class PipelinePanel(QWidget):
         self._build_body_splitter(root)
         self._expose_tab_aliases()
 
-        self.set_state(self._cfg)
+        self.set_state(self._cfg, presets=initial_presets)
         self.apply_palette(self._palette)
 
     def _build_header(self, root: QVBoxLayout) -> None:

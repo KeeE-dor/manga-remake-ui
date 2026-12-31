@@ -30,7 +30,7 @@ from .model import _PREVIEW_TASKS
 from .status_bar import _ElidedLabel
 from .table import ROLE_ROW_INDEX, EditorQueueModel
 from .theme import Palette, get_palette
-from .widgets import BrushSlider, StatusPill
+from .widgets import AnimatedMenu, BrushSlider, StatusPill
 
 _LAYER_SPECS = (
     ("成图", "Result"),
@@ -58,7 +58,10 @@ def read_document(path):
 
 
 def _set_active_prop(btn: QPushButton, active: bool) -> None:
-    btn.setProperty("active", "true" if active else "false")
+    state = "true" if active else "false"
+    if btn.property("active") == state:
+        return
+    btn.setProperty("active", state)
     btn.style().unpolish(btn)
     btn.style().polish(btn)
 
@@ -293,6 +296,11 @@ class Editor:
         box = QVBoxLayout(page)
         box.setAlignment(Qt.AlignmentFlag.AlignCenter)
         box.setSpacing(10)
+        self.ed_loading_thumb = QLabel()
+        self.ed_loading_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ed_loading_thumb.hide()
+        self.model.thumbnailReady.connect(self.show_loading_thumb)
+        box.addWidget(self.ed_loading_thumb)
         self.ed_empty_label = QLabel(tr("暂无可编辑页面", "No editable page"))
         self.ed_empty_label.setObjectName("muted")
         self.ed_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -301,6 +309,17 @@ class Editor:
         box.addWidget(self.ed_empty_label)
         box.addWidget(self.ed_empty_btn, 0, Qt.AlignmentFlag.AlignCenter)
         return page
+
+    def show_loading_thumb(self, pid):
+        if pid != self.identity or self.canvas.doc or not self.tasks.current or self.tasks.current[0] != "preview":
+            return
+        idx = self.current()
+        if idx < 0 or self.pairs.rows[idx].raw.page_id != pid:
+            return
+        pixmap = self.model.thumbnail(self.pairs.rows[idx].raw)
+        if pixmap is not None:
+            self.ed_loading_thumb.setPixmap(pixmap)
+            self.ed_loading_thumb.show()
 
     def _build_ed_well(self) -> QFrame:
         tr = self._tr
@@ -491,12 +510,14 @@ class Editor:
             if not p_idx.isValid() and hasattr(self, "find") and self.find.text():
                 self.find.clear()
                 p_idx = proxy.mapFromSource(self.model.index(src_row, 0))
-            if p_idx.isValid():
-                table.selectRow(p_idx.row())
-        self.preview()
+            if not p_idx.isValid():
+                return
+            self._browse_direction = 1 if p_idx.row() > table.currentIndex().row() else -1
+            table.selectRow(p_idx.row())
+        self.preview(browse=True)
 
-    def _make_menu(self) -> QMenu:
-        menu = QMenu(self.editor_page)
+    def _make_menu(self, anchor: QWidget | None = None) -> QMenu:
+        menu = AnimatedMenu(self.editor_page, anchor=anchor)
         p = self._ed_pal
         menu.setStyleSheet(
             f"QMenu {{ background-color: {p.bg_panel}; color: {p.text_main}; "
@@ -507,7 +528,7 @@ class Editor:
         return menu
 
     def _show_remake_menu(self) -> None:
-        menu = self._make_menu()
+        menu = self._make_menu(self.ed_remake_menu_btn)
         for cn, en, stage in _REMAKE_STAGES:
             menu.addAction(self._tr(cn, en)).triggered.connect(lambda _=False, s=stage: self.preview(s))
         menu.addSeparator()
@@ -519,7 +540,7 @@ class Editor:
 
     def _show_more_menu(self) -> None:
         tr = self._tr
-        menu = self._make_menu()
+        menu = self._make_menu(self.ed_more_btn)
         menu.addAction(tr("另存工程", "Save MRP as")).triggered.connect(self.save_as)
         menu.addAction(tr("从恢复打开", "Open from recovery")).triggered.connect(self.recover)
         menu.addAction(tr("重试失败保存", "Retry failed saves")).triggered.connect(self.saves.retry)
@@ -534,7 +555,7 @@ class Editor:
         menu.exec(pos)
 
     def _show_layer_menu(self) -> None:
-        menu = self._make_menu()
+        menu = self._make_menu(self.ed_layer_btn)
         for idx, (cn, en) in enumerate(_LAYER_SPECS):
             act = menu.addAction(self._tr(cn, en))
             act.setCheckable(True)
@@ -554,9 +575,7 @@ class Editor:
     def _doc_source_index(self, doc: Document | None) -> int:
         if doc is None:
             return -1
-        rows = getattr(getattr(self, "pairs", None), "rows", None) or ()
-        pid = doc.raw.page_id
-        return next((i for i, pair in enumerate(rows) if pair.raw.page_id == pid), -1)
+        return self.editor_queue_model.by_id.get(doc.raw.page_id, -1)
 
     def _sync_ed_pills(self, doc: Document | None) -> None:
         self.ed_unsaved_pill.setVisible(bool(doc and doc.dirty))
@@ -583,7 +602,10 @@ class Editor:
         val = self.canvas.value
         is_black = val == 0
         self.ed_brush_btn.setText(tr("涂黑", "Black") if is_black else tr("涂白", "White"))
-        self.ed_brush_btn.setIcon(_brush_dot_icon(0 if is_black else 255, pal))
+        ink = (is_black, pal.border)
+        if getattr(self, "_brush_icon_key", None) != ink:
+            self.ed_brush_btn.setIcon(_brush_dot_icon(0 if is_black else 255, pal))
+            self._brush_icon_key = ink
         _set_active_prop(self.ed_brush_reset_btn, val is None)
 
         layer_idx = max(0, min(len(_LAYER_SPECS) - 1, int(self.canvas.layer)))
@@ -594,7 +616,6 @@ class Editor:
         self.ed_opacity_slider.setEnabled(layer_idx == 0)
 
     def _sync_ed_queue(self, doc: Document | None) -> None:
-        self.editor_queue_model.refresh()
         total = self.editor_queue_model.rowCount()
         self.ed_queue_title.setText(self._tr(f"页面 ({total})", f"Pages ({total})"))
         src_idx = self._doc_source_index(doc)
@@ -616,6 +637,7 @@ class Editor:
             loading = bool(self.tasks.current and self.tasks.current[0] == "preview")
             self.ed_empty_label.setText(self._tr("正在加载...", "Loading...") if loading else self._tr("暂无可编辑页面", "No editable page"))
             if not loading:
+                self.ed_loading_thumb.hide()
                 self.title.setText(self._tr("选择配对页预览，或打开工程", "Preview a pair or open a project"))
         self.ed_zoom_label.setText(f"{round(self.canvas.zoom * 100)}%")
         self.title.setToolTip(self.title.text())
@@ -684,9 +706,7 @@ class Editor:
         if not name:
             return False
         target = Path(name).with_suffix(".mrp")
-        if target.exists():
-            self.say("请选择新文件名 / Choose a new name")
-            return False
+        # The save worker checks for conflicts atomically after writing recovery.
         self.saves.submit(doc, target)
         self.sync_editor_chrome()
         return True

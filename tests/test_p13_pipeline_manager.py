@@ -79,7 +79,7 @@ def app():
 
 def _wait(win: Window, timeout: float = 8.0, *, allow_error: bool = False) -> None:
     deadline = monotonic() + timeout
-    while win.tasks.current:
+    while win.tasks.current or "presets" in win.files.pending:
         assert monotonic() < deadline, win.message
         QTest.qWait(15)
     if not allow_error:
@@ -448,6 +448,7 @@ def test_p13_3_presets_cli_parity_and_restart_persistence(tmp_path: Path, app: Q
 
         # Duplicate preset.
         win._on_pipeline_preset_duplicate(bubble_entry, "bubble_dup")
+        _wait(win)
         assert (win.preset_store.user_dir / "bubble_dup.json").is_file()
         assert win._active_preset_id == "user:bubble_dup"
 
@@ -464,6 +465,7 @@ def test_p13_3_presets_cli_parity_and_restart_persistence(tmp_path: Path, app: Q
         exported_path = tmp_path / "exported_p13.json"
         monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(exported_path), ""))
         win._on_pipeline_preset_export()
+        _wait(win)
         assert exported_path.is_file()
         empty_settings = tmp_path / "cli_empty.json"
         val_out = cli_run(cli_parser().parse_args([
@@ -489,6 +491,7 @@ def test_p13_3_presets_cli_parity_and_restart_persistence(tmp_path: Path, app: Q
             panel.clear_conflict()
             monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, _p=bad_file: (str(_p), ""))
             win._on_pipeline_preset_import()
+            _wait(win, allow_error=True)
             assert panel.conflict_banner.isVisible()
             assert win.values()[0] == saved_cfg and win._active_preset_id == "user:p13_custom"
 
@@ -498,6 +501,7 @@ def test_p13_3_presets_cli_parity_and_restart_persistence(tmp_path: Path, app: Q
         assert win._active_preset_id == "builtin:compat_default"
         monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a: (str(exported_path), ""))
         win._on_pipeline_preset_import()
+        _wait(win)
         assert win.values()[0].mask.mask_coverage == MaskCoverageMode.PLAIN_BUBBLE
         assert win.values()[0].align.top_sharpen == TopSharpenLevel.LIGHT
 
@@ -515,6 +519,7 @@ def test_p13_3_presets_cli_parity_and_restart_persistence(tmp_path: Path, app: Q
     reopened = Window(cfg_path, tmp_path)
     try:
         reopened.show()
+        _wait(reopened)
         assert reopened._active_preset_id == "user:p13_custom"
         restored = reopened.values()[0]
         assert replace(restored, unknown_fields={}, warnings=()) == replace(expected_cfg, unknown_fields={}, warnings=())
@@ -575,6 +580,8 @@ def test_p13_3_dry_run_updates_telemetry_without_side_effects(window: Window, ca
 
 
 def test_p13_3_ab_compare_shared_cache_readonly_overlay_and_adopt(tmp_path: Path, app: QApplication, monkeypatch, capsys):
+    # These two stage doubles and their call counters live in this interpreter.
+    monkeypatch.setenv("MANGA_UI_WORKER_MODE", "inproc")
     sample = build_synthetic_scenarios()["text_shift"]
     raw_dir, top_dir = tmp_path / "raw", tmp_path / "top"
     raw_dir.mkdir()

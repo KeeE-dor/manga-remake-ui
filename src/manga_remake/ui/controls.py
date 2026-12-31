@@ -5,20 +5,18 @@ from enum import Enum
 from typing import Callable
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QKeySequence, QPainter, QPen
+from PyQt6.QtGui import QKeySequence
 from PyQt6.QtWidgets import (
     QCheckBox,
     QBoxLayout,
     QSizePolicy,
     QComboBox,
-    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QKeySequenceEdit,
     QLabel,
     QPushButton,
     QScrollArea,
-    QSpinBox,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -26,9 +24,10 @@ from PyQt6.QtWidgets import (
 
 from ..domain import config as schema
 from ..storage.files import config_dict
+from .anim import AnimationDriver, TooltipController
 from .theme import DARK_PALETTE, MONO_FONT, Palette, get_palette
 from .status_bar import _ElidedLabel
-from .widgets import SettingCard, StatusPill, StepperControl, SubTabBar, ToggleSwitch
+from .widgets import AnimatedComboBox, SettingCard, StatusPill, StepperControl, SubTabBar, ToggleSwitch
 
 Translator = Callable[[str, str], str]
 
@@ -153,15 +152,8 @@ _ENUM_CN_LABELS: dict[tuple[type[Enum], Enum], str] = {
 }
 
 
-class ChoiceBox(QComboBox):
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(self.palette().buttonText().color(), 1.3))
-        x, y = self.width() - 16, self.height() // 2
-        painter.drawLine(x - 3, y - 1, x, y + 2)
-        painter.drawLine(x, y + 2, x + 3, y - 1)
+class ChoiceBox(AnimatedComboBox):
+    """Settings dropdown with animated 160 ms ease-out pull-out."""
 
 
 class ShortcutEdit(QKeySequenceEdit):
@@ -232,6 +224,7 @@ class Controls(QWidget):
     importRequested = pyqtSignal()
     saveRequested = pyqtSignal()
     themePreviewRequested = pyqtSignal(str, str)
+    reduceMotionChanged = pyqtSignal(bool)
     openLogsRequested = pyqtSignal()
     clearCacheRequested = pyqtSignal()
     pickOutputRequested = pyqtSignal()
@@ -256,6 +249,7 @@ class Controls(QWidget):
         self.fields: dict[tuple[str, str], QWidget] = {}
         self.desktop: dict[str, QWidget] = {}
         self._cards: list[SettingCard] = []
+        self._scroll_areas: list[QScrollArea] = []
         self._section_labels: list[QLabel] = []
         self._shortcut_pills: list[StatusPill] = []
         self._muted_labels: list[QLabel] = []
@@ -339,7 +333,20 @@ class Controls(QWidget):
         area.setWidgetResizable(True)
         area.setFrameShape(QFrame.Shape.NoFrame)
         area.setWidget(container)
+        self._scroll_areas.append(area)
         return area
+
+    def bind_animation(self, driver: AnimationDriver, tooltips: TooltipController) -> None:
+        self.tab_bar.bind_driver(driver)
+        for card_idx, card in enumerate(self._cards):
+            for row_idx, row in enumerate(card._rows):
+                if row._title.toolTip().strip():
+                    tooltips.register(row._title, f"setting_{card_idx}_{row_idx}")
+        for name, widget in (("logs_path", self.logs_path_label), ("output_dir", self.output_dir_label)):
+            tooltips.register(widget, f"setting_{name}")
+        for area in self._scroll_areas:
+            area.verticalScrollBar().valueChanged.connect(tooltips.cancel)
+            area.verticalScrollBar().valueChanged.connect(driver.close_active_dropdown)
 
     def _make_page_layout(self) -> tuple[QWidget, QVBoxLayout]:
         page = QWidget(self)
@@ -415,13 +422,17 @@ class Controls(QWidget):
             ],
             ui.get("color", "blue"),
         )
+        reduce_motion = ToggleSwitch(self._palette, self)
+        reduce_motion.setChecked(bool(ui.get("reduce_motion", False)))
         self.desktop["theme"] = theme_box
         self.desktop["auto_save"] = auto_save
         self.desktop["language"] = lang_box
         self.desktop["zoom"] = zoom_box
         self.desktop["color"] = color_box
+        self.desktop["reduce_motion"] = reduce_motion
         theme_box.currentIndexChanged.connect(self._emit_theme_preview)
         color_box.currentIndexChanged.connect(self._emit_theme_preview)
+        reduce_motion.toggled.connect(self.reduceMotionChanged.emit)
 
         self._add_group(
             layout,
@@ -432,6 +443,7 @@ class Controls(QWidget):
                 (tr("界面语言", "Language"), lang_box, tr("保存后重启生效", "Takes effect after restart")),
                 (tr("界面缩放", "Zoom"), zoom_box, tr("调整界面字体与控件缩放比例", "Scale UI typography and controls")),
                 (tr("强调色", "Accent color"), color_box, tr("切换主题主色与激活态高亮", "Switch primary accent and active highlights")),
+                (tr("减少动效", "Reduce motion"), reduce_motion, tr("关闭弹簧滑动、下拉展开与提示淡入动画，操作仍立即生效", "Disable spring slides, dropdown pull-outs, and tooltip fades while keeping immediate interaction")),
             ],
         )
 

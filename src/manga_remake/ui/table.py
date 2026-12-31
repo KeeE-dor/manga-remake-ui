@@ -8,13 +8,14 @@ from PyQt6.QtCore import (
     QAbstractTableModel,
     QModelIndex,
     QSortFilterProxyModel,
+    pyqtSignal,
     Qt,
-    QTimer,
 )
 from PyQt6.QtGui import QImage, QPixmap
 
 from .cache import Thumbnails
-from ..engines.match import load_rgb
+from .dispatch import Wakeup, scan_projects
+from .thumbnails import Requests, thumbnail_rgb
 from ..storage.files import log
 
 Role = Qt.ItemDataRole
@@ -41,9 +42,13 @@ def qimage(rgb):
 
 
 def thumb(page, size):
-    return qimage(load_rgb(page)).scaled(
+    rgb = thumbnail_rgb(page, size)
+    source = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888)
+    scaled = source.scaled(
         size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
     )
+    # Qt may return a shared image when no scaling was needed.
+    return scaled.copy() if scaled.size() == source.size() else scaled
 
 
 def _page_label(page):
@@ -89,6 +94,9 @@ def _anomaly_rank(pair, owner, row_idx):
 
 
 class Table(QAbstractTableModel):
+    thumbnailReady = pyqtSignal(object)
+    workers = 2
+
     def __init__(self, owner):
         super().__init__(owner)
         self.owner = owner
@@ -97,29 +105,42 @@ class Table(QAbstractTableModel):
         self.size = 280
         self.cache = OrderedDict()
         self.pending = {}
-        self.pool = ThreadPoolExecutor(2, "thumb")
-        self.clock = QTimer(self)
-        self.clock.timeout.connect(self.receive)
-        self.clock.start(70)
+        self.requests = Requests()
+        self.cache_bytes = 0
+        self.pool = ThreadPoolExecutor(self.workers, "thumb")
+        self.wakeup = Wakeup(self.receive)
+        self.closed = False
 
-    def reset_pages(self):
-        self.beginResetModel()
-        self.epoch += 1
-        for future in self.pending.values():
-            future.cancel()
+    def close(self):
+        self.closed = True
+        self.requests = Requests()
+        self.wakeup.close()
         self.pending.clear()
-        self.cache.clear()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+    def reset_pages(self, keep_cache=False):
+        self.beginResetModel()
+        self.requests = Requests()
+        if not keep_cache:
+            self.epoch += 1
+            for future in self.pending.values():
+                future.cancel()
+            self.pending.clear()
+            self.cache.clear()
+            self.cache_bytes = 0
         self.endResetModel()
 
-    def _notify_viewports(self):
-        self.owner.table.viewport().update()
-        self.owner.listing.viewport().update()
-        queue_view = getattr(self.owner, "editor_queue_view", None)
-        if queue_view is not None:
-            queue_view.viewport().update()
+    def _pump(self):
+        while not self.closed and len(self.pending) < self.workers:
+            request = self.requests.take()
+            if request is None:
+                break
+            key, page = request
+            future = self.pool.submit(self.disk.lookup, page, self.size, thumb)
+            self.pending[key] = future
+            future.add_done_callback(self.wakeup.post)
 
     def receive(self):
-        updated = False
         for key, task in list(self.pending.items()):
             if not task.done():
                 continue
@@ -127,15 +148,19 @@ class Table(QAbstractTableModel):
             if key[0] != self.epoch:
                 continue
             try:
-                self.cache[key] = QPixmap.fromImage(task.result())
+                pixmap = QPixmap.fromImage(task.result())
+                self.cache[key] = pixmap
+                self.cache_bytes += pixmap.width() * pixmap.height() * 4
             except Exception as exc:
                 log("warning", "thumbnail_failed", reason=type(exc).__name__)
                 self.cache[key] = None
-            if len(self.cache) > 256:
-                self.cache.popitem(last=False)
-            updated = True
-        if updated:
-            self._notify_viewports()
+            while len(self.cache) > 256 or self.cache_bytes > 64 << 20:
+                _, old = self.cache.popitem(last=False)
+                if old is not None:
+                    self.cache_bytes -= old.width() * old.height() * 4
+            self.requests.complete(key)
+            self.thumbnailReady.emit(key[1])
+        self._pump()
 
     def rowCount(self, parent=None):
         return len(self.owner.pairs.rows)
@@ -163,7 +188,7 @@ class Table(QAbstractTableModel):
             return row
         if role == ROLE_PIXMAP:
             page = pair.raw if col == 1 else (pair.top if col == 3 else None)
-            return self.thumbnail(page) if page else None
+            return self.cell_thumbnail(page, self.owner.table, index) if page else None
         if role == ROLE_SORT:
             return _table_sort(row, col, pair)
         if role == Role.DecorationRole:
@@ -180,11 +205,18 @@ class Table(QAbstractTableModel):
         if key in self.cache:
             self.cache.move_to_end(key)
             return self.cache[key]
-        if key not in self.pending:
-            if len(self.pending) >= 30:
-                self.pending.pop(next(iter(self.pending))).cancel()
-            self.pending[key] = self.pool.submit(self.disk.lookup, page, self.size, thumb)
+        if not self.closed and key not in self.pending:
+            self.requests.offer(key, page)
+            self._pump()
         return None
+
+    def cell_thumbnail(self, page, view, index):
+        pixmap = self.thumbnail(page)
+        if pixmap is None:
+            key = (self.epoch, page.page_id, page.content_fingerprint, self.size)
+            if key in self.pending or key in self.requests.waiting:
+                self.requests.watch(key, view, index)
+        return pixmap
 
 
 class MatchSortProxy(QSortFilterProxyModel):
@@ -293,7 +325,7 @@ class Candidates(QAbstractListModel):
             rating = "" if score is None else f"{score:.3f}   "
             return rating + page.relative_path + " · " + page.display_name
         if role in (Role.DecorationRole, ROLE_CAND_PIXMAP):
-            return self.owner.model.thumbnail(page)
+            return self.owner.model.cell_thumbnail(page, self.owner.listing, index)
         if role == Role.UserRole:
             return page.page_id
         if role == ROLE_CAND_SCORE:
@@ -313,45 +345,46 @@ class EditorQueueModel(QAbstractListModel):
         super().__init__(owner)
         self.owner = owner
         self._descending = False
-        self._order: list[int] = []
+        self._order = range(0)
         self._saved_ids: set = set()
-        self.refresh()
+        self.by_id = {}
 
     def _tr(self, cn: str, en: str) -> str:
         trx = getattr(self.owner, "trx", None)
         return trx(cn, en) if callable(trx) else cn
 
-    def _collect_saved_ids(self, rows) -> set:
-        saved = set(getattr(self.owner, "saved_pages", None) or ())
-        paths = getattr(self.owner, "paths", None)
-        out_text = paths[2].text().strip() if paths and len(paths) > 2 else ""
-        if not out_text:
-            prefs = getattr(self.owner, "prefs", None)
-            out_text = prefs.cfg.output.output_root if prefs is not None else ""
-        if not out_text:
-            return saved
-        proj_root = Path(out_text) / "remake" / "remake_projects"
-        if not proj_root.is_dir():
-            return saved
-        for pair in rows:
-            rel_dir = Path(pair.raw.relative_path).parent
-            if (proj_root / rel_dir / f"{pair.raw.display_name}.mrp").is_file():
-                saved.add(pair.raw.page_id)
-        return saved
-
     def refresh(self) -> None:
         self.beginResetModel()
-        pairs = getattr(self.owner, "pairs", None)
-        rows = pairs.rows if pairs is not None else []
-        self._order = list(range(len(rows)))
-        if self._descending:
-            self._order.reverse()
-        self._saved_ids = self._collect_saved_ids(rows)
+        pages = self.owner.pairs.pages
+        self.by_id = {page.page_id: i for i, page in enumerate(pages)}
+        self._set_order()
         self.endResetModel()
+        self.reindex()
+
+    def _set_order(self):
+        order = range(len(self.owner.pairs.pages))
+        self._order = order[::-1] if self._descending else order
+
+    def _install_saved(self, saved):
+        self._saved_ids = saved
+        if self._order:
+            self.dataChanged.emit(self.index(0), self.index(len(self._order) - 1), [ROLE_QUEUE_STATUS])
+
+    def reindex(self):
+        files = self.owner.files
+        files.cancel("project_index")
+        self._install_saved(set())
+        output = self.owner.paths[2].text().strip()
+        pages = tuple(self.owner.pairs.pages)
+        if output and pages:
+            root = Path(output)
+            files.submit("project_index", lambda stop: scan_projects(root, pages, stop), self._install_saved)
 
     def set_descending(self, desc: bool) -> None:
+        self.beginResetModel()
         self._descending = bool(desc)
-        self.refresh()
+        self._set_order()
+        self.endResetModel()
 
     def source_row(self, list_idx: int) -> int:
         if 0 <= list_idx < len(self._order):
@@ -379,7 +412,7 @@ class EditorQueueModel(QAbstractListModel):
         identity = getattr(self.owner, "identity", None)
         if identity == page_id or (doc is not None and doc.raw.page_id == page_id):
             return (self._tr("当前", "Current"), "accent")
-        if page_id in self._saved_ids:
+        if page_id in self._saved_ids or page_id in self.owner.saved_pages:
             return (self._tr("已保存", "Saved"), "high")
         if pair.decision.excluded:
             return (self._tr("已排除", "Excluded"), "low")
@@ -399,7 +432,7 @@ class EditorQueueModel(QAbstractListModel):
             return src_idx
         if role == ROLE_PIXMAP:
             model = getattr(self.owner, "model", None)
-            return model.thumbnail(pair.raw) if model is not None else None
+            return model.cell_thumbnail(pair.raw, self.owner.editor_queue_view, index) if model is not None else None
         if role == ROLE_QUEUE_STATUS:
             return self._queue_status(pair)
         if role == Role.DisplayRole:
