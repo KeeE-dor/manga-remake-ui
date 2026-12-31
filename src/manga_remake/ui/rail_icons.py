@@ -49,8 +49,8 @@ def draw_rail_item(p, rect, name, label, color, progress, phase=0.0):
     motion = math.sin(math.pi * phase) ** 2
     p.save()
     p.setRenderHint(p.RenderHint.Antialiasing)
-    p.translate(14, (rect.height() - 20) / 2)
-    p.scale(20 / 24, 20 / 24)
+    p.translate(10, (rect.height() - 18) / 2)
+    p.scale(18 / 24, 18 / 24)
     p.setPen(QPen(color, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     p.setBrush(Qt.BrushStyle.NoBrush)
     if name == 'menu':
@@ -78,6 +78,6 @@ def draw_rail_item(p, rect, name, label, color, progress, phase=0.0):
     if label and progress > 0:
         p.setOpacity(progress)
         p.setPen(color)
-        area = rect.adjusted(46, 0, -8, 0)
+        area = rect.adjusted(36, 0, -6, 0)
         text = p.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, max(0, area.width()))
         p.drawText(area, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)

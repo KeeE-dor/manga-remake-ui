@@ -45,8 +45,8 @@ class Folder(QLineEdit):
 
 
 class SidebarWidget(QFrame):
-    COLLAPSED = 64
-    EXPANDED = 176
+    COLLAPSED = 48
+    EXPANDED = 144
 
     tabSelected = pyqtSignal(int)
     pickFolderRequested = pyqtSignal(int)
@@ -75,7 +75,7 @@ class SidebarWidget(QFrame):
         self._slide.valueChanged.connect(self._resize_rail)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 12, 7, 12)
+        layout.setContentsMargins(5, 12, 5, 12)
         layout.setSpacing(8)
 
         self.menu_btn = NavButton(parent=self, glyph="menu", managed_indicator=True)
@@ -83,6 +83,9 @@ class SidebarWidget(QFrame):
         self.menu_btn.clicked.connect(self.toggle_rail)
         self._menu_hint()
         layout.addWidget(self.menu_btn)
+        self._menu_divider = QFrame(self)
+        self._menu_divider.setFixedHeight(1)
+        layout.addWidget(self._menu_divider)
 
         self.nav_buttons: list[NavButton] = []
         for idx, (cn, en, glyph) in enumerate(_NAV_ITEMS):
@@ -230,9 +233,8 @@ class SidebarWidget(QFrame):
             f"QFrame#sidebar {{ background-color: {palette.bg_chrome}; "
             f"border-right: 1px solid {palette.border}; }}"
         )
-        self._divider.setStyleSheet(
-            f"background-color: {palette.border}; border: none;"
-        )
+        for divider in (self._menu_divider, self._divider):
+            divider.setStyleSheet(f"background-color: {palette.border}; border: none;")
         for btn in (self.menu_btn, *self.nav_buttons):
             btn.apply_palette(palette)
         for card in self.folder_cards:

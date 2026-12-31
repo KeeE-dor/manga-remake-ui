@@ -196,6 +196,10 @@ def test_rail_toggle_reverse_and_pipeline(anim_window):
     rail = win.sidebar
     assert [b.glyph for b in rail.nav_buttons] == ['copy', 'square-pen', 'settings']
     assert [b.glyph for b in rail.folder_cards] == ['folder-down', 'folder-up', 'folder-output']
+    assert rail.width() == 144
+    divider = rail._menu_divider
+    assert divider.height() == 1 and divider.width() == rail.menu_btn.width()
+    assert rail.menu_btn.geometry().bottom() < divider.y() < rail.nav_buttons[0].y()
     rail.menu_btn.click()
     rail._slide.setCurrentTime(110)
     assert rail.COLLAPSED < rail.width() < rail.EXPANDED
@@ -213,7 +217,8 @@ def test_rail_toggle_reverse_and_pipeline(anim_window):
     win.anim_driver.set_reduce_motion(True)
     rail.menu_btn.click()
     QApplication.processEvents()
-    assert rail.width() == rail.COLLAPSED
+    assert rail.width() == 48
+    assert divider.width() == rail.menu_btn.width() == 38
     assert all(b.reveal == 0 and b.toolTip() for b in rail.nav_buttons + rail.folder_cards)
     picked = []
     rail.pickFolderRequested.disconnect(win.pick_folder_index)
