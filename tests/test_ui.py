@@ -555,13 +555,15 @@ def test_editor_dual_canvas_overlay_hardness_and_queue(window):
     window.saves.poll(window.say)
 
 
-def test_settings_four_tabs_and_controls_roundtrip(window):
+def test_settings_five_tabs_and_controls_roundtrip(window):
     window.stack.setCurrentIndex(2)
-    assert window.controls.stack.count() == 4
-    for idx in range(4):
+    assert window.controls.stack.count() == 5
+    for idx in range(5):
         window.controls.tab_bar._tabs[idx].click()
         assert window.controls.tab_bar.current_index() == idx
         assert window.controls.stack.currentIndex() == idx
+    assert window.controls.stack.currentWidget() is window.pipeline_panel
+    assert window.pipeline_panel.isVisibleTo(window.controls)
 
     tiled = window.controls.fields["mask", "tiled_inference"]
     before_tiled = tiled.isChecked()

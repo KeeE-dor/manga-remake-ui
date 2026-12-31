@@ -173,12 +173,69 @@ def test_window_hide_and_close_halt_animations(anim_window):
     assert win.isVisible()
 
 
+def test_rail_icon_gestures(anim_window):
+    rail = anim_window.sidebar
+    for item in (*rail.nav_buttons, *rail.folder_cards):
+        _send_enter(item)
+        anim = item._gesture
+        anim.setCurrentTime(0)
+        resting = item.grab().toImage()
+        anim.setCurrentTime(anim.duration() // 3)
+        assert item.grab().toImage() != resting, item.glyph
+        _send_leave(item)
+        assert anim.phase() == 0
+    anim_window.anim_driver.set_reduce_motion(True)
+    for item in (*rail.nav_buttons, *rail.folder_cards):
+        _send_enter(item)
+        assert item._gesture.state() == item._gesture.State.Stopped
+        _send_leave(item)
+
+
+def test_rail_toggle_reverse_and_pipeline(anim_window):
+    win = anim_window
+    rail = win.sidebar
+    assert [b.glyph for b in rail.nav_buttons] == ['copy', 'square-pen', 'settings']
+    assert [b.glyph for b in rail.folder_cards] == ['folder-down', 'folder-up', 'folder-output']
+    rail.menu_btn.click()
+    rail._slide.setCurrentTime(110)
+    assert rail.COLLAPSED < rail.width() < rail.EXPANDED
+    mid = rail.width()
+    rail.menu_btn.click()
+    assert rail.width() == mid
+    rail._slide.setCurrentTime(rail._slide.duration())
+    assert rail.width() == rail.EXPANDED
+    rail.menu_btn.click()
+    rail._slide.setCurrentTime(0)
+    assert rail.width() == rail.COLLAPSED
+    rail.menu_btn.click()
+    rail._slide.setCurrentTime(rail._slide.duration())
+    assert rail.width() == rail.EXPANDED
+    win.anim_driver.set_reduce_motion(True)
+    rail.menu_btn.click()
+    QApplication.processEvents()
+    assert rail.width() == rail.COLLAPSED
+    assert all(b.reveal == 0 and b.toolTip() for b in rail.nav_buttons + rail.folder_cards)
+    picked = []
+    rail.pickFolderRequested.disconnect(win.pick_folder_index)
+    rail.pickFolderRequested.connect(picked.append)
+    for card in rail.folder_cards:
+        QTest.mouseClick(card, Qt.MouseButton.LeftButton)
+    assert picked == [0, 1, 2]
+    win.open_pipeline_diagnostics()
+    assert rail.nav_buttons[2].isChecked() and win.pipeline_panel.isVisible()
+    assert win.pipeline_panel.inspector_tabs.current_index() == 2
+    win.configure(win.prefs.cfg, win.prefs.ui)
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    win.open_pipeline()
+    assert win.pipeline_panel.isVisible()
+
+
 def test_sidebar_and_settings_tabs_rapid_reverse_20_times(anim_window):
     win = anim_window
     clock = FakeClock(50.0)
     _install_fake_clock(win, clock)
 
-    sidebar_seq = [3, 0, 1, 2, 0, 3, 1, 0, 2, 1, 0, 3, 1, 2, 0, 1, 3, 0, 1, 2]
+    sidebar_seq = [2, 0, 1, 2, 0, 2, 1, 0, 2, 1, 0, 2, 1, 2, 0, 1, 2, 0, 1, 2]
     assert len(sidebar_seq) == 20
     saw_midflight = False
     for idx in sidebar_seq:

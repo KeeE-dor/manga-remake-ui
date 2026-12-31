@@ -1,12 +1,12 @@
-"""Fixed 176px navigation sidebar with drag-and-drop folder cards."""
+"""Collapsible navigation rail with drag-and-drop folder cards."""
 from __future__ import annotations
 
 import math
 from typing import Callable
 
-from PyQt6.QtCore import QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QAbstractAnimation, QEasingCurve, QRectF, Qt, QVariantAnimation, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter
-from PyQt6.QtWidgets import QFrame, QLineEdit, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QFrame, QLineEdit, QVBoxLayout, QWidget
 
 from .anim import AnimationDriver
 from .theme import DARK_PALETTE, Palette
@@ -15,16 +15,15 @@ from .widgets import FolderCard, NavButton
 Translator = Callable[[str, str], str]
 
 _NAV_ITEMS = (
-    ("重嵌", "Remake"),
-    ("编辑", "Editor"),
-    ("设置", "Settings"),
-    ("流水线", "Pipeline"),
+    ("重嵌", "Remake", "copy"),
+    ("编辑", "Editor", "square-pen"),
+    ("设置", "Settings", "settings"),
 )
 
 _FOLDER_SPECS = (
-    (("底图", "Base"), ("选底图", "Select Base")),
-    (("汉化", "Trans"), ("选汉化", "Select Trans")),
-    (("输出", "Output"), ("选输出", "Select Output")),
+    ("底图", "Base", "folder-down"),
+    ("顶图", "Top", "folder-up"),
+    ("输出", "Output", "folder-output"),
 )
 
 
@@ -46,10 +45,10 @@ class Folder(QLineEdit):
 
 
 class SidebarWidget(QFrame):
-    """176px fixed navigation rail with bottom MRP trigger and folder cards."""
+    COLLAPSED = 64
+    EXPANDED = 176
 
     tabSelected = pyqtSignal(int)
-    openMrpRequested = pyqtSignal()
     pickFolderRequested = pyqtSignal(int)
 
     def __init__(
@@ -66,26 +65,34 @@ class SidebarWidget(QFrame):
         self._anim_pos = 0.0
 
         self.setObjectName("sidebar")
-        self.setFixedWidth(176)
+        self.setFixedWidth(self.EXPANDED)
+        self.expanded = True
+        self._slide = QVariantAnimation(self)
+        self._slide.setDuration(220)
+        self._slide.setStartValue(self.COLLAPSED)
+        self._slide.setEndValue(self.EXPANDED)
+        self._slide.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._slide.valueChanged.connect(self._resize_rail)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 16, 12, 16)
+        layout.setContentsMargins(8, 12, 7, 12)
         layout.setSpacing(8)
 
+        self.menu_btn = NavButton(parent=self, glyph="menu", managed_indicator=True)
+        self.menu_btn.setCheckable(False)
+        self.menu_btn.clicked.connect(self.toggle_rail)
+        self._menu_hint()
+        layout.addWidget(self.menu_btn)
+
         self.nav_buttons: list[NavButton] = []
-        for idx, (cn, en) in enumerate(_NAV_ITEMS):
-            btn = NavButton(self._tr(cn, en), self._palette, self, managed_indicator=True)
+        for idx, (cn, en, glyph) in enumerate(_NAV_ITEMS):
+            btn = NavButton(self._tr(cn, en), self._palette, self, glyph=glyph, managed_indicator=True)
+            btn.setToolTip(btn.text())
             btn.clicked.connect(lambda _checked=False, i=idx: self._on_nav_clicked(i))
             layout.addWidget(btn)
             self.nav_buttons.append(btn)
 
         layout.addStretch(1)
-
-        self.open_mrp_btn = QPushButton(self._tr("打开 MRP", "Open MRP"), self)
-        self.open_mrp_btn.setProperty("variant", "ghost")
-        self.open_mrp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.open_mrp_btn.clicked.connect(self.openMrpRequested.emit)
-        layout.addWidget(self.open_mrp_btn)
 
         self._divider = QFrame(self)
         self._divider.setFixedHeight(1)
@@ -93,10 +100,10 @@ class SidebarWidget(QFrame):
 
         self.paths: list[Folder] = []
         self.folder_cards: list[FolderCard] = []
-        for idx in range(len(_FOLDER_SPECS)):
+        for idx, (_, _, glyph) in enumerate(_FOLDER_SPECS):
             edit = Folder(self)
             edit.hide()
-            card = FolderCard(self._palette, self)
+            card = FolderCard(self._palette, self, glyph=glyph)
             card.clicked.connect(lambda i=idx: self.pickFolderRequested.emit(i))
             card.folderDropped.connect(edit.folderDropped)
             edit.textChanged.connect(lambda _text, i=idx: self._sync_card(i))
@@ -108,19 +115,38 @@ class SidebarWidget(QFrame):
         self.set_current_tab(0)
         self.apply_palette(self._palette)
 
+    def _menu_hint(self):
+        hint = self._tr("收起侧栏", "Collapse sidebar") if self.expanded else self._tr("展开侧栏", "Expand sidebar")
+        self.menu_btn.setAccessibleName(hint)
+        self.menu_btn.setToolTip(hint)
+
+    def toggle_rail(self):
+        self.expanded = not self.expanded
+        self._menu_hint()
+        if self._driver and self._driver.anim.reduce_motion:
+            self._slide.stop()
+            self._resize_rail(self.EXPANDED if self.expanded else self.COLLAPSED)
+            return
+        direction = QAbstractAnimation.Direction
+        self._slide.setDirection(direction.Forward if self.expanded else direction.Backward)
+        if self._slide.state() == QAbstractAnimation.State.Stopped:
+            self._slide.start()
+
+    def _resize_rail(self, width):
+        self.setFixedWidth(width)
+        progress = (width - self.COLLAPSED) / (self.EXPANDED - self.COLLAPSED)
+        for item in (self.menu_btn, *self.nav_buttons, *self.folder_cards):
+            item.reveal = progress
+            item.update()
+
     def _on_nav_clicked(self, idx: int) -> None:
         self.set_current_tab(idx)
         self.tabSelected.emit(idx)
 
     def _sync_card(self, idx: int) -> None:
-        (prefix_cn, prefix_en), (empty_cn, empty_en) = _FOLDER_SPECS[idx]
+        cn, en, _ = _FOLDER_SPECS[idx]
         card = self.folder_cards[idx]
-        card.set_path(
-            self._tr(prefix_cn, prefix_en),
-            self.paths[idx].text(),
-            self._tr(empty_cn, empty_en),
-        )
-        card.apply_palette(self._palette)
+        card.set_path(self._tr(cn, en), self.paths[idx].text())
 
     def bind_driver(self, driver: AnimationDriver | None) -> None:
         if self._driver is driver:
@@ -196,7 +222,7 @@ class SidebarWidget(QFrame):
         painter.drawRoundedRect(pill, 8.0, 8.0)
         bar_y = pill.y() + (pill.height() - 16.0) / 2.0
         painter.setBrush(QColor(self._palette.accent))
-        painter.drawRoundedRect(QRectF(pill.x() + 8.0, bar_y, 3.0, 16.0), 2.0, 2.0)
+        painter.drawRoundedRect(QRectF(pill.x() + 4.0, bar_y, 3.0, 16.0), 2.0, 2.0)
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
@@ -207,15 +233,16 @@ class SidebarWidget(QFrame):
         self._divider.setStyleSheet(
             f"background-color: {palette.border}; border: none;"
         )
-        for btn in self.nav_buttons:
+        for btn in (self.menu_btn, *self.nav_buttons):
             btn.apply_palette(palette)
         for card in self.folder_cards:
             card.apply_palette(palette)
 
     def retranslate(self, tr: Translator) -> None:
         self._tr = tr
-        for btn, (cn, en) in zip(self.nav_buttons, _NAV_ITEMS):
+        for btn, (cn, en, _) in zip(self.nav_buttons, _NAV_ITEMS):
             btn.setText(tr(cn, en))
-        self.open_mrp_btn.setText(tr("打开 MRP", "Open MRP"))
+            btn.setToolTip(btn.text())
+        self._menu_hint()
         for idx in range(len(self.folder_cards)):
             self._sync_card(idx)

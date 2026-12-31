@@ -15,7 +15,7 @@ from PyQt6.QtCore import (
     QVariantAnimation,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
@@ -40,6 +40,7 @@ from .anim import (
     clamp_popup_rect,
     driver_for,
 )
+from .rail_icons import draw_rail_item
 from .theme import DARK_PALETTE, MONO_FONT, Palette
 
 
@@ -411,52 +412,75 @@ class StatusPill(QLabel):
         self.set_tone(self._tone, palette)
 
 
+class _RailHover(QVariantAnimation):
+    """Play one gesture per pointer entry, returning to the resting glyph."""
+
+    def __init__(self, widget):
+        super().__init__(widget)
+        self.setDuration(420)
+        self.setStartValue(0.0)
+        self.setEndValue(1.0)
+        self.valueChanged.connect(lambda _: widget.update())
+        widget.installEventFilter(self)
+
+    def eventFilter(self, widget, event):
+        if event.type() == QEvent.Type.Enter and widget.isEnabled():
+            driver = driver_for(widget)
+            if not (driver and driver.anim.reduce_motion):
+                self.stop()
+                self.start()
+        elif event.type() in (QEvent.Type.Leave, QEvent.Type.Hide):
+            self.stop()
+            widget.update()
+        return False
+
+    def phase(self):
+        return self.currentValue() if self.state() == self.State.Running else 0.0
+
+
 class FolderCard(QFrame):
     """Sidebar footer directory card with click-to-pick and drag-drop folder support."""
 
     clicked = pyqtSignal()
     folderDropped = pyqtSignal(str)
 
-    def __init__(self, palette: Palette | None = None, parent: QWidget | None = None):
+    def __init__(self, palette: Palette | None = None, parent: QWidget | None = None, *, glyph: str):
         super().__init__(parent)
         self._palette = palette or DARK_PALETTE
         self._prefix = ""
         self._path = ""
-        self._empty_label = ""
+        self.glyph = glyph
+        self.reveal = 1.0
+        self._gesture = _RailHover(self)
         self._drag_active = False
         self.setObjectName("folderCard")
         self.setAcceptDrops(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        self._label = QLabel()
-        self._label.setMinimumWidth(0)
-        layout.addWidget(self._label)
+        self.setFixedHeight(40)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.apply_palette(self._palette)
 
-    def set_path(self, prefix: str, path: str, empty_label: str) -> None:
+    def set_path(self, prefix: str, path: str) -> None:
         self._prefix = prefix
         self._path = path.strip()
-        self._empty_label = empty_label
-        self.setToolTip(self._path)
-        self._refresh_text()
+        self.setAccessibleName(prefix)
+        self.setToolTip(f"{prefix}: {self._path}" if self._path else prefix)
+        self.update()
 
-    def _raw_text(self) -> str:
-        if not self._path:
-            return self._empty_label
-        name = Path(self._path).name or self._path
-        return f"{self._prefix}: {name}" if self._prefix else name
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        fg = self._palette.text_main if self._path or self.underMouse() else self._palette.text_muted
+        label = self._prefix
+        if self._path:
+            label += ': ' + (Path(self._path).name or self._path)
+        draw_rail_item(painter, self.rect(), self.glyph, label, QColor(fg), self.reveal, self._gesture.phase())
 
-    def _refresh_text(self) -> None:
-        avail = max(40, self._label.width() or self.width() - 16)
-        elided = QFontMetrics(self._label.font()).elidedText(
-            self._raw_text(), Qt.TextElideMode.ElideRight, avail
-        )
-        self._label.setText(elided)
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        self._refresh_text()
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.clicked.emit()
+            return
+        super().keyPressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
@@ -490,10 +514,9 @@ class FolderCard(QFrame):
         self.setStyleSheet(
             f"QFrame#folderCard {{ background-color: {palette.bg_hover}; "
             f"border: 1px solid {border}; border-radius: 8px; }}"
-            f"QFrame#folderCard:hover {{ border: 1px solid {palette.border}; }}"
+            f"QFrame#folderCard:hover {{ border: 1px solid {palette.accent if self._drag_active else palette.border}; }}"
+            f"QFrame#folderCard:focus {{ border: 1px solid {palette.accent}; }}"
         )
-        fg = palette.text_main if self._path else palette.text_muted
-        self._label.setStyleSheet(f"color: {fg}; background: transparent;")
 
 
 class NavButton(QPushButton):
@@ -506,8 +529,13 @@ class NavButton(QPushButton):
         parent: QWidget | None = None,
         *,
         managed_indicator: bool = False,
+        glyph: str,
     ):
         super().__init__(text, parent)
+        self.glyph = glyph
+        self._gesture = None if glyph == 'menu' else _RailHover(self)
+        self.reveal = 1.0
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._palette = palette or DARK_PALETTE
         self._hovered = False
         self._managed_indicator = bool(managed_indicator)
@@ -557,10 +585,9 @@ class NavButton(QPushButton):
         font = QFont(self.font())
         font.setWeight(QFont.Weight.DemiBold if checked else QFont.Weight.Normal)
         painter.setFont(font)
-        fg = p.accent_text_fg if checked else (p.text_main if self._hovered else p.text_muted)
-        painter.setPen(QColor(fg))
-        text_rect = self.rect().adjusted(16, 0, -12, 0)
-        painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
+        fg = p.accent_text_fg if checked else (p.text_main if self._hovered or self.hasFocus() else p.text_muted)
+        phase = self._gesture.phase() if self._gesture else 0.0
+        draw_rail_item(painter, self.rect(), self.glyph, self.text(), QColor(fg), self.reveal, phase)
 
 
 class SettingRow(QWidget):

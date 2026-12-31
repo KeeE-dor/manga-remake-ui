@@ -56,7 +56,7 @@ def test_worker_plugin_and_canvas_ab(tmp_path, app, monkeypatch):
             assert win._last_page_outcome.page_id == pid
             assert win._page_reports[pid] and win._page_diagnostics[pid]
             assert not win.canvas.doc.mask.any()
-            win.stack.setCurrentIndex(3)
+            win.open_pipeline()
             win.pipeline_ab_compare(None, bind(cfg, extensions), "canvas", "plugin")
             _wait(win, timeout=30)
             # Manual blank projects intentionally bypass mask.modify. Use an RGB

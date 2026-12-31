@@ -722,9 +722,13 @@ class Editor:
         doc = self.canvas.doc
         if not doc:
             return False
-        name = QFileDialog.getSaveFileName(self, "New MRP", doc.raw.display_name + ".mrp", "MRP (*.mrp)")[0]
+        initial = self.path_cache.dialog_file_target(
+            self.path_cache.mrp_start_dir(self.paths[2].text().strip()), doc.raw.display_name + ".mrp"
+        )
+        name = QFileDialog.getSaveFileName(self, "New MRP", initial, "MRP (*.mrp)")[0]
         if not name:
             return False
+        self.path_cache.remember_file("last_mrp_dir", name)
         target = Path(name).with_suffix(".mrp")
         # The save worker checks for conflicts atomically after writing recovery.
         self.saves.submit(doc, target)
@@ -767,8 +771,12 @@ class Editor:
         if chosen is retry:
             self.saves.retry()
         elif chosen is save:
-            name = QFileDialog.getSaveFileName(self, "MRP", item.raw.display_name + ".mrp", "MRP (*.mrp)")[0]
+            initial = self.path_cache.dialog_file_target(
+                self.path_cache.mrp_start_dir(self.paths[2].text().strip()), item.raw.display_name + ".mrp"
+            )
+            name = QFileDialog.getSaveFileName(self, "MRP", initial, "MRP (*.mrp)")[0]
             if name:
+                self.path_cache.remember_file("last_mrp_dir", name)
                 try:
                     self.saves.redirect(key, Path(name).with_suffix(".mrp"))
                 except OSError as exc:

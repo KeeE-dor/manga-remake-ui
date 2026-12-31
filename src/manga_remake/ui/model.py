@@ -1,13 +1,15 @@
 """Stable selection, manual decisions and asynchronous work, independent of Qt."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 from time import monotonic
+from uuid import uuid4
 
 from ..application.workflow import Pair, Workspace
 from ..engines.match.manual import ManualPairs
 from ..pipeline import CancelToken
-from ..storage.files import config_dict, settings, digest, atomic, json_bytes
+from ..storage.files import config_dict, settings, digest, atomic, json_bytes, log
 from .worker_proc import RemoteWorkspace
 
 
@@ -100,6 +102,143 @@ class Preferences:
         atomic(self.path, encoded, self.previous)
         self.previous = hashlib.sha256(encoded).hexdigest()
         self.cfg, self.ui, self.original = cfg, ui, data
+
+
+def existing_dir(value: str | None) -> str:
+    """Walk value up through its parents until an existing directory is found."""
+    text = (value or "").strip()
+    if not text:
+        return ""
+    try:
+        current = Path(text)
+        for candidate in (current, *current.parents):
+            if candidate.is_dir():
+                return str(candidate)
+    except OSError:
+        return ""
+    return ""
+
+
+class PathCache:
+    """Persistent cache for last-opened folder slots and file dialog directories."""
+
+    FOLDER_SLOTS = ("raw_dir", "candidate_dir", "output_root")
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.data: dict[str, str] = self._load()
+
+    def _load(self) -> dict[str, str]:
+        if not self.path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            log("warning", "path_cache_corrupt", path=str(self.path), reason=type(exc).__name__)
+            return {}
+        if not isinstance(raw, dict):
+            log("warning", "path_cache_corrupt", path=str(self.path), reason=type(raw).__name__)
+            return {}
+        return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+    def get(self, key: str) -> str:
+        return self.data.get(key, "")
+
+    def _persist(self) -> None:
+        tmp: Path | None = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{uuid4().hex}.tmp")
+            tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
+            tmp = None
+        except OSError as exc:
+            log("warning", "path_cache_persist_failed", path=str(self.path), reason=type(exc).__name__)
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def remember_folder(self, slot: str, folder: str) -> None:
+        folder = folder.strip()
+        if not folder:
+            return
+        p = Path(folder)
+        parent = p.parent if p.parent != p else p
+        self.data[slot] = folder
+        self.data["last_dir"] = str(parent)
+        self._persist()
+
+    def remember_folders(self, values: dict[str, str]) -> None:
+        changed = False
+        last_folder = ""
+        for slot, raw_val in values.items():
+            folder = raw_val.strip()
+            if not folder:
+                continue
+            if self.data.get(slot) != folder:
+                self.data[slot] = folder
+                changed = True
+            last_folder = folder
+        if last_folder:
+            p = Path(last_folder)
+            parent = str(p.parent if p.parent != p else p)
+            if self.data.get("last_dir") != parent:
+                self.data["last_dir"] = parent
+                changed = True
+        if changed:
+            self._persist()
+
+    def remember_file(self, key: str, file_path: str) -> None:
+        file_path = file_path.strip()
+        if not file_path:
+            return
+        self.data[key] = str(Path(file_path).parent)
+        self._persist()
+
+    def folder_start_dir(self, slot: str, current: str = "", siblings: tuple[str, ...] = ()) -> str:
+        for candidate in (current, self.data.get(slot)):
+            found = existing_dir(candidate)
+            if found:
+                return found
+        for sib in siblings:
+            cleaned = sib.strip()
+            if not cleaned:
+                continue
+            found = existing_dir(str(Path(cleaned).parent))
+            if found:
+                return found
+        return existing_dir(self.data.get("last_dir"))
+
+    def mrp_start_dir(self, output_root: str = "") -> str:
+        found = existing_dir(self.data.get("last_mrp_dir"))
+        if found:
+            return found
+        root = output_root.strip()
+        if root:
+            projects_dir = Path(root) / "remake" / "remake_projects"
+            try:
+                if projects_dir.is_dir():
+                    return str(projects_dir)
+            except OSError:
+                pass
+            found = existing_dir(root)
+            if found:
+                return found
+        return existing_dir(self.data.get("last_dir"))
+
+    def file_start_dir(self, output_root: str = "") -> str:
+        for candidate in (self.data.get("last_file_dir"), output_root, self.data.get("last_dir")):
+            found = existing_dir(candidate)
+            if found:
+                return found
+        return ""
+
+    @staticmethod
+    def dialog_file_target(base_dir: str, filename: str) -> str:
+        return str(Path(base_dir) / filename) if base_dir else filename
 
 
 _PREVIEW_TASKS = frozenset({"preview", "dry_run", "ab_compare"})

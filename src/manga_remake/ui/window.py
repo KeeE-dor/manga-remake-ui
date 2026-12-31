@@ -51,7 +51,7 @@ from .anim import AnimationDriver, TooltipController
 from .controls import Controls, EDITOR_KEYS, read
 from .dispatch import FileJobs, Wakeup
 from .editor import Editor, read_document
-from .model import Pairs, Preferences, Tasks, _PREVIEW_TASKS
+from .model import Pairs, PathCache, Preferences, Tasks, _PREVIEW_TASKS
 from .pipeline_panel import PipelinePanel
 from .pages import PageStore, ReadyPage, read_existing_project, read_saved
 from .remake_view import RemakeView
@@ -117,6 +117,7 @@ class Window(Editor, QMainWindow):
     def __init__(self, path, models=None, *, extensions=()):
         super().__init__()
         self.prefs = Preferences(path)
+        self.path_cache = PathCache(self.prefs.path.parent / "last_paths.json")
         self._missing_plugin = None
         try:
             compile_plan(self.prefs.cfg)
@@ -215,6 +216,8 @@ class Window(Editor, QMainWindow):
             log("info", "folder_drop_checked", field=index, valid=valid)
             if valid:
                 self.paths[index].setText(path)
+                if 0 <= index < len(PathCache.FOLDER_SLOTS):
+                    self.path_cache.remember_folder(PathCache.FOLDER_SLOTS[index], str(path))
             else:
                 self.say(self.trx("请选择有效目录", "Select a valid folder"))
 
@@ -224,7 +227,7 @@ class Window(Editor, QMainWindow):
         self._app_shortcuts = []
         for key, func in (("preview", self._preview_shortcut), ("export", self.export), ("match", self.match)):
             shortcut = QShortcut(QKeySequence(read(self.controls.desktop[key])), self)
-            shortcut.activated.connect(lambda f=func: f() if self.stack.currentIndex() not in (2, 3) else None)
+            shortcut.activated.connect(lambda f=func: f() if self.stack.currentIndex() != 2 else None)
             self._app_shortcuts.append(shortcut)
 
     def _preview_shortcut(self):
@@ -239,6 +242,9 @@ class Window(Editor, QMainWindow):
         for key, *_ in EDITOR_KEYS:
             self._ed_shortcuts[key].setKey(QKeySequence(self.prefs.ui[key]))
         log("info", "desktop_settings_saved", theme=self._theme_mode, zoom=self.zoom)
+        self.path_cache.remember_folders(
+            dict(zip(PathCache.FOLDER_SLOTS, (p.text().strip() for p in self.paths)))
+        )
         self.canvas.preview_on_space = self._app_shortcuts[0].key() == QKeySequence("Space")
         self.controls.show_error("")
         self.sync_pipeline_panel()
@@ -296,6 +302,8 @@ class Window(Editor, QMainWindow):
         body.setSpacing(0)
         self.sidebar = SidebarWidget(self.trx, self.palette, wrap)
         self.sidebar.bind_driver(self.anim_driver)
+        for button in (self.sidebar.menu_btn, *self.sidebar.nav_buttons):
+            self.tooltips.register(button)
         for idx, card in enumerate(self.sidebar.folder_cards):
             self.tooltips.register(card, f"sidebar_folder_{idx}")
         body.addWidget(self.sidebar)
@@ -307,14 +315,18 @@ class Window(Editor, QMainWindow):
 
         self.sidebar.tabSelected.connect(self.stack.setCurrentIndex)
         self.stack.currentChanged.connect(self._on_tab_changed)
-        self.sidebar.openMrpRequested.connect(self.open_file)
         self.sidebar.pickFolderRequested.connect(self.pick_folder_index)
 
         self.paths = self.sidebar.paths
         cfg = self.prefs.cfg
         initial_paths = (cfg.matching.raw_dir, cfg.matching.candidate_dir, cfg.output.output_root)
-        for field, value in zip(self.paths, initial_paths):
-            field.setText(value or "")
+        for field, slot, cfg_val in zip(self.paths, PathCache.FOLDER_SLOTS, initial_paths):
+            cached = self.path_cache.get(slot)
+            try:
+                use_cached = bool(cached) and Path(cached).is_dir()
+            except OSError:
+                use_cached = False
+            field.setText(cached if use_cached else (cfg_val or ""))
 
         self.info = self.status_bar.info
         self.stop = self.status_bar.stop
@@ -327,7 +339,7 @@ class Window(Editor, QMainWindow):
         self.sidebar.set_current_tab(idx)
         self.tooltips.cancel()
         for shortcut in getattr(self, "_app_shortcuts", ()):
-            shortcut.setEnabled(idx not in (2, 3))
+            shortcut.setEnabled(idx != 2)
         if idx != 0 and hasattr(self, "candidate"):
             self.candidate.hide()
         if idx == 1:
@@ -340,7 +352,14 @@ class Window(Editor, QMainWindow):
                 self._auto_open_editor_during_batch()
             if hasattr(self, "sync_editor_chrome"):
                 self.sync_editor_chrome()
-        if idx == 3 and hasattr(self, "pipeline_panel"):
+        self._refresh_visible_pipeline()
+
+    def _pipeline_visible(self):
+        return (self.stack.currentIndex() == 2 and hasattr(self, 'pipeline_panel')
+                and self.controls.stack.currentWidget() is self.pipeline_panel)
+
+    def _refresh_visible_pipeline(self):
+        if self._pipeline_visible():
             self.sync_pipeline_panel()
             self._refresh_presets()
 
@@ -524,7 +543,7 @@ class Window(Editor, QMainWindow):
             self.pipeline_panel.clear_ab_result()
         if self.identity and (index < 0 or cur_pid != self.identity):
             self.clear_preview()
-        if self.stack.currentIndex() == 3 and hasattr(self, "pipeline_panel"):
+        if self._pipeline_visible():
             self.sync_pipeline_panel()
 
     def configure(self, cfg, ui):
@@ -542,6 +561,8 @@ class Window(Editor, QMainWindow):
             self.stack.removeWidget(old)
             old.deleteLater()
         self.stack.insertWidget(2, self.controls)
+        if hasattr(self, 'pipeline_panel'):
+            self._attach_pipeline_tab()
 
         self.split = self.controls.split_switch
         self.split.toggled.connect(self.invalidate)
@@ -613,9 +634,22 @@ class Window(Editor, QMainWindow):
         dialog.exec()
 
     def pick(self, field):
-        path = QFileDialog.getExistingDirectory(self)
+        if field in self.paths:
+            idx = self.paths.index(field)
+            slot = PathCache.FOLDER_SLOTS[idx]
+            siblings = tuple(
+                other.text().strip()
+                for i, other in enumerate(self.paths)
+                if i != idx and other.text().strip()
+            )
+        else:
+            slot = "last_dir"
+            siblings = ()
+        start_dir = self.path_cache.folder_start_dir(slot, field.text().strip(), siblings)
+        path = QFileDialog.getExistingDirectory(self, "", start_dir)
         if path:
             field.setText(path)
+            self.path_cache.remember_folder(slot, path)
 
     def pick_folder_index(self, idx: int):
         if 0 <= idx < len(self.paths):
@@ -986,8 +1020,10 @@ class Window(Editor, QMainWindow):
         )
 
     def import_file(self):
-        path = QFileDialog.getOpenFileName(self, "Settings", "", "JSON (*.json)")[0]
+        start = self.path_cache.file_start_dir(self.paths[2].text().strip())
+        path = QFileDialog.getOpenFileName(self, "Settings", start, "JSON (*.json)")[0]
         if path:
+            self.path_cache.remember_file("last_file_dir", path)
             def load_copy(work, token, notify, ui, paths):
                 return settings(Path(path), base=work.runner.config, desktop=ui)
             self.submit("import", load_copy, self.imported)
@@ -1045,8 +1081,12 @@ class Window(Editor, QMainWindow):
     def save_plan(self):
         if not self.pairs.rows:
             return
-        path = QFileDialog.getSaveFileName(self, "Match plan", "match_state.json", "JSON (*.json)")[0]
+        target = self.path_cache.dialog_file_target(
+            self.path_cache.file_start_dir(self.paths[2].text().strip()), "match_state.json"
+        )
+        path = QFileDialog.getSaveFileName(self, "Match plan", target, "JSON (*.json)")[0]
         if path:
+            self.path_cache.remember_file("last_file_dir", path)
             pairs = tuple(self.pairs.rows)
             self.submit(
                 "plan",
@@ -1283,7 +1323,7 @@ class Window(Editor, QMainWindow):
             image = self.canvas.composite_image(), page.state, page.devices
             self._prefetch_neighbor(cfg)
         self.display(image)
-        if self.stack.currentIndex() == 3:
+        if self._pipeline_visible():
             self.sync_pipeline_panel()
 
     def _prefetch_neighbor(self, cfg):
@@ -1323,8 +1363,10 @@ class Window(Editor, QMainWindow):
         QTimer.singleShot(0, self.draw)
 
     def open_file(self):
-        path = QFileDialog.getOpenFileName(self, "MRP", "", "MRP (*.mrp)")[0]
+        start = self.path_cache.mrp_start_dir(self.paths[2].text().strip())
+        path = QFileDialog.getOpenFileName(self, "MRP", start, "MRP (*.mrp)")[0]
         if path:
+            self.path_cache.remember_file("last_mrp_dir", path)
             self.reopen(Path(path))
 
     def reopen(self, path):
@@ -1662,9 +1704,18 @@ class Window(Editor, QMainWindow):
         panel.adoptConfigRequested.connect(self._on_pipeline_adopt_config)
         panel.openPairingRequested.connect(self._on_pipeline_open_pairing)
         panel.openEditorRequested.connect(self._on_pipeline_open_editor)
-        self.stack.addWidget(panel)
+        self._attach_pipeline_tab()
         self.sync_pipeline_panel()
         self._refresh_presets()
+
+    def _attach_pipeline_tab(self):
+        self.controls.stack.addWidget(self.pipeline_panel)
+        self.controls.tab_bar.add_tab(self.trx('流水线', 'Pipeline'))
+        self.controls.stack.currentChanged.connect(self._refresh_visible_pipeline)
+
+    def open_pipeline(self):
+        self.controls.tab_bar.set_current_index(self.controls.stack.indexOf(self.pipeline_panel))
+        self.stack.setCurrentWidget(self.controls)
 
     def _refresh_presets(self):
         store = self.preset_store
@@ -1860,11 +1911,13 @@ class Window(Editor, QMainWindow):
         self.submit("preset", write, saved)
 
     def _on_pipeline_preset_import(self) -> None:
+        start = self.path_cache.file_start_dir(self.paths[2].text().strip())
         path = QFileDialog.getOpenFileName(
-            self, self.trx("导入流水线预设", "Import Pipeline Preset"), "", "JSON (*.json)"
+            self, self.trx("导入流水线预设", "Import Pipeline Preset"), start, "JSON (*.json)"
         )[0]
         if not path:
             return
+        self.path_cache.remember_file("last_file_dir", path)
         store, base = self.preset_store, self.prefs.cfg
         original = self._current_cfg_safe()
 
@@ -1885,11 +1938,15 @@ class Window(Editor, QMainWindow):
         except (EngineError, ValueError) as exc:
             self.pipeline_panel.show_conflict(str(exc))
             return
+        target_hint = self.path_cache.dialog_file_target(
+            self.path_cache.file_start_dir(self.paths[2].text().strip()), "pipeline_preset.json"
+        )
         path = QFileDialog.getSaveFileName(
-            self, self.trx("导出流水线预设", "Export Pipeline Preset"), "pipeline_preset.json", "JSON (*.json)"
+            self, self.trx("导出流水线预设", "Export Pipeline Preset"), target_hint, "JSON (*.json)"
         )[0]
         if not path:
             return
+        self.path_cache.remember_file("last_file_dir", path)
         target = Path(path)
         if target.suffix.lower() != ".json":
             target = target.with_suffix(".json")
@@ -2018,7 +2075,7 @@ class Window(Editor, QMainWindow):
             self.say(self.trx(f"已采用方案 · {label}", f"Adopted scheme · {label}"))
 
     def open_pipeline_diagnostics(self) -> None:
-        self.stack.setCurrentIndex(3)
+        self.open_pipeline()
         self.pipeline_panel.inspector_tabs.set_current_index(2)
         self.sync_pipeline_panel()
 

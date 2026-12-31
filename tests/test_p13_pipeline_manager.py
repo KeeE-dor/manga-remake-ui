@@ -212,7 +212,7 @@ def _make_serial_nodes():
 
 def test_p13_1_grouped_manager_toggle_and_required_locks(window: Window):
     panel = window.pipeline_panel
-    window.stack.setCurrentIndex(3)
+    window.open_pipeline()
     QTest.qWait(20)
 
     summaries = inspect_pipeline(window.values()[0])
@@ -253,7 +253,7 @@ def test_p13_1_dynamic_registry_stage_and_subop_discovery(window: Window):
         pass
 
     panel = window.pipeline_panel
-    window.stack.setCurrentIndex(3)
+    window.open_pipeline()
     try:
         with patch.dict(BUILTINS._items):
             BUILTINS.register(Module("mask.coverage", "custom.mask_demo", lambda m, l, c: CustomMask(), "2"))
@@ -291,7 +291,7 @@ def test_p13_1_dynamic_registry_stage_and_subop_discovery(window: Window):
 
 def test_p13_2_dependencies_and_passthrough_bypass(window: Window):
     panel = window.pipeline_panel
-    window.stack.setCurrentIndex(3)
+    window.open_pipeline()
 
     cfg_off = replace(window.values()[0], align=replace(window.values()[0].align, top_sharpen=TopSharpenLevel.OFF))
     dep_clean = describe_dependencies(cfg_off, "enhance.clean_oob", pairs=window.pairs.rows, edited_count=1)
@@ -322,7 +322,7 @@ def test_p13_2_dependencies_and_passthrough_bypass(window: Window):
 
 def test_p13_2_illegal_reorders_rejected_before_execution(window: Window):
     panel = window.pipeline_panel
-    window.stack.setCurrentIndex(3)
+    window.open_pipeline()
     cfg_before = window.values()[0]
 
     # 1. Non-reorderable required stage rejected.
@@ -440,7 +440,7 @@ def test_p13_3_presets_cli_parity_and_restart_persistence(tmp_path: Path, app: Q
     win = _create_window(tmp_path, app)
     cfg_path = win.prefs.path
     try:
-        win.stack.setCurrentIndex(3)
+        win.open_pipeline()
         panel = win.pipeline_panel
         bubble_entry = win.preset_store.load_preset("builtin:bubble")
         win._on_pipeline_preset_selected(bubble_entry)
@@ -559,7 +559,7 @@ def test_p13_3_dry_run_updates_telemetry_without_side_effects(window: Window, ca
     assert not window.prefs.path.exists()
 
     window.tasks.work.render = lambda pair, _tok: _fake_outcome(pair, mask_val=255, elapsed_ms=33.0)
-    window.stack.setCurrentIndex(3)
+    window.open_pipeline()
     capsys.readouterr()
     window.pipeline_dry_run()
     _wait(window)
@@ -946,7 +946,7 @@ def test_p13_5_real_mask_engine_populates_empty_mask_diagnostics():
 
 def test_p13_5_workflow_jump_buttons(window: Window):
     panel = window.pipeline_panel
-    window.stack.setCurrentIndex(3)
+    window.open_pipeline()
     panel.inspector_tabs.set_current_index(2)
 
     panel.btn_open_pairing.click()
@@ -954,7 +954,7 @@ def test_p13_5_workflow_jump_buttons(window: Window):
     assert window.candidate.isVisible()
     window.candidate.hide()
 
-    window.stack.setCurrentIndex(3)
+    window.open_pipeline()
     window.tasks.work.render = lambda pair, _tok: _fake_outcome(pair, mask_val=255)
     panel.btn_open_editor.click()
     _wait(window)
@@ -969,7 +969,7 @@ def test_p13_5_workflow_jump_buttons(window: Window):
 
 def test_p13_responsive_layout_themes_and_zoom(window: Window):
     panel = window.pipeline_panel
-    window.stack.setCurrentIndex(3)
+    window.open_pipeline()
 
     window.resize(690, 540)
     QTest.qWait(40)
