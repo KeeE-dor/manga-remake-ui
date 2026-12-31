@@ -196,7 +196,7 @@ def _run_gui_e2e(pkg: Path, fixture: Path, legacy_mrp: Path, out_path: Path) -> 
     try:
         for field, folder in zip(win.paths, (fixture / "base", fixture / "translation", out_root / "png")):
             field.setText(str(folder))
-        win.strategy.activated.emit(win.strategy.currentIndex())
+        win.remake_view.match_btn.click()
         wait(win)
         assert len(win.pairs.rows) == 2
 

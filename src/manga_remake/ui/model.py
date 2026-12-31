@@ -270,6 +270,7 @@ class Tasks:
             self.cancel()
         token = CancelToken()
         self.progress = f"{name}  1/1"
+        self.match_progress = ('', 0, 0, '')
         position = (1,1)
         def notify(stage, i=None, total=None):
             nonlocal position
@@ -277,6 +278,10 @@ class Tasks:
                 position = (i,total)
             i,total = position
             if not token.is_cancelled():
+                if name == 'match' and stage.startswith('match:'):
+                    label, _, filename = stage[6:].partition(':')
+                    self.match_progress = (label, i, total, filename)
+                    stage = label
                 self.progress = f"{stage}   {i}/{total}"
         def task():
             if self.work is None or self.work.runner.config.resource != cfg.resource:

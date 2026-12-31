@@ -67,7 +67,7 @@ def _scan_one(idx, path, split_candidate, cancel_token, skip_unreadable):
     return idx, digest, split
 
 
-def _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, skip_unreadable):
+def _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, skip_unreadable, report):
     total = len(paths)
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
         futures = [
@@ -83,9 +83,10 @@ def _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, sk
         ]
         try:
             entries = []
-            for fut in futures:
+            for idx, fut in enumerate(futures):
                 if cancel_token:
                     cancel_token.check_cancelled(PipelineStage.SCAN)
+                report(idx)
                 entries.append(fut.result())
             return entries
         except BaseException:
@@ -96,7 +97,7 @@ def _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, sk
 
 def scan_pages(directory, root_id, *, recursive=False, split_spreads=True,
                preserve_single_cover=False, direction=ReadingDirection.RIGHT_TO_LEFT,
-               output_dirs=(), cancel_token=None, skip_unreadable=False):
+               output_dirs=(), cancel_token=None, skip_unreadable=False, progress=None):
     root = Path(directory).resolve(strict=True)
     outputs = {Path(p).resolve() for p in output_dirs}
     if not root_id or any(root.is_relative_to(p) for p in outputs):
@@ -104,16 +105,21 @@ def scan_pages(directory, root_id, *, recursive=False, split_spreads=True,
     paths = sorted(_paths(root, recursive, outputs),
                    key=lambda p: tuple(map(natural_key, p.relative_to(root).parts)))
     total = len(paths)
+
+    def report(idx):
+        if progress:
+            progress('扫描底图' if root_id == 'raw' else '扫描顶图', idx + 1, total, paths[idx])
+
     if total >= 4:
         if cancel_token:
             cancel_token.check_cancelled(PipelineStage.SCAN)
-        entries = _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, skip_unreadable)
+        entries = _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, skip_unreadable, report)
     else:
-        entries = [
-            _scan_one(idx, path, split_spreads and not (preserve_single_cover and idx == 0 and total > 1),
-                      cancel_token, skip_unreadable)
-            for idx, path in enumerate(paths)
-        ]
+        entries = []
+        for idx, path in enumerate(paths):
+            report(idx)
+            split = split_spreads and not (preserve_single_cover and idx == 0 and total > 1)
+            entries.append(_scan_one(idx, path, split, cancel_token, skip_unreadable))
     result = []
     for idx, digest, split in entries:
         if digest is None:

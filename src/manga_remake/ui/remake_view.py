@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
 
 from .controls import combo
 from .delegates import CandidateCardDelegate, MatchRowDelegate
+from .match_progress import MatchProgress
 from .table import (
     ROLE_CAND_OCCUPANTS,
     ROLE_CAND_USAGE,
@@ -96,6 +97,31 @@ def _flow_widgets(
         x += w + gap
         line_h = max(line_h, sz.height())
     return y + line_h
+
+
+class _MatchSelector(AnimatedComboBox):
+    """Keep the combo's popup and selection, but give its label a separate action."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.start = QPushButton(self)
+        self.start.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.start.setObjectName('matchStart')
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.currentTextChanged.connect(self.start.setAccessibleName)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.start.setGeometry(0, 0, max(0, self.width() - 32), self.height())
+
+    def apply_palette(self, palette):
+        self.start.setStyleSheet(
+            'QPushButton#matchStart { background: transparent; padding: 0; border: none;'
+            f' border-right: 1px solid {palette.checkbox_border}; border-radius: 0; }}'
+            'QPushButton#matchStart:hover { background: rgba(128,128,128,0.12); }'
+            'QPushButton#matchStart:pressed { background: rgba(128,128,128,0.24); }'
+            f'QPushButton#matchStart:focus {{ border-bottom: 1px solid {palette.accent}; }}'
+        )
 
 
 class _ResponsiveHeader(QWidget):
@@ -647,10 +673,6 @@ class RemakeView(QWidget):
         self.set_selection_count(0)
 
     def _build_compat_combos(self) -> None:
-        self.strategy = combo(
-            [(self._tr(cn, en), key) for key, (cn, en) in _STRATEGY_OPTIONS],
-            "name",
-        )
         self.recalc = combo(
             [(self._tr(cn, en), key) for key, (cn, en) in _RECALC_OPTIONS],
             "mask.coverage",
@@ -677,8 +699,11 @@ class RemakeView(QWidget):
         header.add_left(self._page_title)
         header.add_left(self.threshold_stepper)
 
-        self.strategy.setParent(header)
-        self.strategy.activated.connect(lambda i: self.matchRequested.emit(self.strategy.itemData(i)))
+        self.strategy = _MatchSelector(header)
+        for key, labels in _STRATEGY_OPTIONS:
+            self.strategy.addItem(self._tr(*labels), key)
+        self.match_btn = self.strategy.start
+        self.match_btn.clicked.connect(lambda: self.matchRequested.emit(self.strategy.currentData()))
         self.rename_btn = QPushButton(self._tr("重命名", "Rename"), header)
         self.rename_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.rename_btn.clicked.connect(self.renameRequested.emit)
@@ -706,12 +731,19 @@ class RemakeView(QWidget):
                              (self.rename_btn, self._tr("按底图文件名重命名顶图", "Rename top files to match base files"))):
             button.setToolTip(hint)
             button.setAccessibleName(hint)
-        self.strategy.setToolTip(self._tr("选择方式并开始匹配", "Select a method to start matching"))
+        self.strategy.setToolTip(self._tr("选择匹配方式", "Choose matching method"))
+        self.match_btn.setToolTip(self._tr("开始匹配", "Start matching"))
 
     def set_task_state(self, name=None, paused=False, stopping=False):
         state = (name, paused, stopping)
         if state == self._task_state:
             return
+        if name == 'match' and self._task_state[0] != 'match':
+            self.candidate.hide()
+            self.match_progress.set_progress('', 0, 0, '')
+            self._content_stack.setCurrentWidget(self.match_progress)
+        elif name != 'match' and self._task_state[0] == 'match':
+            self._content_stack.setCurrentIndex(1 if self._stats[0] else 0)
         self._task_state = state
         active = name in ("export", "preflight")
         self.strategy.setEnabled(name is None)
@@ -737,6 +769,8 @@ class RemakeView(QWidget):
         self._content_stack = QStackedWidget(self._main_panel)
         self._content_stack.addWidget(self._build_empty_page())
         self._content_stack.addWidget(self._build_table_page())
+        self.match_progress = MatchProgress(self._tr, self._palette, self._content_stack)
+        self._content_stack.addWidget(self.match_progress)
         panel_layout.addWidget(self._content_stack, 1)
 
         self.candidate = CandidateDrawer(self._tr, self._palette, self)
@@ -915,7 +949,8 @@ class RemakeView(QWidget):
 
     def set_rows_state(self, total: int, matched: int, kept: int, rejected: int) -> None:
         self._stats = (int(total), int(matched), int(kept), int(rejected))
-        self._content_stack.setCurrentIndex(1 if self._stats[0] > 0 else 0)
+        if self._task_state[0] != 'match':
+            self._content_stack.setCurrentIndex(1 if self._stats[0] > 0 else 0)
         self._refresh_stats_text()
         self._sub_toolbar.relayout()
 
@@ -948,6 +983,8 @@ class RemakeView(QWidget):
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
         self.batch_btn.apply_palette(palette)
+        self.strategy.apply_palette(palette)
+        self.match_progress.apply_palette(palette)
         self.stop_btn.apply_palette(palette)
         self._main_panel.setStyleSheet(
             f"QFrame#panel {{ background-color: {palette.bg_panel}; "
@@ -975,6 +1012,7 @@ class RemakeView(QWidget):
         self.rename_btn.setText(tr("重命名", "Rename"))
         self._action_hints()
         self._empty_desc.setText(self._empty_hint())
+        self.match_progress.retranslate(tr)
         for idx, (_mode, (cn, en)) in enumerate(_SORT_OPTIONS):
             self.sort_combo.setItemText(idx, tr(cn, en))
         for idx, (_key, (cn, en)) in enumerate(_STRATEGY_OPTIONS):

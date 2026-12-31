@@ -39,7 +39,7 @@ def _augment(cost, row, u, v, owner):
         j = prev[j]
 
 
-def hungarian(sim, threshold, cancel_token=None):
+def hungarian(sim, threshold, cancel_token=None, *, on_row=None):
     """One dummy column per raw page. Prefer cardinality, then score, then legacy ties."""
     n, m = sim.shape
     if not n or not m:
@@ -57,6 +57,8 @@ def hungarian(sim, threshold, cancel_token=None):
     for row in range(1, n+1):
         if cancel_token:
             cancel_token.check_cancelled(PipelineStage.MATCH)
+        if on_row:
+            on_row(row - 1)
         _augment(cost, row, u, v, owner)
     return {i-1: j for j, i in enumerate(owner[1:m+1]) if i and allowed[i-1,j]}
 
@@ -80,7 +82,7 @@ def _decision(page, tops, row, col, pinned, threshold):
     return PairDecision.auto(page.page_id, tops[col].page_id, float(row[col]), picks, status, reason, gap)
 
 
-def assign(raw, tops, scores, threshold=.75, *, one_to_one=True, locks=None, cancel_token=None):
+def assign(raw, tops, scores, threshold=.75, *, one_to_one=True, locks=None, cancel_token=None, progress=None):
     sim = np.asarray(scores, dtype=np.float32)
     if sim.shape != (len(raw), len(tops)) or not 0 <= threshold <= 1:
         raise ValueError("Invalid similarity matrix or threshold")
@@ -88,21 +90,30 @@ def assign(raw, tops, scores, threshold=.75, *, one_to_one=True, locks=None, can
     rows = [i for i,p in enumerate(raw) if p.page_id not in locks]
     occupied = {p.matched_page for p in locks.values()}
     cols = [j for j,p in enumerate(tops) if p.page_id not in occupied]
+    def on_row(idx):
+        if progress:
+            progress('分配配对', idx + 1, len(rows), raw[rows[idx]])
+
     if one_to_one:
-        pairs = hungarian(sim[np.ix_(rows, cols)], threshold, cancel_token)
+        pairs = hungarian(sim[np.ix_(rows, cols)], threshold, cancel_token, on_row=on_row)
         chosen = {rows[i]:cols[j] for i,j in pairs.items()}
     else:
         # Rust greedy deliberately permits reuse, including manually occupied columns.
         chosen = {}
-        for i in rows:
+        for idx, i in enumerate(rows):
+            on_row(idx)
             valid = np.flatnonzero(np.isfinite(sim[i]) & (sim[i] >= np.float32(threshold)))
             if valid.size:
                 chosen[i] = int(valid[sim[i,valid].argmax()])
-    return tuple(_decision(p, tops, sim[i], chosen.get(i), locks.get(p.page_id), np.float32(threshold))
-                 for i,p in enumerate(raw))
+    decisions = []
+    for i, page in enumerate(raw):
+        if progress:
+            progress('算法匹配', i + 1, len(raw), page)
+        decisions.append(_decision(page, tops, sim[i], chosen.get(i), locks.get(page.page_id), np.float32(threshold)))
+    return tuple(decisions)
 
 
-def simple_match(raw, tops, strategy, locks=None):
+def simple_match(raw, tops, strategy, locks=None, *, progress=None):
     if strategy not in ("name", "order") or (raw and not tops):
         raise ValueError("Expected name/order and a nonempty candidate list")
     locks = locks or {}
@@ -112,6 +123,8 @@ def simple_match(raw, tops, strategy, locks=None):
         names.setdefault(stem, []).append((folder, page.page_id))
     decisions = []
     for i, page in enumerate(raw):
+        if progress:
+            progress('名字匹配' if strategy == 'name' else '页数匹配', i + 1, len(raw), page)
         if page.page_id in locks:
             decisions.append(locks[page.page_id])
         elif strategy == "order":

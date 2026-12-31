@@ -1,5 +1,6 @@
 """Batch matching with threshold-independent feature and matrix caches."""
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import os
 import time
 import numpy as np
@@ -70,7 +71,7 @@ class MatchEngine:
     # The outer runner must never memoize decisions independently of the manual state.
     cache_decisions = False
 
-    def __init__(self, manager, *, manual=None, batch_size=8, cache=None, strategy="model"):
+    def __init__(self, manager, *, manual=None, batch_size=8, cache=None, strategy="model", progress=None):
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
         self.manager = manager
@@ -78,6 +79,7 @@ class MatchEngine:
         self.cache = cache or BoundedMemoryCache(max_entries=4096)
         self.batch_size = batch_size
         self.strategy = strategy
+        self.progress = progress
         self.extracted = 0
         self.matrix_hit = False
         self.device = "cpu"
@@ -88,13 +90,23 @@ class MatchEngine:
             self.cache.put(key, table[key], size_bytes=vec.nbytes)
         self.extracted += len(batch)
 
+    def _track_batches(self, batches, missing):
+        done = 0
+        for batch in batches:
+            if self.progress:
+                self.progress('提取特征', done + 1, len(missing), missing[batch[0]])
+            yield batch
+            done += len(batch)
+            if self.progress and len(batch) > 1:
+                self.progress('提取特征', done, len(missing), missing[batch[-1]])
+
     def _features_prefetch(self, batches, missing, model, token, steps, table):
         if token:
             token.check_cancelled(PipelineStage.MATCH)
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="match-prefetch") as prefetcher:
             next_fut = prefetcher.submit(_prepare_batch_tensor, [missing[k] for k in batches[0]], token)
             try:
-                for idx, batch in enumerate(batches):
+                for idx, batch in enumerate(self._track_batches(batches, missing)):
                     if token:
                         token.check_cancelled(PipelineStage.MATCH)
                     tensor = next_fut.result()
@@ -127,7 +139,7 @@ class MatchEngine:
         if "match.features" not in steps.bound and len(batches) > 1:
             self._features_prefetch(batches, missing, model, token, steps, table)
         else:
-            for batch in batches:
+            for batch in self._track_batches(batches, missing):
                 if token:
                     token.check_cancelled(PipelineStage.MATCH)
                 features = steps.run("match.features", extract_batch, self.manager,
@@ -148,6 +160,8 @@ class MatchEngine:
         if "match.features" in steps.bound:
             self.device, session_key = "custom", model
         else:
+            if self.progress:
+                self.progress('加载模型', 0, 0, raw[0])
             session = self.manager.get_session(model)
             self.device, session_key = session.actual_device, repr(session.key)
         pages = (*raw,*tops)
@@ -161,6 +175,8 @@ class MatchEngine:
             self.matrix_hit = True
             return cached
         features = self._features(pages, keys, model, token, steps)
+        if self.progress:
+            self.progress('计算相似度', 0, 0, raw[0])
         scores = steps.run("match.score", score_matrix, features[:len(raw)], features[len(raw):])
         if scores.shape != (len(raw), len(tops)):
             raise ValueError("Wrong score matrix dimensions")
@@ -182,10 +198,10 @@ class MatchEngine:
         if self.strategy == "model":
             check_provider_policy(self.manager, ctx.config, PipelineStage.MATCH)
             scores = self.similarity(raw, tops, cfg.matcher_id, ctx.cancel_token, steps=steps)
-            decisions = steps.run("match.assign", assign, raw, tops, scores, cfg.similar_threshold,
+            decisions = steps.run("match.assign", partial(assign, progress=self.progress), raw, tops, scores, cfg.similar_threshold,
                                one_to_one=cfg.use_hungarian_matching, locks=locks, cancel_token=ctx.cancel_token)
         else:
-            decisions = steps.run("match.simple", simple_match, raw, tops, self.strategy, locks)
+            decisions = steps.run("match.simple", partial(simple_match, progress=self.progress), raw, tops, self.strategy, locks)
         decisions = preserve_locks(raw, decisions, locks)
         details = dict(pages=len(raw), locked=len(locks), extracted=self.extracted-count,
                        matched=sum(d.matched_page is not None for d in decisions), matrix_hit=self.matrix_hit)

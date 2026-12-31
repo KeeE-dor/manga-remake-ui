@@ -904,6 +904,8 @@ class Window(Editor, QMainWindow):
             eta_sec=self.flow.eta_seconds,
         )
         self.remake_view.set_task_state(name, paused, token.is_cancelled())
+        if name == 'match':
+            self.remake_view.match_progress.set_progress(*self.tasks.match_progress)
         self.stop.setEnabled(name != "rename")
         self.say(f"{state} · {device} · {elapsed:.1f} s · {details} · FIFO {len(self.queue)}")
 

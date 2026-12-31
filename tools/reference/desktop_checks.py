@@ -47,7 +47,7 @@ def accept(text):
 def walk(w, root):
     for field, name in zip(w.paths,("base","translation","desktop")):
         field.setText(str(root/name))
-    w.strategy.activated.emit(w.strategy.currentIndex())
+    w.remake_view.match_btn.click()
     wait(w)
     w.show_choices()
     QTest.qWait(120)
@@ -58,7 +58,7 @@ def walk(w, root):
     w.table.sortByColumn(0,Qt.SortOrder.DescendingOrder)
     w.strategy.setCurrentIndex(w.strategy.findData('order'))
     w.controls.fields["matching","matcher_id"].setCurrentIndex(1)
-    w.strategy.activated.emit(w.strategy.currentIndex())
+    w.remake_view.match_btn.click()
     wait(w)
     assert w.pairs.rows[0].decision.locked and w.pairs.rows[0].raw.page_id==first
     assert w.pairs.rows[1].decision.status.value=="needs_review"

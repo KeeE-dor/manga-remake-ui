@@ -4,7 +4,7 @@ from time import monotonic
 
 import pytest
 from PIL import Image
-from PyQt6.QtCore import QEvent
+from PyQt6.QtCore import QEvent, QPoint, Qt
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtTest import QTest
 from PyQt6.QtGui import QKeySequence
@@ -159,8 +159,18 @@ def test_header_strategy_and_transport(window, monkeypatch):
     calls = []
     monkeypatch.setattr(window, 'match', lambda: calls.append(window.strategy.currentData()))
     assert window.strategy.isVisible()
-    for i in (0, 1, 2, 2):
+    combo = window.strategy
+    arrow = QPoint(combo.width() - 16, combo.height() // 2)
+    assert combo.childAt(arrow) is None and combo.childAt(combo.rect().center()) is view.match_btn
+    QTest.mouseClick(combo, Qt.MouseButton.LeftButton, pos=arrow)
+    assert combo.view().isVisible() and not calls
+    combo.hidePopup()
+    for count, i in enumerate((0, 1, 2, 2)):
+        window.strategy.setCurrentIndex(i)
         window.strategy.activated.emit(i)
+        assert len(calls) == count
+        QTest.mouseClick(view.match_btn, Qt.MouseButton.LeftButton)
+        assert not combo.view().isVisible()
     assert calls == ['model', 'name', 'order', 'order']
     monkeypatch.setattr(window, 'export', calls.append)
     view.batch_btn.click()
@@ -182,6 +192,34 @@ def test_header_strategy_and_transport(window, monkeypatch):
         release.set()
         wait(window)
     assert view.batch_btn.kind == 'play' and view.stop_btn.isHidden() and view.strategy.isEnabled()
+
+
+def test_match_progress_cancel_restores_table(window):
+    view = window.remake_view
+    panel = view.match_progress
+    assert window.tasks.match_progress == ('名字匹配', 2, 2, '002.png')
+    started, release = Event(), Event()
+    rows = window.pairs.rows
+
+    def job(w, t, notify, ui, paths):
+        notify('match:名字匹配:第003页.png', 3, 9)
+        started.set()
+        release.wait(3)
+
+    window.submit('match', job, lambda _: None)
+    try:
+        assert started.wait(1)
+        QApplication.processEvents()
+        window._show_progress()
+        assert panel.isVisible() and not window.table.isVisible()
+        assert panel.progress.value() == 3 and panel.progress.maximum() == 9
+        assert panel.detail.text() == '名字匹配 · 第003页.png'
+        window.stop.click()
+    finally:
+        release.set()
+        wait(window)
+    assert not panel.isVisible() and window.table.isVisible()
+    assert window.pairs.rows is rows and view.match_btn.isEnabled()
 
 
 def test_header_rename(window, monkeypatch):

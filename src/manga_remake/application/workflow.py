@@ -1,5 +1,7 @@
 """Application services shared by the CLI and Qt."""
 import os
+from functools import partial
+from inspect import signature
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -13,6 +15,23 @@ from ..pipeline import BoundedMemoryCache, CancelToken, SerialPipelineRunner
 from ..storage.files import atomic, digest, json_bytes, read_json, log
 
 REGIONS = {CropRegion.FULL: "Full", CropRegion.RIGHT_HALF: "RightHalf", CropRegion.LEFT_HALF: "LeftHalf"}
+
+
+def _match_progress(callback):
+    if callback is None:
+        return None
+    try:
+        signature(callback).bind('match', 1, 1)
+    except (TypeError, ValueError):
+        # Legacy pipeline listeners accept only a stage ID.
+        return None
+
+    def report(stage, current, total, page):
+        path = page.path if isinstance(page, PageRef) else page
+        filename = path.name if path else page.display_name
+        callback(f'match:{stage}:{filename}', current, total)
+
+    return report
 
 
 @dataclass(frozen=True)
@@ -143,14 +162,16 @@ class Workspace:
         m = self.runner.config.matching
         opts = dict(split_spreads=split, output_dirs=outputs, cancel_token=token)
         steps = Steps(self.runner.config, token, PipelineStage.SCAN)
-        pages = steps.run("match.scan", scan_pages, raw, "raw", recursive=m.raw_recursive, **opts)
-        candidates = steps.run("match.scan", scan_pages, top, "top", recursive=m.top_recursive, **opts)
+        report = _match_progress(self.runner.progress)
+        scan = partial(scan_pages, progress=report)
+        pages = steps.run("match.scan", scan, raw, "raw", recursive=m.raw_recursive, **opts)
+        candidates = steps.run("match.scan", scan, top, "top", recursive=m.top_recursive, **opts)
         if not pages or not candidates:
             raise ValueError("目录中未找到可用图像")
         algorithm = m.matcher_id if strategy == "model" else strategy
         factory = BUILTINS.resolve("match.pages", algorithm).factory
         engine = factory(self.sessions() if strategy == "model" else None, strategy=strategy,
-                             manual=manual, cache=self.match_cache)
+                         manual=manual, cache=self.match_cache, progress=report)
         decisions, _ = self.runner.run_batch_match(pages, candidates, engine, token)
         lookup = {p.page_id: p for p in candidates}
         return [Pair(a, lookup.get(d.matched_page), d) for a, d in zip(pages, decisions, strict=True)], candidates
