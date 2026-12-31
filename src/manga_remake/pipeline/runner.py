@@ -76,10 +76,14 @@ def _page_input_fingerprints(page_ref, decision, matched_ref, inputs, ctx):
     if page_ref.page_id != decision.raw_page or (matched_ref is not None and matched_ref.page_id != mp):
         raise EngineError(PipelineStage.MATCH, ErrorCode.INPUT_CHANGED, "Pair and supplied page IDs differ")
     raw = page_ref.page_id
-    fps = [f"base_id={raw.source_root_id}:{raw.relative_path}:{raw.region.value}", page_ref.content_fingerprint,
-           f"top_id={mp.source_root_id}:{mp.relative_path}:{mp.region.value}"]
+    guard = ctx.version_guard
+    fps = [raw.source_root_id, raw.relative_path, raw.region.value, str(page_ref.path), page_ref.content_fingerprint,
+           mp.source_root_id, mp.relative_path, mp.region.value,
+           f"gpu={ctx.config.resource.use_gpu_directml}"]
+    if guard is not None:
+        fps.append(f"revision={guard.page_version}:{guard.edit_version}")
     if matched_ref is not None:
-        fps.append(f"top_fp={matched_ref.content_fingerprint}")
+        fps.extend((str(matched_ref.path), matched_ref.content_fingerprint))
     if isinstance(ctx.cache, NoopCache):
         return tuple(fps)
     for key in ("base_rgb", "top_rgb"):
@@ -322,13 +326,11 @@ class SerialPipelineRunner:
         elif report.page_id is None:
             report = replace(report, page_id=page_ref.page_id)
         filtered = {k: raw_out[k] for k in spec.outputs if k in raw_out}
-        if not spec.enabled or raw_out.get("transient_view"):
-            return filtered, report, key_digest
-        if raw_out.get("cacheable", True):
-            ctx.cache.put(key, (filtered, report))
-        else:
+        if not raw_out.get("cacheable", True) or report.fallback_reason:
             # All downstream keys describe the healthy path, never a transient fallback.
             ctx.cache = NoopCache()
+        elif spec.enabled and not raw_out.get("transient_view"):
+            ctx.cache.put(key, (filtered, report))
         return filtered, report, key_digest
 
     @staticmethod

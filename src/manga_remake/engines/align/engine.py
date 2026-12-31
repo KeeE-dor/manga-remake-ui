@@ -1,6 +1,8 @@
 """P4 boundary: coarse diagnostics plus the exact input to the P5 detector."""
 from dataclasses import dataclass
 from hashlib import sha256
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import time
 
 import numpy as np
@@ -17,6 +19,38 @@ from ...pipeline.operations import Steps
 from .coarse import coarse_align
 
 STAGE = PipelineStage.ALIGN
+
+_COARSE_POOL: ThreadPoolExecutor | None = None
+_COARSE_POOL_LOCK = threading.Lock()
+
+
+def _get_coarse_pool() -> ThreadPoolExecutor:
+    global _COARSE_POOL
+    if _COARSE_POOL is None:
+        with _COARSE_POOL_LOCK:
+            if _COARSE_POOL is None:
+                _COARSE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="align-coarse")
+    return _COARSE_POOL
+
+
+def _run_coarse_timed(base, top, manager, ctx, steps):
+    start = time.monotonic()
+    coarse = coarse_align(base, top, manager, ctx, steps=steps)
+    return coarse, round((time.monotonic() - start) * 1000)
+
+
+def _is_non_cpu_device(service) -> bool:
+    if service is None or getattr(service, "requested_device", "cpu") == "cpu":
+        return False
+    if getattr(service, "detector_load_count", 1) == 0:
+        return True
+    # ONNX tracks devices per session. A matcher session says nothing about CTD.
+    if hasattr(service, "diagnostics"):
+        sessions = service.diagnostics()["sessions"]
+        return any(entry["model_id"] == "ctd.onnx"
+                   and entry["requested_device"] == service.requested_device
+                   and entry["actual_device"] in ("cuda", "mps") for entry in sessions)
+    return getattr(service, "actual_device", None) != "cpu"
 
 
 @dataclass
@@ -87,9 +121,10 @@ def _report(coarse, prepared, config, elapsed, coarse_ms, page):
 
 
 class AlignmentEngine:
-    def __init__(self, manager, layout, *, model_digest=None):
+    def __init__(self, manager, layout, *, model_digest=None, overlap_coarse: bool | None = None):
         self.manager = manager
         self.layout = layout
+        self._overlap_coarse = overlap_coarse
         if model_digest is None:
             manifest = load_models_manifest()
             hashes = "".join(v.sha256 for k, v in manifest.items() if k.startswith(("ctd.", "xfeat_", "roma.", "koharu.")))
@@ -119,7 +154,54 @@ class AlignmentEngine:
         details.update(raw_ms=raw_ms, roma_ms=ms, tone_status=tone, flags=flags)
         return Prepared(image, valid, merged, raw, details, self.layout.actual_device)
 
-    def _prepare(self, base, top, processed, ctx, steps):
+    def _should_overlap_coarse(self, ctx, manual, roma) -> bool:
+        if self._overlap_coarse is False:
+            return False
+        cfg = ctx.config.mask
+        full_top = cfg.model_id == Id.MASK_FULL_TOP and not manual
+        if ctx.config.align.algorithm_id != Id.ALIGN_DIRECT_RESIZE or not roma or full_top:
+            return False
+        if self._overlap_coarse is True:
+            return True
+        if not ctx.config.resource.use_gpu_directml:
+            return False
+        if not _is_non_cpu_device(self.layout):
+            return False
+        return manual or _is_non_cpu_device(self.manager)
+
+    def _run_overlapped(self, base, top, manual, ctx, steps):
+        cfg = ctx.config.mask
+        if not manual:
+            check_provider_policy(self.manager, ctx.config, STAGE)
+        if cfg.koharu_layout:
+            check_provider_policy(self.layout, ctx.config, STAGE)
+        # Keep operation records private until the coarse worker has finished.
+        coarse_steps = Steps(ctx.config, ctx.cancel_token, STAGE)
+        future = _get_coarse_pool().submit(_run_coarse_timed, base, top, self.manager, ctx, coarse_steps)
+        try:
+            prepared = self._prepare(base, top, None, ctx, steps, join_coarse=future.result)
+        finally:
+            # Join on cancellation and failure too. Serial execution reports coarse errors first.
+            coarse, coarse_ms = future.result()
+        steps.records[:0] = coarse_steps.records
+        return coarse, coarse_ms, prepared
+
+    def _run_serial(self, base, top, start, ctx, steps):
+        result_coarse = coarse_align(base, top, self.manager, ctx, steps=steps)
+        elapsed_coarse = round((time.monotonic() - start) * 1000)
+        ctx.cancel_token.check_cancelled(STAGE)
+        prep = self._prepare(base, top, result_coarse.image, ctx, steps)
+        return result_coarse, elapsed_coarse, prep
+
+    def _execute_align(self, base, top, start, ctx, steps):
+        cfg = ctx.config.mask
+        manual = cfg.manual_mode or cfg.model_id == Id.MASK_BLANK_PROJECT
+        roma = cfg.koharu_layout and cfg.roma_refine
+        if self._should_overlap_coarse(ctx, manual, roma):
+            return self._run_overlapped(base, top, manual, ctx, steps)
+        return self._run_serial(base, top, start, ctx, steps)
+
+    def _prepare(self, base, top, processed, ctx, steps, *, join_coarse=None):
         cfg, token = ctx.config.mask, ctx.cancel_token
         manual = cfg.manual_mode or cfg.model_id == Id.MASK_BLANK_PROJECT
         roma = cfg.koharu_layout and cfg.roma_refine
@@ -141,9 +223,6 @@ class AlignmentEngine:
             return _local(processed, prior, "ctd_direct")
         try:
             prepared = self._refine(base, selected, prior, second, manual, ctx, steps)
-            if not manual:
-                prepared.backup = (processed, prior)
-            return prepared
         except (EngineError, RuntimeError, FileNotFoundError) as error:
             if isinstance(error, EngineError) and error.code != ErrorCode.EXTERNAL_TOOL_FAILED:
                 raise
@@ -152,12 +231,18 @@ class AlignmentEngine:
                 if isinstance(error, EngineError):
                     raise
                 raise inference_failure(STAGE, "Layout alignment failed", error) from error
+            if join_coarse is not None:
+                processed = join_coarse()[0].image
             if second is not None:
                 dual = steps.run("ctd.top", _ctd, self.manager, processed, cfg, token)
                 prior = steps.run("align.prior", np.maximum, prior, dual)
             reason = type(error).__name__
             emit_inference_log("warning", "alignment_layout_failed", error=reason, manual=manual)
             return _local(processed, prior, "align_only" if manual else "ctd_fallback", reason)
+
+        if not manual:
+            prepared.backup = (join_coarse()[0].image if join_coarse else processed, prior)
+        return prepared
 
     def run(self, inputs, ctx):
         start = time.monotonic()
@@ -168,10 +253,7 @@ class AlignmentEngine:
         if ctx.config.align.algorithm_id != Id.ALIGN_DIRECT_RESIZE:
             check_provider_policy(self.manager, ctx.config, STAGE)
         steps = Steps(ctx.config, ctx.cancel_token, STAGE)
-        coarse = coarse_align(base, top, self.manager, ctx, steps=steps)
-        coarse_ms = round((time.monotonic()-start)*1000)
-        ctx.cancel_token.check_cancelled(STAGE)
-        prepared = self._prepare(base, top, coarse.image, ctx, steps)
+        coarse, coarse_ms, prepared = self._execute_align(base, top, start, ctx, steps)
         ctx.cancel_token.check_cancelled(STAGE)
         elapsed = round((time.monotonic()-start)*1000)
         report = _report(coarse, prepared, ctx.config, elapsed, coarse_ms, inputs.get("page_id"))
