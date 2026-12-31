@@ -733,7 +733,7 @@ class RemakeView(QWidget):
         return body
 
     def set_matching_enabled(self, enabled):
-        for btn in (*self.match_buttons.values(), self._empty_btn_model, self._empty_btn_name, self._empty_btn_order):
+        for btn in self.match_buttons.values():
             btn.setEnabled(enabled)
 
     def eventFilter(self, obj, event):
@@ -750,47 +750,18 @@ class RemakeView(QWidget):
         self._main_panel.setVisible(not compact)
         self.candidate.setFixedWidth(max(320, self.width() - 32) if compact else 320)
 
-    def _build_empty_page(self) -> QWidget:
-        page = QWidget(self._content_stack)
-        outer = QVBoxLayout(page)
-        outer.setContentsMargins(24, 24, 24, 24)
-        outer.addStretch(1)
-
-        center = QVBoxLayout()
-        center.setSpacing(10)
-        center.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        self._empty_icon = QLabel("⊞", page)
-        self._empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._empty_title = QLabel(self._tr("还没有匹配列表", "No match list yet"), page)
-        self._empty_title.setObjectName("subTitle")
-        self._empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._empty_desc = QLabel(
-            self._tr("先在左下角选好底图和汉化文件夹", "Select Base and Translation folders in the bottom-left first"),
-            page,
+    def _empty_hint(self) -> str:
+        return self._tr(
+            "请在左下角选择顶图 底图 输出文件夹\n在右上角开始重嵌",
+            "Select the top, base and output folders at the bottom left.\nStart the remake at the top right.",
         )
+
+    def _build_empty_page(self) -> QWidget:
+        self._empty_desc = QLabel(self._empty_hint(), self._content_stack)
         self._empty_desc.setObjectName("muted")
         self._empty_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._empty_desc.setWordWrap(True)
-
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-        btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._empty_btn_model = self._make_strategy_btn(self._tr("算法匹配", "AI Match"), "model", page)
-        self._empty_btn_model.setProperty("variant", "primary")
-        self._empty_btn_order = self._make_strategy_btn(self._tr("按页数匹配", "By Order"), "order", page)
-        self._empty_btn_name = self._make_strategy_btn(self._tr("按名字匹配", "By Name"), "name", page)
-        for btn in (self._empty_btn_model, self._empty_btn_order, self._empty_btn_name):
-            btn_row.addWidget(btn)
-
-        center.addWidget(self._empty_icon)
-        center.addWidget(self._empty_title)
-        center.addWidget(self._empty_desc)
-        center.addSpacing(4)
-        center.addLayout(btn_row)
-        outer.addLayout(center)
-        outer.addStretch(1)
-        return page
+        return self._empty_desc
 
     def _build_table_page(self) -> QWidget:
         page = QWidget(self._content_stack)
@@ -981,8 +952,6 @@ class RemakeView(QWidget):
             f"border-top-right-radius: 14px; }}"
         )
         self._page_title.setStyleSheet(f"color: {palette.text_main}; background: transparent;")
-        self._empty_icon.setStyleSheet(f"color: {palette.text_subtle}; font-size: 28px; background: transparent;")
-        self._empty_title.setStyleSheet(f"color: {palette.text_main}; background: transparent;")
         self._empty_desc.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
         self.stats_label.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
         self.threshold_stepper.apply_palette(palette)
@@ -1001,13 +970,7 @@ class RemakeView(QWidget):
         self.btn_order.setText(tr("按页数匹配", "By Order"))
         self.export_btn.setText(tr("导出选中", "Export page"))
         self.batch_btn.setText(tr("批量重制", "Export all"))
-        self._empty_title.setText(tr("还没有匹配列表", "No match list yet"))
-        self._empty_desc.setText(
-            tr("先在左下角选好底图和汉化文件夹", "Select Base and Translation folders in the bottom-left first")
-        )
-        self._empty_btn_model.setText(tr("算法匹配", "AI Match"))
-        self._empty_btn_order.setText(tr("按页数匹配", "By Order"))
-        self._empty_btn_name.setText(tr("按名字匹配", "By Name"))
+        self._empty_desc.setText(self._empty_hint())
         for idx, (_mode, (cn, en)) in enumerate(_SORT_OPTIONS):
             self.sort_combo.setItemText(idx, tr(cn, en))
         for idx, (_key, (cn, en)) in enumerate(_STRATEGY_OPTIONS):
