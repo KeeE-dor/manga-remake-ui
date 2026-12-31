@@ -370,6 +370,18 @@ class EditorQueueModel(QAbstractListModel):
         if self._order:
             self.dataChanged.emit(self.index(0), self.index(len(self._order) - 1), [ROLE_QUEUE_STATUS])
 
+    def mark_saved(self, page_id) -> None:
+        if page_id in self._saved_ids:
+            return
+        self._saved_ids.add(page_id)
+        src_idx = self.by_id.get(page_id)
+        if src_idx is None:
+            return
+        list_row = self.row_for_source(src_idx)
+        if list_row >= 0:
+            idx = self.index(list_row)
+            self.dataChanged.emit(idx, idx, [ROLE_QUEUE_STATUS])
+
     def reindex(self):
         files = self.owner.files
         files.cancel("project_index")

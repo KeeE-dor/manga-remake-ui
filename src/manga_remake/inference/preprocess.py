@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 from typing import Sequence
 
 import numpy as np
@@ -24,6 +26,24 @@ def _as_rgb_batch(images: np.ndarray | Sequence[np.ndarray]) -> list[np.ndarray]
     return items
 
 
+def _letterbox_one(idx, rgb, out, size, fill, image_cls):
+    if rgb.ndim != 3 or rgb.shape[2] != 3:
+        raise ValueError(f"expected RGB HWC image, got shape={rgb.shape}")
+    h, w = rgb.shape[:2]
+    scale = min(size / max(1, w), size / max(1, h))
+    nw = max(1, min(size, int(math.floor(w * scale + 0.5))))
+    nh = max(1, min(size, int(math.floor(h * scale + 0.5))))
+    resized = np.asarray(
+        image_cls.fromarray(rgb).resize((nw, nh), resample=image_cls.Resampling.LANCZOS),
+        dtype=np.uint8,
+    )
+    out[idx] = fill[:, None, None]
+    x0 = (size - nw) // 2
+    y0 = (size - nh) // 2
+    norm = (resized.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
+    out[idx, :, y0:y0 + nh, x0:x0 + nw] = np.transpose(norm, (2, 0, 1))
+
+
 def preprocess_imagenet_letterbox_rgb(
     images: np.ndarray | Sequence[np.ndarray],
     size: int = 224,
@@ -39,22 +59,15 @@ def preprocess_imagenet_letterbox_rgb(
     batch = _as_rgb_batch(images)
     fill = (float(pad_value) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
     out = np.empty((len(batch), 3, size, size), dtype=np.float32)
-    for idx, rgb in enumerate(batch):
-        if rgb.ndim != 3 or rgb.shape[2] != 3:
-            raise ValueError(f"expected RGB HWC image, got shape={rgb.shape}")
-        h, w = rgb.shape[:2]
-        scale = min(size / max(1, w), size / max(1, h))
-        nw = max(1, min(size, int(math.floor(w * scale + 0.5))))
-        nh = max(1, min(size, int(math.floor(h * scale + 0.5))))
-        resized = np.asarray(
-            Image.fromarray(rgb).resize((nw, nh), resample=Image.Resampling.LANCZOS),
-            dtype=np.uint8,
-        )
-        out[idx] = fill[:, None, None]
-        x0 = (size - nw) // 2
-        y0 = (size - nh) // 2
-        norm = (resized.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
-        out[idx, :, y0:y0 + nh, x0:x0 + nw] = np.transpose(norm, (2, 0, 1))
+    if len(batch) >= 2:
+        workers = min(len(batch), os.cpu_count() or 4, 8)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_letterbox_one, idx, rgb, out, size, fill, Image)
+                       for idx, rgb in enumerate(batch)]
+            for fut in futures:
+                fut.result()
+    else:
+        _letterbox_one(0, batch[0], out, size, fill, Image)
     return out
 
 

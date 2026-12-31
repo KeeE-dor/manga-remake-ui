@@ -203,18 +203,24 @@ def _receipt(job, complete):
 
 
 def commit(job, artifacts, token):
+    written_now = set()
     for key, data in artifacts:
         token.check_cancelled(PipelineStage.EXPORT)
         checksum = sha256(data).hexdigest()
         if key in job.done:
             if job.done[key] != checksum or digest(job.paths[key]) != checksum:
                 raise FileExistsError(job.paths[key].name)
+            written_now.add(key)
             continue
         job.done[key] = checksum
         _receipt(job, False)
         atomic(job.paths[key], data, job.previous.get(key))
+        written_now.add(key)
     token.check_cancelled(PipelineStage.EXPORT)
-    if set(job.done) != set(job.paths)-{"receipt"} or any(digest(job.paths[k]) != v for k, v in job.done.items()):
+    if set(job.done) != set(job.paths) - {"receipt"} or any(
+        not job.paths[k].is_file() if k in written_now else digest(job.paths[k]) != v
+        for k, v in job.done.items()
+    ):
         raise OSError("Incomplete export")
     _receipt(job, True)
 
@@ -225,34 +231,75 @@ def _verify_inputs(job):
             raise EngineError(PipelineStage.SCAN, ErrorCode.INPUT_CHANGED, page.display_name)
 
 
-def _run(work, job, token, action, progress):
+def verify_job(work, job, action="render"):
     if job.snapshot and job.snapshot != (work.runner.config, action):
         raise ValueError("Plan changed after preflight")
     _verify_inputs(job)
+
+
+def verify_reused(job):
+    for key, path in job.paths.items():
+        if not path.is_file() or digest(path) != job.previous[key]:
+            raise FileExistsError(f"导出文件已变动，请重新预检 {path.name}")
+    return dict(status="reused")
+
+
+def prepare_write_args(work, job, layers, token, action="render"):
+    if len(job.done) == len(job.paths) - 1:
+        return (job, (), token)
+    return (job, _artifacts(job, layers, work.runner.config, action), token)
+
+
+def outcome_info(outcome):
+    if not outcome:
+        return dict(status="completed")
+    return dict(
+        status=outcome.status.value,
+        warnings=outcome.warnings,
+        stages=[
+            dict(
+                stage=r.stage.value,
+                algorithm=r.actual_algorithm,
+                device=r.device,
+                ms=r.elapsed_ms,
+                cached=r.cache_hit,
+                operations=[] if r.cache_hit else r.details.get("operations", []),
+                counters={k: v for k, v in r.details.items() if k.endswith("_px") or k == "rooms"},
+            )
+            for r in outcome.reports
+        ],
+    )
+
+
+def fail_row(row, exc, index):
+    code = exc.code if isinstance(exc, EngineError) else ErrorCode.IO
+    if isinstance(exc, FileExistsError):
+        code = ErrorCode.OUTPUT_CONFLICT
+    stage = exc.stage.value if isinstance(exc, EngineError) else "export"
+    row.update(
+        status="cancelled" if code == ErrorCode.CANCELLED else "failed",
+        stage=stage,
+        error=str(exc),
+        code=code.value,
+    )
+    log("error", "page_failed", stage=stage, code=code.value, index=index)
+
+
+def _run(work, job, token, action, progress):
+    verify_job(work, job, action)
     if job.status == "reused":
-        for key, path in job.paths.items():
-            if not path.is_file() or digest(path) != job.previous[key]:
-                raise FileExistsError(f"导出文件已变动，请重新预检 {path.name}")
-        return dict(status="reused")
+        return verify_reused(job)
     outcome = None
-    if action == "render" and job.edited is None and len(job.done) < len(job.paths)-1:
+    if action == "render" and job.edited is None and len(job.done) < len(job.paths) - 1:
         progress("render")
         outcome = (job.renderer or work.render)(job.pair, token)
     progress("export")
-    artifacts = _artifacts(job, outcome.layers if outcome else job.edited, work.runner.config, action)
-    args = (job, () if len(job.done) == len(job.paths)-1 else artifacts, token)
+    args = prepare_write_args(work, job, outcome.layers if outcome else job.edited, token, action)
     if job.writer:
-        job.writer.submit(commit,*args).result()
+        job.writer.submit(commit, *args).result()
     else:
         commit(*args)
-    if not outcome:
-        return dict(status="completed")
-    return dict(status=outcome.status.value, warnings=outcome.warnings,
-                stages=[dict(stage=r.stage.value, algorithm=r.actual_algorithm, device=r.device,
-                             ms=r.elapsed_ms, cached=r.cache_hit,
-                             operations=[] if r.cache_hit else r.details.get("operations", []),
-                             counters={k: v for k, v in r.details.items() if k.endswith("_px") or k == "rooms"})
-                         for r in outcome.reports])
+    return outcome_info(outcome)
 
 
 def _row(job):
@@ -282,13 +329,7 @@ def execute(work, jobs, action="render", dry=False, policy="fail", token=None, p
             notify = lambda stage: progress(stage, i+1, len(jobs)) if progress else None
             row.update(_run(work, job, token, action, notify))
         except (OSError, EngineError, ValueError) as exc:
-            code = exc.code if isinstance(exc, EngineError) else ErrorCode.IO
-            if isinstance(exc, FileExistsError):
-                code = ErrorCode.OUTPUT_CONFLICT
-            stage = exc.stage.value if isinstance(exc, EngineError) else "export"
-            row.update(status="cancelled" if code == ErrorCode.CANCELLED else "failed",
-                       stage=stage, error=str(exc), code=code.value)
-            log("error", "page_failed", stage=stage, code=code.value, index=i)
+            fail_row(row, exc, i)
     counts = Counter(r["status"] for r in rows)
     ok = bool(rows) and not (counts["failed"] or counts["cancelled"] or counts["unpaired"])
     return dict(ok=bool(ok and (policy == "skip" or not counts["conflict"])), dry_run=dry,

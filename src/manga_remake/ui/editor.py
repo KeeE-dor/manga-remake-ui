@@ -481,8 +481,13 @@ class Editor:
         self.ed_queue_order_btn.setText(label)
         self._sync_ed_queue(self.canvas.doc)
 
+    def _is_batch_running(self) -> bool:
+        tasks = getattr(self, "tasks", None)
+        cur = tasks.current if tasks is not None else None
+        return bool(cur and cur[0] in ("export", "preflight"))
+
     def can_switch_page(self):
-        if self.tasks.current and self.tasks.current[0] not in _PREVIEW_TASKS:
+        if self.tasks.current and self.tasks.current[0] not in _PREVIEW_TASKS and not self._is_batch_running():
             return False
         doc = self.canvas.doc
         if not doc or not doc.dirty or self.controls.desktop["auto_save"].isChecked():
@@ -634,11 +639,26 @@ class Editor:
             base_title = f"{doc.raw.display_name} ({w}×{h})"
             self.title.setText(f"{base_title} · {src_idx + 1}/{len(rows)}" if src_idx >= 0 else base_title)
         else:
-            loading = bool(self.tasks.current and self.tasks.current[0] == "preview")
-            self.ed_empty_label.setText(self._tr("正在加载...", "Loading...") if loading else self._tr("暂无可编辑页面", "No editable page"))
+            loading = bool(
+                (self.tasks.current and self.tasks.current[0] == "preview")
+                or getattr(self, "_batch_load_pending", False)
+            )
+            waiting_batch = bool(self._is_batch_running() and getattr(self, "_waiting_batch_page_id", None))
+            if loading:
+                self.ed_empty_label.setText(self._tr("正在加载...", "Loading..."))
+            elif waiting_batch:
+                self.ed_empty_label.setText(
+                    self._tr(
+                        "该页尚未重嵌，批量到达后将自动载入",
+                        "Page not remade yet; will load automatically when processed",
+                    )
+                )
+            else:
+                self.ed_empty_label.setText(self._tr("暂无可编辑页面", "No editable page"))
             if not loading:
                 self.ed_loading_thumb.hide()
-                self.title.setText(self._tr("选择配对页预览，或打开工程", "Preview a pair or open a project"))
+                if not waiting_batch:
+                    self.title.setText(self._tr("选择配对页预览，或打开工程", "Preview a pair or open a project"))
         self.ed_zoom_label.setText(f"{round(self.canvas.zoom * 100)}%")
         self.title.setToolTip(self.title.text())
         self._sync_ed_pills(doc)

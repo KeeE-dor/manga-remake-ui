@@ -1,6 +1,8 @@
 """Stable page identities, natural file ordering and reversible spread views."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import file_digest, sha256
+import os
 from pathlib import Path
 import re
 import unicodedata
@@ -47,6 +49,51 @@ def regions(page, split=True, direction=ReadingDirection.RIGHT_TO_LEFT):
     return tuple(replace(page, region=r, display_name=f"{stem}_{n}") for n, r in enumerate(order, 1))
 
 
+def _scan_one(idx, path, split_candidate, cancel_token, skip_unreadable):
+    if cancel_token:
+        cancel_token.check_cancelled(PipelineStage.SCAN)
+    try:
+        with path.open("rb") as stream:
+            digest = file_digest(stream, "sha256").hexdigest()
+    except OSError as exc:
+        if not skip_unreadable:
+            raise
+        emit_inference_log("warning", "plan_file_unreadable", reason=type(exc).__name__)
+        return idx, None, False
+    split = split_candidate
+    if split:
+        with Image.open(path) as img:
+            split = img.width > img.height
+    return idx, digest, split
+
+
+def _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, skip_unreadable):
+    total = len(paths)
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+        futures = [
+            pool.submit(
+                _scan_one,
+                idx,
+                path,
+                split_spreads and not (preserve_single_cover and idx == 0 and total > 1),
+                cancel_token,
+                skip_unreadable,
+            )
+            for idx, path in enumerate(paths)
+        ]
+        try:
+            entries = []
+            for fut in futures:
+                if cancel_token:
+                    cancel_token.check_cancelled(PipelineStage.SCAN)
+                entries.append(fut.result())
+            return entries
+        except BaseException:
+            for fut in futures:
+                fut.cancel()
+            raise
+
+
 def scan_pages(directory, root_id, *, recursive=False, split_spreads=True,
                preserve_single_cover=False, direction=ReadingDirection.RIGHT_TO_LEFT,
                output_dirs=(), cancel_token=None, skip_unreadable=False):
@@ -56,25 +103,25 @@ def scan_pages(directory, root_id, *, recursive=False, split_spreads=True,
         raise ValueError("A distinct input root and source ID are required")
     paths = sorted(_paths(root, recursive, outputs),
                    key=lambda p: tuple(map(natural_key, p.relative_to(root).parts)))
-    result = []
-    for idx, path in enumerate(paths):
+    total = len(paths)
+    if total >= 4:
         if cancel_token:
             cancel_token.check_cancelled(PipelineStage.SCAN)
-        try:
-            with path.open("rb") as stream:
-                digest = file_digest(stream, "sha256").hexdigest()
-        except OSError as exc:
-            if not skip_unreadable:
-                raise
-            emit_inference_log("warning", "plan_file_unreadable", reason=type(exc).__name__)
+        entries = _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, skip_unreadable)
+    else:
+        entries = [
+            _scan_one(idx, path, split_spreads and not (preserve_single_cover and idx == 0 and total > 1),
+                      cancel_token, skip_unreadable)
+            for idx, path in enumerate(paths)
+        ]
+    result = []
+    for idx, digest, split in entries:
+        if digest is None:
             continue
+        path = paths[idx]
         page = PageRef(root_id, path.relative_to(root).as_posix(), path.stem, digest, path=path)
-        split = split_spreads and not (preserve_single_cover and idx == 0 and len(paths) > 1)
-        if split:
-            with Image.open(path) as img:
-                split = img.width > img.height
         result.extend(regions(page, split, direction))
-    emit_inference_log("info", "pages_scanned", files=len(paths), regions=len(result))
+    emit_inference_log("info", "pages_scanned", files=total, regions=len(result))
     return tuple(result)
 
 

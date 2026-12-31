@@ -1,6 +1,7 @@
 """Portable settings, verified atomic writes and legacy MRP1 projects."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from hashlib import file_digest, sha256
+from hashlib import file_digest
 from io import BytesIO
 import json
 import os
@@ -33,11 +34,11 @@ def atomic(path, data, previous=None):
     tmp = path.with_name(f".{uuid4().hex}.tmp")
     try:
         with tmp.open("xb") as stream:
-            stream.write(data)
+            written = stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        if digest(tmp) != sha256(data).hexdigest():
-            raise OSError("Write verification failed")
+        if written != len(data) or tmp.stat().st_size != len(data):
+            raise OSError("Truncated atomic write")
         if previous is None:
             if os.name == "nt":
                 tmp.rename(path)
@@ -98,14 +99,21 @@ def settings(path, *, base=None, desktop=None):
     return config, obj
 
 
+_MAGIC = {
+    "PNG": lambda d: d.startswith(b"\x89PNG\r\n\x1a\n"),
+    "JPEG": lambda d: d.startswith(b"\xff\xd8\xff"),
+    "JPG": lambda d: d.startswith(b"\xff\xd8\xff"),
+    "WEBP": lambda d: len(d) >= 12 and d[:4] == b"RIFF" and d[8:12] == b"WEBP",
+}
+
+
 def image_bytes(array, fmt="PNG", **kwargs):
     stream = BytesIO()
     Image.fromarray(array).save(stream, format=fmt, **kwargs)
     data = stream.getvalue()
-    with Image.open(BytesIO(data)) as check:
-        check.load()
-        if check.size != array.shape[1::-1]:
-            raise ValueError("Invalid encoded image")
+    check = _MAGIC.get(fmt.upper())
+    if not data or (check is not None and not check(data)):
+        raise ValueError("Invalid encoded image")
     return data
 
 
@@ -130,8 +138,20 @@ def project_bytes(layers, raw, top=None, saved=None, metadata=None):
     if any(set("\r\n") & set(str(v)) or set("\r\n=") & set(k) for k, v in meta.items()):
         raise ValueError("Invalid MRP metadata")
     header = "".join(f"{k}={v}\n" for k, v in meta.items()).encode()
-    review = image_bytes(layers.review_text) if layers.review_text is not None else b""
-    chunks = (header, image_bytes(opaque_mask(layers)), review, image_bytes(layers.top))
+    tasks = [("mask", opaque_mask(layers)), ("top", layers.top)]
+    if layers.review_text is not None:
+        tasks.append(("review", layers.review_text))
+    if len(tasks) > 1:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            encoded = dict(
+                zip(
+                    (name for name, _ in tasks),
+                    pool.map(lambda item: image_bytes(item[1], compress_level=1), tasks),
+                )
+            )
+    else:
+        encoded = {tasks[0][0]: image_bytes(tasks[0][1], compress_level=1)}
+    chunks = (header, encoded["mask"], encoded.get("review", b""), encoded["top"])
     if max(map(len, chunks)) > LIMIT:
         raise ValueError("MRP chunk exceeds 256 MiB")
     return b"MRP1" + b"".join(pack("<I", len(c)) + c for c in chunks)

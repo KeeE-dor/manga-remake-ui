@@ -13,7 +13,7 @@ from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..paths import portable_models_dir
 
 DEFAULT_MANIFEST_PATH = Path(__file__).resolve().parent / "models_manifest.json"
-CACHE_SIZE_THRESHOLD_BYTES = 1024 * 1024  # 1 MiB
+CACHE_SIZE_THRESHOLD_BYTES = 64 * 1024  # 64 KiB (covers xfeat_backbone.onnx ~187 KB)
 COMPANION_FILES: dict[str, tuple[str, ...]] = {
     "xfeat_backbone.onnx": ("xfeat_backbone.onnx.data",),
 }
@@ -89,7 +89,7 @@ def resolve_models_dir(explicit: Path | str | None = None) -> Path:
 
 
 def compute_sha256_cached(path: Path, chunk_size: int = 1024 * 1024) -> tuple[int, str]:
-    """Compute `(size, sha256_hex)`, caching files >= 1 MiB by `(canonical_path, mtime_ns, size)`."""
+    """Compute `(size, sha256_hex)`, caching files >= 64 KiB by `(canonical_path, mtime_ns, size)`."""
     stat = path.stat()
     size = int(stat.st_size)
     canonical = str(path.resolve())

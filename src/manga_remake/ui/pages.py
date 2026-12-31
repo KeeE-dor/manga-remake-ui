@@ -9,7 +9,7 @@ from ..application import batch
 from ..domain.errors import EngineError
 from ..editor import Document
 from ..inference.manifest import resolve_models_dir
-from ..storage.files import REGION, digest, log, open_project, read_json
+from ..storage.files import REGION, digest, log, open_project, project_path, read_json
 
 
 @dataclass
@@ -135,3 +135,31 @@ def read_saved(pair, key, cfg, output, models, cancelled):
     except (OSError, ValueError, EngineError, KeyError, TypeError) as exc:
         log("warning", "preview_project_rejected", reason=type(exc).__name__)
         return None
+
+
+def read_existing_project(pair, key, output, cancelled, *, mrp_hint=None):
+    """Open an existing page .mrp directly when verified receipt matching differs (e.g. preset switched)."""
+    if not output or not pair.raw.path or cancelled():
+        return None
+    root = Path(output).resolve()
+    candidates = [Path(mrp_hint)] if mrp_hint is not None else []
+    candidates.append(project_path(root, pair.raw))
+    for mrp in candidates:
+        if cancelled():
+            return None
+        try:
+            if not mrp.is_file() or mrp.is_symlink() or not mrp.resolve().is_relative_to(root):
+                continue
+            if not _matches_source(mrp, pair):
+                continue
+            mrp_digest = digest(mrp)
+            meta, layers = open_project(mrp)
+            if cancelled():
+                return None
+            if meta.get("raw_sha256") != pair.raw.content_fingerprint or meta.get("raw_region") != REGION[pair.raw.region]:
+                continue
+            doc = Document(layers, pair.raw, pair.top, meta)
+            return ReadyPage(key, doc, "reused", ("MRP",), proof=((mrp, mrp_digest),))
+        except (OSError, ValueError, EngineError, KeyError, TypeError) as exc:
+            log("warning", "batch_editor_project_rejected", reason=type(exc).__name__)
+    return None

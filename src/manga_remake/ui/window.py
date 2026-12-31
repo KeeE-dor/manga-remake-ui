@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
+from queue import Empty, SimpleQueue
 import sys
 from time import monotonic
 from typing import Any
+from uuid import uuid4
+from weakref import ref
 
 from PyQt6.QtCore import Qt, QTimer, QUrl
 from PyQt6.QtGui import QDesktopServices, QKeySequence, QShortcut
@@ -31,7 +34,9 @@ from ..domain.config import ConfigV2
 from ..domain.errors import EngineError, PipelineStage
 from ..domain.types import PageLayers, PageOutcome, StageReport, PageBusinessStatus, VersionGuard
 from ..editor import Document
+from ..editor.saves import Save
 from ..engines.match import load_rgb
+from ..export import ENCODERS, encode
 from ..pipeline.manager import (
     PageDiagnostics,
     PresetEntry,
@@ -41,14 +46,14 @@ from ..pipeline.manager import (
     diagnose_page_outcome,
 )
 from ..pipeline.plan import compile_plan
-from ..storage.files import log, settings
+from ..storage.files import atomic, digest, log, project_bytes, project_path, settings
 from .anim import AnimationDriver, TooltipController
 from .controls import Controls, EDITOR_KEYS, read
 from .dispatch import FileJobs, Wakeup
 from .editor import Editor, read_document
 from .model import Pairs, Preferences, Tasks, _PREVIEW_TASKS
 from .pipeline_panel import PipelinePanel
-from .pages import PageStore, ReadyPage, read_saved
+from .pages import PageStore, ReadyPage, read_existing_project, read_saved
 from .remake_view import RemakeView
 from .sidebar import Folder, SidebarWidget
 from .status_bar import StatusBarWidget
@@ -88,6 +93,36 @@ def _parse_progress(text: str) -> tuple[int, int]:
     return 0, 0
 
 
+@dataclass
+class _ReplaceSave(Save):
+    """Atomically replace an existing page MRP and exported image after verifying digests."""
+
+    image_target: Path | None = None
+    output_cfg: Any = None
+
+    def write(self, token):
+        data = project_bytes(
+            self.layers, self.raw, self.top, saved=self.image_target, metadata=self.metadata
+        )
+        if not self.journaled:
+            atomic(self.recovery, data)
+            self.journaled = True
+        token.check_cancelled(PipelineStage.EXPORT)
+        if self.target:
+            prev = digest(self.target) if self.target.is_file() else None
+            atomic(self.target, data, previous=prev)
+        if (
+            self.image_target is not None
+            and self.output_cfg is not None
+            and not self.image_target.is_symlink()
+            and self.image_target.is_file()
+        ):
+            ext = self.image_target.suffix.lstrip(".").lower()
+            img_bytes = encode(self.layers.flattened, ext, self.output_cfg)
+            atomic(self.image_target, img_bytes, previous=digest(self.image_target))
+        return self.target or self.recovery
+
+
 class Window(Editor, QMainWindow):
     def __init__(self, path, models=None, *, extensions=()):
         super().__init__()
@@ -121,6 +156,15 @@ class Window(Editor, QMainWindow):
         self.inspecting = False
         self.message = ""
         self._closing = False
+        self._batch_edit_seq = 0
+        self._batch_load_pending = False
+        self._suppress_tab_auto_open = False
+        self._waiting_batch_page_id = None
+        self._batch_cfg = None
+        self._batch_pending_pids = set()
+        self._batch_project_paths = {}
+        self._batch_image_paths = {}
+        self._page_done_events = SimpleQueue()
         self._pipeline_seq = 0
         self._diag_keys = {}
         self._render_target = None
@@ -298,11 +342,37 @@ class Window(Editor, QMainWindow):
             shortcut.setEnabled(idx not in (2, 3))
         if idx != 0 and hasattr(self, "candidate"):
             self.candidate.hide()
-        if idx == 1 and hasattr(self, "sync_editor_chrome"):
-            self.sync_editor_chrome()
+        if idx == 1:
+            if (
+                self._is_batch_running()
+                and self.canvas.doc is None
+                and not self._batch_load_pending
+                and not self._suppress_tab_auto_open
+            ):
+                self._auto_open_editor_during_batch()
+            if hasattr(self, "sync_editor_chrome"):
+                self.sync_editor_chrome()
         if idx == 3 and hasattr(self, "pipeline_panel"):
             self.sync_pipeline_panel()
             self._refresh_presets()
+
+    def _auto_open_editor_during_batch(self):
+        saved = self.saved_pages | self.editor_queue_model._saved_ids
+        i = self.current()
+        if 0 <= i < len(self.pairs.rows):
+            cur_pair = self.pairs.rows[i]
+            if cur_pair.raw.page_id in saved and cur_pair.top and not cur_pair.decision.excluded:
+                self.preview(browse=True)
+                return
+        for src_row, pair in enumerate(self.pairs.rows):
+            if pair.raw.page_id in saved and pair.top and not pair.decision.excluded:
+                self._select_source_row(src_row)
+                self.preview(browse=True)
+                return
+        if 0 <= i < len(self.pairs.rows):
+            cur_pair = self.pairs.rows[i]
+            if cur_pair.raw.page_id in self._batch_pending_pids:
+                self._waiting_batch_page_id = cur_pair.raw.page_id
 
     def _on_output_dir_changed(self, text: str):
         self._clear_page_cache()
@@ -596,7 +666,11 @@ class Window(Editor, QMainWindow):
 
     def clear_preview(self, *, stash: bool = True):
         self.seq += 1
+        self._batch_edit_seq += 1
+        self._batch_load_pending = False
+        self._waiting_batch_page_id = None
         self.files.cancel("prefetch")
+        self.files.cancel("batch_editor_open")
         self.ed_loading_thumb.clear()
         self.ed_loading_thumb.hide()
         if stash:
@@ -624,6 +698,9 @@ class Window(Editor, QMainWindow):
         self._clear_page_cache()
         self.pairs = Pairs()
         self.saved_pages.clear()
+        self._batch_pending_pids.clear()
+        self._batch_project_paths.clear()
+        self._batch_image_paths.clear()
         self.editor_queue_model.refresh()
         self.failed_rows.clear()
         self._page_reports.clear()
@@ -788,9 +865,57 @@ class Window(Editor, QMainWindow):
             name, _, token, _, start = self.tasks.current
             self._poll_running_task(name, token, start)
 
+    def _drain_page_done_events(self):
+        while True:
+            try:
+                pages, root, job, row_item = self._page_done_events.get_nowait()
+            except Empty:
+                return
+            if self._closing:
+                return
+            if self.pairs.pages is not pages or self.paths[2].text().strip() != str(root).strip():
+                continue
+            if hasattr(job.pair, "raw"):
+                self._handle_page_done(
+                    job.pair.raw.page_id,
+                    row_item,
+                    job.paths.get("project"),
+                    job.paths.get("image"),
+                )
+
+    def _handle_page_done(self, pid, row_item, proj_path, image_path=None):
+        self._batch_pending_pids.discard(pid)
+        status = row_item.get("status")
+        src_idx = self.editor_queue_model.by_id.get(pid, -1)
+        if status in ("completed", "needs_review", "reused"):
+            self.saved_pages.add(pid)
+            if proj_path is not None:
+                self._batch_project_paths[pid] = proj_path
+            if image_path is not None:
+                self._batch_image_paths[pid] = image_path
+            if src_idx >= 0:
+                self.failed_rows.discard(src_idx)
+            self.editor_queue_model.mark_saved(pid)
+            waiting = self._waiting_batch_page_id == pid or self.identity == pid
+            if self.stack.currentIndex() == 1 and self.canvas.doc is None and waiting:
+                if src_idx >= 0 and self.current() != src_idx:
+                    self._select_source_row(src_idx)
+                self.preview(browse=True)
+            return
+        if status == "failed":
+            if src_idx >= 0:
+                self.failed_rows.add(src_idx)
+            if self.stack.currentIndex() == 1 and self.canvas.doc is None and (
+                self._waiting_batch_page_id == pid or self.identity == pid
+            ):
+                self._waiting_batch_page_id = None
+                self.sync_editor_chrome()
+                self.say(self.trx("该页重嵌失败", "Page remake failed"))
+
     def tick(self):
         if self._closing:
             return
+        self._drain_page_done_events()
         pending = len(self.saves.pending)
         self.saves.poll(self.say)
         if len(self.saves.pending) != pending:
@@ -829,12 +954,18 @@ class Window(Editor, QMainWindow):
             self.fail(exc, task=name)
         finally:
             self._completing = False
+            if name in ("export", "preflight") and not self._is_batch_running():
+                self._batch_cfg = None
+                self._batch_pending_pids.clear()
+                self._batch_project_paths.clear()
+                self._batch_image_paths.clear()
+                self._waiting_batch_page_id = None
             if self.tasks.current and self.tasks.current[1].done():
                 self.wakeup.post()
             elif self.queue and not self.tasks.current:
                 self.wakeup.post()
             if not self._closing:
-                if name == "preview" and not self.canvas.doc:
+                if (name == "preview" and not self.canvas.doc) or name in ("export", "preflight"):
                     self.sync_editor_chrome()
                 if hasattr(self, "pipeline_panel"):
                     cur = self.tasks.current
@@ -889,6 +1020,9 @@ class Window(Editor, QMainWindow):
         self._clear_page_cache()
         self.pairs.install(*result)
         self.saved_pages.clear()
+        self._batch_pending_pids.clear()
+        self._batch_project_paths.clear()
+        self._batch_image_paths.clear()
         self.editor_queue_model.refresh()
         self.failed_rows.clear()
         self._page_reports.clear()
@@ -925,6 +1059,8 @@ class Window(Editor, QMainWindow):
         if i < 0:
             return self.say(self.trx("请先选择一页", "Select a page"))
         pair = self.pairs.rows[i]
+        if self._is_batch_running():
+            return self._preview_during_batch(pair, stage=stage, browse=browse)
         if self.tasks.current and self.tasks.current[0] not in _PREVIEW_TASKS:
             return
         same_dirty = bool(
@@ -958,6 +1094,135 @@ class Window(Editor, QMainWindow):
 
         self.submit("preview", render, lambda result: self._accept_preview(seq, pair, result))
         self.show_loading_thumb(self.identity)
+
+    def _preview_during_batch(self, pair, *, stage=None, browse=False):
+        if stage is not None or not browse:
+            return self.say(
+                self.trx(
+                    "批量重制进行中，暂不可单独重嵌；可继续编辑已重嵌页面",
+                    "Batch running; single-page remake paused. You can still edit completed pages.",
+                )
+            )
+        pid = pair.raw.page_id
+        if self.canvas.doc is not None and not self.inspecting and self.canvas.doc.raw.page_id == pid:
+            self.identity = pid
+            self.stack.setCurrentIndex(1)
+            self.sync_editor_chrome()
+            return
+        if self.canvas.doc is not None and self.canvas.doc.raw.page_id != pid and not self.can_switch_page():
+            return self.sync_editor_chrome()
+        self.clear_preview()
+        self.identity = pid
+        self.title.setText(pair.raw.relative_path)
+        self._switch_to_editor_tab()
+        if not pair.top or pair.decision.excluded:
+            self.sync_editor_chrome()
+            return self.say(self.state_text("excluded" if pair.decision.excluded else "unmatched"))
+        cur_cfg = self._current_cfg_safe()
+        cur_key = self._safe_preview_signature(pair, cur_cfg)
+        cached = self.pages.get(pid)
+        if cached and cached.doc.raw == pair.raw and cached.doc.top == pair.top:
+            if cached.doc.version != cached.doc.layers.edit_version or (
+                cur_key is not None and cached.valid(cur_key, pair)
+            ):
+                return self._attach_batch_page(cached, cur_cfg, cur_key)
+        pending_page = self._pending_save_page(pair, cur_key)
+        if pending_page is not None:
+            return self._attach_batch_page(pending_page, cur_cfg, cur_key)
+        output = self.paths[2].text().strip()
+        if pid in self._batch_pending_pids or not output:
+            self._waiting_batch_page_id = pid
+            self.sync_editor_chrome()
+            return self.say(
+                self.trx(
+                    "该页尚未重嵌，批量到达后将自动载入；可先在右侧队列选择已重嵌页面编辑",
+                    "Page not remade yet; it will load automatically once processed, or pick a completed page.",
+                )
+            )
+        self._load_batch_editor_page(pair, cur_cfg, cur_key, output)
+
+    def _switch_to_editor_tab(self):
+        self._suppress_tab_auto_open = True
+        try:
+            self.stack.setCurrentIndex(1)
+        finally:
+            self._suppress_tab_auto_open = False
+
+    def _safe_preview_signature(self, pair, cfg):
+        try:
+            return self.preview_signature(pair, cfg)
+        except (EngineError, ValueError):
+            return None
+
+    def _pending_save_page(self, pair, key):
+        best = None
+        for save_key, entry in (*self.saves.pending.items(), *self.saves.failed.items()):
+            item = entry[2] if isinstance(entry, tuple) else entry
+            if item.raw == pair.raw and item.top == pair.top:
+                if best is None or save_key[1] > best[0]:
+                    best = (save_key[1], item)
+        if best is None:
+            return None
+        item = best[1]
+        owner = item.owner()
+        doc = owner if (owner is not None and owner.raw == pair.raw) else Document(
+            item.layers, pair.raw, pair.top, item.metadata
+        )
+        return ReadyPage(key, doc, "reused", ("MRP",))
+
+    def _attach_batch_page(self, page, cfg, key):
+        pid = page.doc.raw.page_id
+        self._batch_load_pending = False
+        self._waiting_batch_page_id = None
+        self.pages.discard(pid)
+        self.active_page = page
+        self.preview_key = key
+        self._canvas_cfg = cfg
+        self.canvas.attach(page.doc)
+        self.display((self.canvas.composite_image(), page.state, page.devices))
+        log("info", "editor_batch_page_opened", page_id=str(pid))
+
+    def _load_batch_editor_page(self, pair, cur_cfg, cur_key, output):
+        pid = pair.raw.page_id
+        self._batch_edit_seq += 1
+        seq = self._batch_edit_seq
+        self._batch_load_pending = True
+        self.sync_editor_chrome()
+        batch_cfg = self._batch_cfg
+        batch_key = self._safe_preview_signature(pair, batch_cfg) if batch_cfg is not None else None
+        mrp_hint = self._batch_project_paths.get(pid)
+        models = self.tasks.models
+
+        def read(stop):
+            if stop.is_set():
+                return None
+            if cur_key is not None:
+                found = read_saved(pair, cur_key, cur_cfg, output, models, stop.is_set)
+                if found is not None:
+                    return found
+            if batch_key is not None and batch_cfg is not None and batch_cfg != cur_cfg:
+                found = read_saved(pair, batch_key, batch_cfg, output, models, stop.is_set)
+                if found is not None:
+                    return replace(found, key=cur_key or batch_key)
+            return read_existing_project(pair, cur_key or batch_key, output, stop.is_set, mrp_hint=mrp_hint)
+
+        def apply(page):
+            if self._closing or seq != self._batch_edit_seq or self.identity != pid:
+                return
+            self._batch_load_pending = False
+            if page is None:
+                self._waiting_batch_page_id = pid
+                self.canvas.attach(None)
+                self.say(
+                    self.trx(
+                        "该页尚未重嵌，批量到达后将自动载入；可先在右侧队列选择已重嵌页面编辑",
+                        "Page not remade yet; it will load automatically once processed, or pick a completed page.",
+                    )
+                )
+                return
+            self._attach_batch_page(page, cur_cfg, cur_key or page.key)
+
+        self.files.submit("batch_editor_open", read, apply)
 
     @staticmethod
     def _render_preview(work, token, stage, pair, key):
@@ -1073,6 +1338,18 @@ class Window(Editor, QMainWindow):
             if "raw_sha256" not in metadata:
                 self.say(self.trx("旧工程未记录底图指纹，请核对原图", "Legacy project · verify original"))
 
+        if self._is_batch_running():
+            self._batch_edit_seq += 1
+            seq = self._batch_edit_seq
+
+            def apply(loaded):
+                if self._closing or seq != self._batch_edit_seq or loaded is None:
+                    return
+                show(loaded)
+                log("info", "editor_mrp_reopened_during_batch", path=path.name)
+
+            self.files.submit("batch_editor_open", lambda stop: None if stop.is_set() else load(), apply)
+            return
         self.submit("open", load, show)
 
     def counts(self, states):
@@ -1143,6 +1420,8 @@ class Window(Editor, QMainWindow):
     def export(self, all_pages=False):
         if self.stack.currentIndex() == 1 and self.inspecting:
             return self.save_as()
+        if self._is_batch_running() and not all_pages and self.stack.currentIndex() == 1:
+            return self._save_editor_during_batch()
         i = self.current()
         if not self.paths[2].text().strip() or not self.pairs.rows or (not all_pages and i < 0):
             return self.say(self.trx("请选择页面与输出目录", "Select pages and an output folder"))
@@ -1181,6 +1460,75 @@ class Window(Editor, QMainWindow):
         if not busy:
             self.start_next()
 
+    def _resolve_batch_image_target(self, doc, pid, out_root: Path) -> Path | None:
+        cand = self._batch_image_paths.get(pid)
+        if cand is None:
+            raw_saved = (doc.meta or {}).get("saved_png_path")
+            if raw_saved:
+                cand = Path(raw_saved)
+        if cand is None or cand.is_symlink() or not cand.is_file():
+            return None
+        if not cand.resolve().is_relative_to(out_root):
+            return None
+        ext = cand.suffix.lstrip(".").lower()
+        return cand if ext in ENCODERS else None
+
+    def _save_editor_during_batch(self):
+        doc = self.canvas.doc
+        if doc is None:
+            return self.say(self.trx("当前页尚未加载完成，暂不可保存", "Current page is not loaded yet"))
+        out_text = self.paths[2].text().strip()
+        if not out_text:
+            return self.say(self.trx("请选择输出目录", "Select an output folder"))
+        out_root = Path(out_text).resolve()
+        pid = doc.raw.page_id
+        mrp_path = self._batch_project_paths.get(pid)
+        if mrp_path is None or not mrp_path.is_file():
+            mrp_path = project_path(out_root, doc.raw)
+        saved_known = (
+            pid in self.saved_pages
+            or pid in self.editor_queue_model._saved_ids
+            or mrp_path.is_file()
+        )
+        if pid in self._batch_pending_pids or not saved_known:
+            self.stash()
+            return self.say(
+                self.trx(
+                    "该页尚未由批量输出工程文件，已保存为恢复副本",
+                    "Page MRP not created by batch yet; saved recovery copy",
+                )
+            )
+        doc.finish()
+        key = (doc.id, doc.version, mrp_path)
+        if key in self.saves.pending:
+            return
+        if key in self.saves.failed:
+            self.saves.enqueue(key, self.saves.failed.pop(key))
+        else:
+            recovery = self.saves.folder / f"{doc.id}-{doc.version}-{uuid4().hex[:8]}.mrp"
+            image_target = self._resolve_batch_image_target(doc, pid, out_root)
+            output_cfg = (self._batch_cfg or self._current_cfg_safe()).output
+            snapshot = _ReplaceSave(
+                ref(doc),
+                doc.freeze(),
+                doc.raw,
+                doc.top,
+                doc.meta,
+                recovery,
+                mrp_path,
+                image_target=image_target,
+                output_cfg=output_cfg,
+            )
+            self.saves.enqueue(key, snapshot)
+        log("info", "editor_batch_save_submitted", page_id=str(pid), version=doc.version)
+        self.sync_editor_chrome()
+        self.say(
+            self.trx(
+                "已保存编辑到工程文件（批量重制仍在后台进行）",
+                "Saved edits to project file (batch remake still running)",
+            )
+        )
+
     def confirm(self, planned):
         jobs, root, cfg = planned
         tally = Counter("unmatched" if j.status == "unpaired" else j.status for j in jobs)
@@ -1194,6 +1542,22 @@ class Window(Editor, QMainWindow):
             return
         self.flow = Flow()
         pages = self.pairs.pages
+        self._batch_cfg = cfg
+        self._batch_pending_pids = {
+            j.pair.raw.page_id
+            for j in jobs
+            if hasattr(j.pair, "raw")
+            and (
+                j.status in ("ready", "resume")
+                or (policy in ("overwrite", "version") and j.status == "conflict")
+            )
+        }
+
+        def on_page_done(job, row_item):
+            if self._closing:
+                return
+            self._page_done_events.put((pages, root, job, row_item))
+            self.wakeup.post()
 
         def run(w, t, n, u, p):
             current = jobs
@@ -1204,13 +1568,16 @@ class Window(Editor, QMainWindow):
                 for job in current:
                     if job.status == "conflict":
                         job.status = "ready"
-            result = self.flow.run(w, current, policy, t, n)
+            result = self.flow.run(w, current, policy, t, n, on_page_done=on_page_done)
             return result, current
 
         def complete(outcome):
             if self._closing:
                 return
             result, current = outcome
+            self._batch_cfg = None
+            self._batch_pending_pids.clear()
+            self._waiting_batch_page_id = None
             failed = [
                 job
                 for job, row_item in zip(current, result["rows"], strict=True)
@@ -1222,6 +1589,9 @@ class Window(Editor, QMainWindow):
             self.finished(result, current if same_book else ())
 
         self.submit("export", run, complete, cfg_override=cfg)
+        if not self._is_batch_running():
+            self._batch_cfg = None
+            self._batch_pending_pids.clear()
 
     def decide(self, summary, jobs, cfg):
         tr = self.trx
@@ -1264,6 +1634,7 @@ class Window(Editor, QMainWindow):
                 status = row_item.get("status")
                 if status in ok_statuses:
                     self.saved_pages.add(pid)
+                    self.editor_queue_model.mark_saved(pid)
                     self.failed_rows.discard(idx_by_id.get(pid, -1))
                 elif status == "failed" and pid in idx_by_id:
                     self.failed_rows.add(idx_by_id[pid])
@@ -1275,6 +1646,7 @@ class Window(Editor, QMainWindow):
                 if (page and pair.raw.relative_path == page) or (name and pair.raw.display_name == name):
                     if status in ok_statuses:
                         self.saved_pages.add(pair.raw.page_id)
+                        self.editor_queue_model.mark_saved(pair.raw.page_id)
                         self.failed_rows.discard(idx)
                     elif status == "failed":
                         self.failed_rows.add(idx)
@@ -1681,7 +2053,7 @@ class Window(Editor, QMainWindow):
             return
         pair = self.pairs.rows[i]
         if self.canvas.doc is None or self.canvas.doc.raw.page_id != pair.raw.page_id:
-            self.preview()
+            self.preview(browse=self._is_batch_running())
 
     def closeEvent(self, event):  # noqa: N802
         if self.model.closed:

@@ -1,4 +1,6 @@
 """Batch matching with threshold-independent feature and matrix caches."""
+from concurrent.futures import ThreadPoolExecutor
+import os
 import time
 import numpy as np
 
@@ -19,12 +21,32 @@ MODELS = {AlgorithmId.MATCHER_RESNET50: "matcher_resnet50.onnx",
           AlgorithmId.MATCHER_DINOV2: "dinov2_vits14.onnx"}
 
 
-def extract_batch(manager, pages, model, token):
-    tensor = preprocess_imagenet_letterbox_rgb([load_rgb(page) for page in pages])
+def _load_pages(pages, token):
+    if token:
+        token.check_cancelled(PipelineStage.MATCH)
+    if len(pages) < 2:
+        return [load_rgb(page) for page in pages]
+    workers = min(len(pages), os.cpu_count() or 4, 8)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(load_rgb, pages))
+
+
+def _prepare_batch_tensor(pages, token):
+    rgbs = _load_pages(pages, token)
+    if token:
+        token.check_cancelled(PipelineStage.MATCH)
+    return preprocess_imagenet_letterbox_rgb(rgbs)
+
+
+def _infer_batch(manager, tensor, model, token):
     out = manager.run_batch(model, tensor, cancel_token=token)
     features = (extract_dinov2_cls_embedding(out["last_hidden_state"])
                 if model == MODELS[AlgorithmId.MATCHER_DINOV2] else out["embedding"])
     return l2_normalize_embeddings(features)
+
+
+def extract_batch(manager, pages, model, token):
+    return _infer_batch(manager, _prepare_batch_tensor(pages, token), model, token)
 
 
 def score_matrix(raw_features, top_features):
@@ -60,9 +82,39 @@ class MatchEngine:
         self.matrix_hit = False
         self.device = "cpu"
 
+    def _store_batch(self, batch, features, table):
+        for key, vec in zip(batch, features, strict=True):
+            table[key] = vec.copy()
+            self.cache.put(key, table[key], size_bytes=vec.nbytes)
+        self.extracted += len(batch)
+
+    def _features_prefetch(self, batches, missing, model, token, steps, table):
+        if token:
+            token.check_cancelled(PipelineStage.MATCH)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="match-prefetch") as prefetcher:
+            next_fut = prefetcher.submit(_prepare_batch_tensor, [missing[k] for k in batches[0]], token)
+            try:
+                for idx, batch in enumerate(batches):
+                    if token:
+                        token.check_cancelled(PipelineStage.MATCH)
+                    tensor = next_fut.result()
+                    next_fut = None
+                    if idx + 1 < len(batches) and not (token and token.is_cancelled()):
+                        next_fut = prefetcher.submit(
+                            _prepare_batch_tensor, [missing[k] for k in batches[idx + 1]], token
+                        )
+                    features = steps.run("match.features", _infer_batch, self.manager, tensor, model, token)
+                    if token:
+                        token.check_cancelled(PipelineStage.MATCH)
+                    self._store_batch(batch, features, table)
+            except BaseException:
+                if next_fut is not None:
+                    next_fut.cancel()
+                raise
+
     def _features(self, pages, keys, model, token, steps):
         table, missing = {}, {}
-        for page,key in zip(pages,keys):
+        for page, key in zip(pages, keys):
             if key in table or key in missing:
                 continue
             cached = self.cache.get(key)
@@ -71,18 +123,18 @@ class MatchEngine:
             else:
                 table[key] = cached
         pending = list(missing)
-        for start in range(0,len(pending),self.batch_size):
-            if token:
-                token.check_cancelled(PipelineStage.MATCH)
-            batch = pending[start:start+self.batch_size]
-            features = steps.run("match.features", extract_batch, self.manager,
-                                 [missing[key] for key in batch], model, token)
-            if token:
-                token.check_cancelled(PipelineStage.MATCH)
-            for key,vec in zip(batch, features, strict=True):
-                table[key] = vec.copy()
-                self.cache.put(key, table[key], size_bytes=vec.nbytes)
-            self.extracted += len(batch)
+        batches = [pending[start:start + self.batch_size] for start in range(0, len(pending), self.batch_size)]
+        if "match.features" not in steps.bound and len(batches) > 1:
+            self._features_prefetch(batches, missing, model, token, steps, table)
+        else:
+            for batch in batches:
+                if token:
+                    token.check_cancelled(PipelineStage.MATCH)
+                features = steps.run("match.features", extract_batch, self.manager,
+                                     [missing[key] for key in batch], model, token)
+                if token:
+                    token.check_cancelled(PipelineStage.MATCH)
+                self._store_batch(batch, features, table)
         return np.stack([table[k] for k in keys])
 
     def similarity(self, raw, tops, matcher_id, token=None, *, steps=None):
