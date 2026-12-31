@@ -7,6 +7,7 @@ persisted, printed, or leaked into output JSON reports.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
@@ -24,15 +25,31 @@ import sys
 import time
 import tracemalloc
 from typing import Any, Callable
+from unittest.mock import patch as mock_patch
 
 import cv2
 import numpy as np
 from PIL import Image
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SRC_DIR = PROJECT_ROOT / "src"
-if str(_SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(_SRC_DIR))
+
+
+def _benchmark_source() -> Path:
+    """Respect a baseline supplied on PYTHONPATH before falling back to this checkout."""
+    requested = os.environ.get("MANGA_BENCH_SRC")
+    if requested:
+        src = Path(requested).resolve()
+    else:
+        src = next((Path(p).resolve() for p in sys.path if Path(p).name == "src"
+                    and (Path(p) / "manga_remake/__init__.py").is_file()), PROJECT_ROOT / "src")
+    if not (src / "manga_remake/__init__.py").is_file():
+        raise ImportError("Invalid benchmark source")
+    if sys.path[:1] != [str(src)]:
+        sys.path.insert(0, str(src))
+    return src
+
+
+_SRC_DIR = _benchmark_source()
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -204,7 +221,24 @@ def _module_version(name: str) -> str | None:
     return str(getattr(mod, "__version__", "unknown"))
 
 
+def verified_source_digest(src: Path) -> str:
+    """Fail on mixed imports. Identify exported source trees even without .git."""
+    package = src.resolve() / "manga_remake"
+    for name, mod in tuple(sys.modules.items()):
+        if name == "manga_remake" or name.startswith("manga_remake."):
+            file = getattr(mod, "__file__", None)
+            if not file or not Path(file).resolve().is_relative_to(package):
+                raise RuntimeError("Unexpected benchmark source for " + name)
+    digest = hashlib.sha256()
+    for file in sorted(package.rglob("*.py")):
+        digest.update(file.relative_to(package).as_posix().encode("utf8") + b"\0")
+        digest.update(hashlib.sha256(file.read_bytes().replace(b"\r\n", b"\n")).digest())
+    return digest.hexdigest()
+
+
 def _probe_git_summary(repo_dir: Path) -> dict[str, Any]:
+    if not (repo_dir / ".git").exists():
+        return {"available": False, "sha": None, "dirty": None, "dirty_count": None}
     try:
         head = subprocess.run(
             ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
@@ -339,7 +373,8 @@ def collect_metadata(
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "os": {"system": platform.system(), "release": platform.release(), "machine": platform.machine()},
         "python": platform.python_version(),
-        "git": _probe_git_summary(PROJECT_ROOT),
+        "git": _probe_git_summary(_SRC_DIR.parent),
+        "source_sha256": verified_source_digest(_SRC_DIR),
         "libraries": libs,
         "models_manifest": _model_manifest_summary(),
         "runtime": _probe_device_and_threads(),
@@ -821,6 +856,10 @@ def _extract_coarse_metrics(rep: Any) -> dict[str, Any] | None:
     out: dict[str, Any] = {}
     if isinstance(coarse_dict, dict) and "mae_after" in coarse_dict and coarse_dict["mae_after"] is not None:
         out["mae_after"] = round(float(coarse_dict["mae_after"]), 6)
+    if isinstance(coarse_dict, dict):
+        for key in ("inliers", "patch_inliers"):
+            if key in coarse_dict:
+                out[key] = int(coarse_dict[key])
     if actual_alg is not None:
         out["route"] = str(actual_alg)
     if coarse_ms is not None:
@@ -828,29 +867,49 @@ def _extract_coarse_metrics(rep: Any) -> dict[str, Any] | None:
     return out or None
 
 
-def _extract_cached_stage_results(cache: Any, page_id: Any) -> tuple[AlignResult | None, MaskResult | None]:
-    """Extract the most recent AlignResult and MaskResult for `page_id` from runner cache."""
-    align_res: AlignResult | None = None
-    mask_res: MaskResult | None = None
-    items = getattr(cache, "_items", None)
-    if not items:
-        return None, None
-    for entry_val, _size in reversed(list(items.values())):
-        if not isinstance(entry_val, tuple) or len(entry_val) != 2:
-            continue
-        outputs, rep = entry_val
-        if not isinstance(outputs, dict):
-            continue
-        rep_pid = getattr(rep, "page_id", None)
-        if page_id is not None and rep_pid is not None and rep_pid != page_id:
-            continue
-        if align_res is None and isinstance(outputs.get("align_result"), AlignResult):
-            align_res = outputs["align_result"]
-        if mask_res is None and isinstance(outputs.get("mask_result"), MaskResult):
-            mask_res = outputs["mask_result"]
-        if align_res is not None and mask_res is not None:
-            break
-    return align_res, mask_res
+@contextmanager
+def capture_render(runner):
+    """Observe one serial benchmark render, including stages deliberately not cached."""
+    raw = {}
+    traces = {}
+    run_stage = runner._run_stage
+
+    def capture_stage(*args, **kwargs):
+        result = run_stage(*args, **kwargs)
+        for key in ("align_result", "mask_result"):
+            if key in result[0]:
+                raw[key] = result[0][key]
+        return result
+
+    def trace(fn, key):
+        def record(src, dst, *args, **kwargs):
+            matrix, ids = fn(src, dst, *args, **kwargs)
+            # Hash indices and corresponding ordered points. Never persist coordinates.
+            traces[key] = (len(ids), _sha256_bytes(ids.astype("<i8")),
+                           _sha256_bytes(src[ids]), _sha256_bytes(dst[ids]))
+            return matrix, ids
+        return record
+
+    with mock_patch.object(runner, "_run_stage", capture_stage), \
+         mock_patch.object(patch, "ransac", trace(patch.ransac, "patch_inliers")), \
+         mock_patch.object(geometry, "ransac", trace(geometry.ransac, "inliers")):
+        yield raw, traces
+
+
+def captured_bundle(out, evidence, *, locked, stage_ids=None):
+    raw, traces = evidence
+    bundle = _build_enriched_bundle(out, align_result=raw.get("align_result"),
+                                    mask_result=raw.get("mask_result"), locked=locked, stage_ids=stage_ids)
+    errors = []
+    if raw.get("align_result") is None or raw.get("mask_result") is None:
+        errors.append("missing_stage_result")
+    coarse_info = out.reports[0].details.get("coarse", {}) if out.reports else {}
+    counts = {key: coarse_info[key] for key in ("inliers", "patch_inliers") if key in coarse_info}
+    if counts != {key: value[0] for key, value in traces.items()}:
+        errors.append("inlier_trace_mismatch")
+    bundle["inliers"] = traces or None
+    bundle["evidence_errors"] = errors
+    return bundle
 
 
 def _build_enriched_bundle(
@@ -861,7 +920,7 @@ def _build_enriched_bundle(
     locked: bool | None = None,
     stage_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Combine PageOutcome with cached AlignResult/MaskResult to cover all 7 output arrays."""
+    """Combine PageOutcome and stage outputs to cover all seven arrays."""
     bundle = dict(_extract_bundle(result))
     if align_result is not None:
         bundle["aligned_top"] = align_result.aligned_top
@@ -893,9 +952,6 @@ def _extract_bundle(result: Any) -> dict[str, Any]:
     if isinstance(result, PageOutcome):
         layers = result.layers
         align_rep = result.reports[0] if result.reports else None
-        inliers = None
-        if align_rep and isinstance(align_rep.details, dict):
-            inliers = align_rep.details.get("coarse", {}).get("inliers")
         return {
             "aligned_top": layers.top if layers else None,
             "valid_mask": None,
@@ -909,7 +965,7 @@ def _extract_bundle(result: Any) -> dict[str, Any]:
             "actual_algorithm": align_rep.actual_algorithm if align_rep else None,
             "coarse_route": align_rep.actual_algorithm if align_rep else None,
             "valid_stats": None,
-            "inliers": inliers,
+            "inliers": None,  # A count is not evidence of the ordered inliers.
             "needs_review": result.status == PageBusinessStatus.NEEDS_REVIEW,
             "warning_codes": sorted(set(result.warnings)),
             "error_kind": result.error.code.value if result.error else None,
@@ -1021,7 +1077,7 @@ def validate_effective_render(
 ) -> dict[str, Any]:
     """Assert non-degenerate output, no silent full-top fallback, and optional all-miss check."""
     bundle = _extract_bundle(result)
-    reasons: list[str] = []
+    reasons = list(bundle.get("evidence_errors", ()))
     status = bundle.get("pair_status")
     if status not in ("completed", "needs_review"):
         reasons.append(f"invalid_status:{status}")
@@ -1115,9 +1171,38 @@ def _stage_semantics(digest):
     return stages
 
 
+def missing_evidence(digest):
+    """Validate required arrays by actual mask route, including two equally incomplete reports."""
+    stages = digest.get("stages", [])
+    route = stages[2].get("actual_algorithm") if len(stages) >= 3 else None
+    required = ["aligned_top", "valid_mask", "flattened"]
+    if route != AlgorithmId.MASK_FULL_TOP:
+        required.append("coverage_mask")
+        if digest.get("refine_route") != "align_only":
+            required.append("warped_prior")
+        if route not in (AlgorithmId.MASK_BLANK_PROJECT, "ctd_fallback", "ctd_dual"):
+            required.extend(("text_mask", "oob_mask"))
+    arrays = digest.get("arrays", {})
+    missing = ["arrays." + k for k in required if not (arrays.get(k) or {}).get("sha256")]
+    info = stages[0].get("coarse", {}) if stages else {}
+    alg = str(digest.get("actual_algorithm"))
+    # Legacy XFeat reports hashed a scalar count. Require the new count metadata
+    # alongside the separate ordered trace so a legacy hash cannot pass by itself.
+    if ("+patch_homography" in alg or alg == "resize+patch_check") and "patch_inliers" not in info:
+        missing.append("patch_inliers")
+    if "xfeat" in alg and "inliers" not in info:
+        missing.append("inliers")
+    if ("inliers" in info or "patch_inliers" in info) and not digest.get("inliers_digest"):
+        missing.append("inliers_digest")
+    return missing
+
+
 def compare_digests(expected: dict[str, Any], actual: dict[str, Any], *, page_id: str) -> dict[str, Any]:
     """Compare two zero-leakage render digests strictly; any 1 px change alters sha256."""
     mismatches: list[dict[str, Any]] = []
+    for side, digest in (("expected", expected), ("actual", actual)):
+        for field in missing_evidence(digest):
+            mismatches.append({"field": field, "missing": side})
     exp_arr = expected.get("arrays", {})
     act_arr = actual.get("arrays", {})
     for name, _, _ in _ARRAY_SPECS:
@@ -1616,10 +1701,11 @@ def _run_hot_config(
             for s, pair, inp in zip(samples, pairs, inputs_list, strict=True):
                 use_inp = use_render_inputs or (pair.raw.path is None)
                 timer.reset()
-                t0 = time.perf_counter()
-                out = force_recompute_render(work, pair, inp if use_inp else None, use_render_inputs=use_inp)
-                _maybe_gpu_sync(gpu_sync_diag)
-                dt_ms = (time.perf_counter() - t0) * 1000.0
+                with capture_render(work.runner) as evidence:
+                    t0 = time.perf_counter()
+                    out = force_recompute_render(work, pair, inp if use_inp else None, use_render_inputs=use_inp)
+                    _maybe_gpu_sync(gpu_sync_diag)
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
                 per_page_ms[s.page_id].append(dt_ms)
                 all_ms.append(dt_ms)
                 snap = timer.snapshot(dt_ms)
@@ -1633,11 +1719,8 @@ def _run_hot_config(
                         c_info = _extract_coarse_metrics(rep)
                         if c_info is not None:
                             coarse_by_page[s.page_id] = c_info
-                align_res, mask_res = _extract_cached_stage_results(work.runner.cache, out.page_id)
-                bundle = _build_enriched_bundle(
-                    out,
-                    align_result=align_res,
-                    mask_result=mask_res,
+                bundle = captured_bundle(
+                    out, evidence,
                     locked=pair.decision.locked if pair.decision else None,
                     stage_ids=stage_ids,
                 )
@@ -1646,9 +1729,8 @@ def _run_hot_config(
                     bundle, expected_mode=mode, expect_all_miss=True,
                     allow_full_top=allow_full_top, require_non_empty=s.page_id in ("target_005", "target_006"),
                 )
-                if align_res is None or mask_res is None:
-                    validation["passed"] = False
-                    validation["reasons"].append("missing_stage_result")
+                validation["reasons"].extend(missing_evidence(digests[s.page_id]))
+                validation["passed"] = not validation["reasons"]
                 trials[s.page_id].append(dict(digest=digests[s.page_id], validation=validation, elapsed_ms=dt_ms))
                 if s.page_id not in validations or validations[s.page_id]["passed"]:
                     validations[s.page_id] = validation
@@ -1742,7 +1824,7 @@ def run_cold_benchmark(
 ) -> dict[str, Any]:
     """Run cold-start timings in isolated fresh Python subprocesses."""
     trials: list[dict[str, Any]] = []
-    env = os.environ.copy()
+    env = dict(os.environ, MANGA_BENCH_SRC=str(_SRC_DIR))
     for idx in range(max(1, runs)):
         cmd = [sys.executable, "-m", "tools.reference.perf_algorithm", "--mode", "_cold_worker"]
         if models_dir is not None:
@@ -1982,7 +2064,7 @@ def _valid_trial(digest, validation):
             and digest.get("pair_status") in ("completed", "needs_review")
             and digest.get("error_kind") is None
             and all(name in arrays for name, _, _ in _ARRAY_SPECS)
-            and all((arrays.get(name) or {}).get("sha256") for name in ("aligned_top", "valid_mask", "flattened"))
+            and not missing_evidence(digest)
             and [s.get("stage_id") for s in stages] == list(_CANONICAL_STAGE_IDS)
             and all(s.get("cache_hit") is False for s in stages))
 
@@ -2226,7 +2308,7 @@ def main(argv: list[str] | None = None) -> int:
     payload = {"metadata": collect_metadata(selected), "suite_summary": suite.summary, "unverified": suite.unverified, **body}
     written = _write_report(payload, args.out)
     _emit_stdout_summary(args.mode, passed, written, summary)
-    return 0
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

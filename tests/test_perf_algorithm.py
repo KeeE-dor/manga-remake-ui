@@ -19,8 +19,8 @@ from manga_remake.domain.types import (
     VersionGuard,
 )
 from manga_remake.engines.align import coarse, geometry, patch, sampling
-from manga_remake.pipeline.cache import BoundedMemoryCache, StageCacheKey
 from tools.reference import perf_algorithm as pa
+from tools.reference.verify_matrix import check_reference
 
 
 def _base_bundle() -> dict:
@@ -201,7 +201,7 @@ def test_force_recompute_restores_state_on_exception() -> None:
     assert work.runner.recompute == "mask.coverage"
 
 
-def test_five_stages_distinct_with_coarse_metrics_and_seven_cached_arrays() -> None:
+def test_five_stages_distinct_with_coarse_metrics_and_seven_uncached_arrays() -> None:
     bundle = _base_bundle()
     bundle["reports"][0] = StageReport(
         None,
@@ -242,7 +242,9 @@ def test_five_stages_distinct_with_coarse_metrics_and_seven_cached_arrays() -> N
         def __init__(self) -> None:
             self.config = ConfigV2()
             self.recompute: str | None = None
-            self.cache = BoundedMemoryCache(max_entries=16)
+
+        def _run_stage(self, outputs, report):
+            return outputs, report, "key"
 
     class _FakeHotWorkspace:
         def __init__(self) -> None:
@@ -261,14 +263,8 @@ def test_five_stages_distinct_with_coarse_metrics_and_seven_cached_arrays() -> N
             )
             align_res = AlignResult(sample.top_rgb, valid_mask, "base_to_top_sampling", "identity", warped_prior=warped_prior, report=reps[0])
             mask_res = MaskResult(cov_mask, text_mask, oob_mask, "koharu_highres+hybrid", (h, w), reps[2])
-            self.runner.cache.put(
-                StageCacheKey("align.geometry", "1", (sample.page_id,), "full", "base_aligned", "m", "p"),
-                ({"align_result": align_res}, reps[0]),
-            )
-            self.runner.cache.put(
-                StageCacheKey("mask.coverage", "1", (sample.page_id,), "full", "base_aligned", "m", "p"),
-                ({"mask_result": mask_res}, reps[2]),
-            )
+            self.runner._run_stage({"align_result": align_res}, reps[0])
+            self.runner._run_stage({"mask_result": mask_res}, reps[2])
             layers = PageLayers(sample.base_rgb, sample.top_rgb, cov_mask, text_mask, sample.base_rgb.copy(), reps)
             return PageOutcome(pid, PageBusinessStatus.COMPLETED, VersionGuard("render", 1, 0), reps, layers=layers)
 
@@ -280,6 +276,7 @@ def test_five_stages_distinct_with_coarse_metrics_and_seven_cached_arrays() -> N
         use_render_inputs=True,
     )
     assert len(res["trials"][sample.page_id]) == 2
+    assert res["validations"][sample.page_id]["passed"]
     assert set(res["stages"].keys()) == {
         "align.geometry",
         "mask.detect_top",
@@ -432,3 +429,77 @@ def test_report_rejects_empty_matrix_changes_failed_validation_and_earlier_drift
         else:
             sec["trials"]["p"].pop()
         assert not pa.compare_reports(base, cand)["passed"], change
+
+
+def test_version_selection_and_identical_reference_fail_closed(monkeypatch):
+    monkeypatch.delenv("MANGA_BENCH_SRC", raising=False)
+    monkeypatch.setattr(pa, "PROJECT_ROOT", pa.PROJECT_ROOT / "other")
+    monkeypatch.setattr(pa.sys, "path", [str(pa._SRC_DIR)])
+    assert pa._benchmark_source() == pa._SRC_DIR
+    with pytest.raises(RuntimeError, match="Unexpected benchmark source"):
+        pa.verified_source_digest(pa.PROJECT_ROOT / "src")
+    with pytest.raises(ValueError, match="distinct"):
+        check_reference({"source_sha256": "same"}, "same", {"no_roma": None})
+    with pytest.raises(ValueError, match="Incomplete"):
+        check_reference({"source_sha256": "different"}, "same", {"no_roma": None})
+
+
+@pytest.mark.parametrize("key", ["aligned_top", "valid_mask", "warped_prior", "text_mask",
+                                  "coverage_mask", "oob_mask", "flattened"])
+def test_identical_missing_arrays_do_not_pass(key):
+    digest = pa.digest_render_result(_base_bundle())
+    digest["arrays"][key] = None
+    assert not pa.compare_digests(digest, digest, page_id="005")["passed"]
+    assert not pa._valid_trial(digest, {"passed": True})
+
+
+@pytest.mark.parametrize("mode", ["mask.blank_project", "mask.full_top"])
+def test_intentionally_absent_layers(mode):
+    digest = pa.digest_render_result(_base_bundle())
+    digest["stages"][2]["actual_algorithm"] = mode
+    digest["arrays"].update(text_mask=None, oob_mask=None)
+    if mode == "mask.full_top":
+        digest["arrays"].update(coverage_mask=None, warped_prior=None)
+    assert pa.compare_digests(digest, digest, page_id="005")["passed"]
+    digest["arrays"]["valid_mask"] = None
+    assert not pa.compare_digests(digest, digest, page_id="005")["passed"]
+
+
+def test_inlier_order_both_paths_and_exception_restore(monkeypatch):
+    class Runner:
+        def _run_stage(self):
+            return {}, None, "key"
+
+    runner = Runner()
+    points = np.arange(12, dtype=float).reshape(6, 2)
+    ids = np.array([1, 4, 5])
+
+    def fake(src, dst):
+        return None, ids.copy()
+
+    monkeypatch.setattr(patch, "ransac", fake)
+    monkeypatch.setattr(geometry, "ransac", fake)
+    digests = []
+    for _ in range(2):
+        with pa.capture_render(runner) as (_, traces):
+            patch.ransac(points, points)
+            geometry.ransac(points, points)
+        assert set(traces) == {"patch_inliers", "inliers"}
+        bundle = _base_bundle()
+        bundle["inliers"] = traces
+        bundle["actual_algorithm"] = "resize+patch_check"
+        digest = pa.digest_render_result(bundle)
+        assert "patch_inliers" in pa.missing_evidence(digest)
+        digest["stages"][0]["coarse"] = {"patch_inliers": 3, "inliers": 3}
+        assert not pa.missing_evidence(digest)
+        digests.append(digest)
+        ids[:] = ids[::-1]
+    result = pa.compare_digests(*digests, page_id="005")
+    assert [m["field"] for m in result["mismatches"]] == ["inliers_digest"]
+    digests[0]["inliers_digest"] = None
+    assert not pa.compare_digests(digests[0], digests[0], page_id="005")["passed"]
+    with pytest.raises(RuntimeError):
+        with pa.capture_render(runner):
+            raise RuntimeError("test")
+    assert patch.ransac is geometry.ransac is fake
+    assert "_run_stage" not in vars(runner)
