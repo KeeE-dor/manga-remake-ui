@@ -165,17 +165,19 @@ def preflight(work, pairs, root, action="render", policy="fail", token=None, edi
         if pair.decision.excluded or not pair.top:
             jobs.append(Job(pair, status="excluded" if pair.decision.excluded else "unpaired"))
             continue
-        paths = _paths(pair, root, cfg, action, "")
+        edited = (edits or {}).get(pair.raw.page_id)
         version = 1
-        while policy == "version" and any(p.exists() or p in used for p in paths.values()):
-            version += 1
-            paths = _paths(pair, root, cfg, action, f"_v{version}")
-        job = Job(pair, paths, key=_key(pair, signature), snapshot=(cfg, action))
-        job.edited = (edits or {}).get(pair.raw.page_id)
-        if job.edited is not None:
-            job.key = edited_key(job.key, job.edited)
-            if "manifest.json" in paths and "mask.png" not in paths:
+        while True:
+            suffix = "" if version == 1 else f"_v{version}"
+            paths = _paths(pair, root, cfg, action, suffix)
+            if edited is not None and "manifest.json" in paths and "mask.png" not in paths:
                 paths["mask.png"] = paths["manifest.json"].with_name("mask.png")
+            if policy != "version" or not any(p.exists() or p in used for p in paths.values()):
+                break
+            version += 1
+        job = Job(pair, paths, key=_key(pair, signature), snapshot=(cfg, action), edited=edited)
+        if edited is not None:
+            job.key = edited_key(job.key, edited)
         for path in paths.values():
             _safe(root, path, inputs)
             if path in used:

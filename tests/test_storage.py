@@ -236,3 +236,21 @@ def test_cli_142_pages_isolates_stale_input(tmp_path):
     assert not result["ok"] and result["counts"] == {"completed":141, "failed":1}
     assert result["rows"][70]["code"] == "input_changed" and not (dest/"071.png").exists()
     assert (dest/"142.png").read_bytes() == (top/"142.png").read_bytes()
+
+
+def test_versioned_full_top_skips_existing_edited_mask(setup):
+    from manga_remake.domain.config import AlgorithmId
+
+    work, pairs, root = setup
+    cfg = configured(work.runner.config, "text", "layers")
+    work.runner.config = replace(cfg, mask=replace(cfg.mask, model_id=AlgorithmId.MASK_FULL_TOP,
+                                                 manual_mode=False))
+    pair = pairs[0]
+    edits = {pair.raw.page_id: replace(work.render.return_value.layers, edit_version=1)}
+    first, = batch.preflight(work, pairs, root, edits=edits)
+    mask = first.paths["mask.png"]
+    mask.write_bytes(b"keep")
+    job, = batch.preflight(work, pairs, root, policy="version", edits=edits)
+    assert job.status == "ready" and job.paths["mask.png"] != mask
+    assert batch.execute(work, [job])["ok"]
+    assert mask.read_bytes() == b"keep"
