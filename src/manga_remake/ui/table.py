@@ -572,6 +572,10 @@ class EditorQueueModel(QAbstractListModel):
             return
         self._notify_status(page_id)
 
+    def mark_loaded(self, page_id) -> None:
+        """Reading a valid project does not resolve an outstanding review."""
+        self.mark_saved(page_id, review_reason=self._review_reasons.get(page_id))
+
     def mark_saved(self, page_id, *, review_reason: str | None = None) -> None:
         previous = self._load_failures.pop(page_id, None)
         prev_review = self._review_reasons.get(page_id)

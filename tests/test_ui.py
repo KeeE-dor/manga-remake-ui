@@ -357,7 +357,13 @@ def _edited_preview(window):
     return doc
 
 
-def test_retry_keeps_edited_mask_after_switch_and_rechecks_conflict(window):
+def test_retry_keeps_edited_mask_after_switch_and_rechecks_conflict(window, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+
+    # Keep the original file intact while retrying the failed export snapshot.
+    window.controls.desktop["auto_save"].setChecked(False)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Discard)
+
     import numpy as np
     from pathlib import Path
     from unittest.mock import Mock

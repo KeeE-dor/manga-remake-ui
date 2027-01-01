@@ -108,6 +108,14 @@ class _ReplaceSave(Save):
             return self._write_standalone(token)
         if self.image_target:
             paths = dict(project=self.target, image=self.image_target, receipt=paths["receipt"])
+        # Full-top exports gain a mask on the first edit. Verify it on later saves.
+        new_mask = None
+        if "manifest.json" in paths and "mask.png" not in paths and self.layers.mask is not None:
+            mask = paths["manifest.json"].with_name("mask.png")
+            if mask.exists():
+                paths["mask.png"] = mask
+            else:
+                new_mask = mask
         inputs = batch._input_roots([self])
         for path in paths.values():
             batch._safe(self.root, path, inputs)
@@ -131,6 +139,9 @@ class _ReplaceSave(Save):
                 raise FileExistsError("Incomplete export from a different revision")
         else:
             base = _project_key(self, self.cfg, self.models, None)
+        if new_mask is not None:
+            batch._safe(self.root, new_mask, inputs)
+            paths["mask.png"] = new_mask
         job = batch.Job(self, paths, previous=previous, editor_base_key=base,
                         key=batch.edited_key(base, self.layers))
         batch.commit(job, self._artifacts(job), token)
@@ -308,16 +319,27 @@ class Window(Editor, QMainWindow):
         for idx, field in enumerate(self.paths):
             field.folderDropped.connect(lambda path, i=idx: self._check_folder(i, path))
             field.textChanged.connect(lambda _, i=idx: self.files.cancel(f"folder_{i}"))
-        for field in self.paths[:2]:
-            field.textChanged.connect(self.invalidate)
+        self._input_paths = [field.text() for field in self.paths[:2]]
+        for idx, field in enumerate(self.paths[:2]):
+            field.textChanged.connect(partial(self._input_changed, idx))
         self.paths[2].textChanged.connect(self._on_output_dir_changed)
+
+    def _input_changed(self, index, text):
+        old = self._input_paths[index]
+        if text == old:
+            return
+        if not self._release_edited_page():
+            self.paths[index].setText(old)
+            return
+        self._input_paths[index] = text
+        self.invalidate()
 
     def _check_folder(self, index, path):
         def apply(valid):
             log("info", "folder_drop_checked", field=index, valid=valid)
             if valid:
                 self.paths[index].setText(path)
-                if 0 <= index < len(PathCache.FOLDER_SLOTS):
+                if self.paths[index].text() == str(path) and 0 <= index < len(PathCache.FOLDER_SLOTS):
                     self.path_cache.remember_folder(PathCache.FOLDER_SLOTS[index], str(path))
             else:
                 self.say(self.trx("请选择有效目录", "Select a valid folder"))
@@ -671,7 +693,7 @@ class Window(Editor, QMainWindow):
         if not p_idx.isValid():
             return False
         self.table.selectionModel().setCurrentIndex(p_idx, QItemSelectionModel.SelectionFlag.NoUpdate)
-        return True
+        return self.current() == src_row
 
     def _open_match_image(self, idx):
         if self.model.suspended:
@@ -890,6 +912,8 @@ class Window(Editor, QMainWindow):
         return [i for i, page in enumerate(self.pairs.pages) if page.page_id in page_ids]
 
     def _remove_from_match(self, selected):
+        if not self._release_edited_page():
+            return
         checked = self._checked_page_ids()
         removed = {self.pairs.rows[i].raw.page_id for i in selected}
         failed = {pair.raw.page_id for i, pair in enumerate(self.pairs.rows) if i in self.failed_rows}
@@ -938,6 +962,8 @@ class Window(Editor, QMainWindow):
             return
         if action == "trash":
             return self._remove_from_match(selected)
+        if not self._release_edited_page():
+            return
         for src_row in selected:
             if action == "lock" and self.pairs.rows[src_row].top is None:
                 continue
@@ -956,6 +982,8 @@ class Window(Editor, QMainWindow):
         current = self.pairs.rows[i].top
         if current is not None and current.page_id == target_id:
             self.candidate.hide()
+            return
+        if not self._release_edited_page():
             return
         changed = [i]
         if mode in ("swap", "transfer"):
@@ -990,8 +1018,16 @@ class Window(Editor, QMainWindow):
         self.populate()
         index = self.current()
         cur_pid = self.pairs.rows[index].raw.page_id if 0 <= index < len(self.pairs.rows) else None
-        if not self._navigating and self.identity and (index < 0 or cur_pid != self.identity):
-            self.clear_preview()
+        if self._navigating or not self.identity or cur_pid == self.identity:
+            return
+        doc = self.canvas.doc
+        if doc and doc.dirty:
+            if index < 0:
+                return  # Filtering can temporarily hide the edited row.
+            if not self._confirm_discard_edits():
+                self._select_source_row(self._doc_source_index(doc))
+                return
+        self.clear_preview()
 
     def configure(self, cfg, ui):
         logs_dir = str(self.prefs.path.parent / "logs")
@@ -1118,7 +1154,8 @@ class Window(Editor, QMainWindow):
         path = QFileDialog.getExistingDirectory(self, "", start_dir)
         if path:
             field.setText(path)
-            self.path_cache.remember_folder(slot, path)
+            if field.text() == path:
+                self.path_cache.remember_folder(slot, path)
 
     def pick_folder_index(self, idx: int):
         if 0 <= idx < len(self.paths):
@@ -1215,6 +1252,15 @@ class Window(Editor, QMainWindow):
         self.pages = PageStore()
         self.active_page = None
 
+    def _release_edited_page(self):
+        """Resolve dirty edits before changing the inputs, pairing, or active project."""
+        if not self.canvas.doc or not self.canvas.doc.dirty:
+            return True
+        if not self._confirm_discard_edits():
+            return False
+        self.clear_preview()
+        return True
+
     def clear_preview(self, *, hold=False):
         if hold:
             self.canvas.hold_frame()
@@ -1268,6 +1314,8 @@ class Window(Editor, QMainWindow):
             self.status_bar.dismiss_result()
 
     def invalidate(self):
+        if not self._release_edited_page():
+            return
         self.remake_view.reset_filter()
         self._reset_export_state()
         if self.tasks.current and self.tasks.current[0] in ("match", "preview", "preflight", "export"):
@@ -1347,6 +1395,8 @@ class Window(Editor, QMainWindow):
                     return
                 mode = "reuse"
             return self._handle_candidate_replace(target, mode)
+        if not self._release_edited_page():
+            return
         try:
             self.pairs.choose(i, action, target)
         except ValueError as exc:
@@ -1779,6 +1829,8 @@ class Window(Editor, QMainWindow):
         self._start_match(())
 
     def _start_match(self, checked_ids):
+        if not self._release_edited_page():
+            return
         pins = self.pairs.pins
         removed = frozenset(self._removed_raw)
         folder = self.model.disk.path.parent
@@ -1797,6 +1849,8 @@ class Window(Editor, QMainWindow):
         self._install_match(result, ())
 
     def _install_match(self, result, checked_ids):
+        if not self._release_edited_page():
+            return
         self.remake_view.reset_filter()
         self._reset_export_state()
         self._clear_page_cache()
@@ -1865,6 +1919,8 @@ class Window(Editor, QMainWindow):
         )
         if same_dirty and not self.confirm_unsaved_edit_replacement(stage or "remake"):
             return
+        if not same_dirty and not self._navigating and not self._release_edited_page():
+            return
         started = monotonic()
         pid = pair.raw.page_id
         browsing = bool(browse and not stage and pair.top and not pair.decision.excluded)
@@ -1926,7 +1982,7 @@ class Window(Editor, QMainWindow):
                 page, route = result
                 if page:
                     if page.proof:
-                        self.editor_queue_model.mark_saved(pid)
+                        self.editor_queue_model.mark_loaded(pid)
                     self._page_route = route
                     accept((key, page, None, page.outcome))
                 else:
@@ -2082,7 +2138,7 @@ class Window(Editor, QMainWindow):
                 )
                 return
             if page.proof:
-                self.editor_queue_model.mark_saved(pid)
+                self.editor_queue_model.mark_loaded(pid)
             self._attach_batch_page(page, cur_cfg, cur_key or page.key)
 
         self.files.submit("batch_editor_open", read, apply)
@@ -2272,6 +2328,8 @@ class Window(Editor, QMainWindow):
 
         def show(loaded):
             doc, result = loaded
+            if not self._release_edited_page():
+                return
             self.clear_preview()
             self.identity = self.preview_key = None
             self.inspecting = True
@@ -2382,7 +2440,8 @@ class Window(Editor, QMainWindow):
             except (ValueError, RuntimeError, EngineError) as exc:
                 return self.fail(exc)
             if not valid:
-                self.clear_preview()
+                if not self.canvas.doc or not self.canvas.doc.dirty:
+                    self.clear_preview()
                 return self.say(self.trx("页面或设置已改变，请重新预览", "Preview changed · refresh"))
         try:
             cfg, _, paths = self.values()
@@ -2422,11 +2481,11 @@ class Window(Editor, QMainWindow):
         return cand if ext in ENCODERS else None
 
     def _resolve_default_image_target(self, doc, pid, out_root: Path, cfg) -> Path | None:
+        if cfg.output.exporter_id != AlgorithmId.EXPORT_IMAGE:
+            return None
         existing = self._resolve_batch_image_target(doc, pid, out_root)
         if existing is not None:
             return existing
-        if cfg.output.exporter_id != AlgorithmId.EXPORT_IMAGE:
-            return None
         ext = cfg.output.output_format.value.lower()
         if ext not in ENCODERS:
             return None
@@ -2598,6 +2657,19 @@ class Window(Editor, QMainWindow):
             return "overwrite"
         return "skip"
 
+    def _confirm_export_edit(self, job):
+        snapshot = getattr(job, "edited", None)
+        if snapshot is None or not snapshot.edit_document_id:
+            return
+        target = job.paths.get("project")
+        if target is None:
+            return
+        self.saves.resolve_revision((snapshot.edit_document_id, snapshot.edit_version, target))
+        doc = self.canvas.doc
+        if doc and doc.id == snapshot.edit_document_id and doc.raw == job.pair.raw:
+            doc.confirm(snapshot.edit_version)
+            self._update_edit_state()
+
     def _record_export_outcomes(self, result, jobs=None):
         ok_statuses = {"completed", "reused", "needs_review"}
         if jobs is not None:
@@ -2609,10 +2681,7 @@ class Window(Editor, QMainWindow):
                 status = row_item.get("status")
                 if status in ok_statuses:
                     review_reason = _row_review_reason(row_item, self.trx)
-                    doc = self.canvas.doc
-                    if doc and getattr(job, "edited", None) is not None and doc.raw == job.pair.raw and doc.mask is job.edited.mask:
-                        doc.confirm(job.edited.edit_version)
-                        self._update_edit_state()
+                    self._confirm_export_edit(job)
                     if self._row_results.get(pid, (None,))[0] != job.pair:
                         state = "review" if review_reason else "done"
                         self._row_results[pid] = (job.pair, state, review_reason or "")

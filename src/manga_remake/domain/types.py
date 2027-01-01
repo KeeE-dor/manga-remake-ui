@@ -386,6 +386,7 @@ class PageLayers:
     flattened: NDArray[np.uint8] | None = None
     reports: tuple[StageReport, ...] = field(default_factory=tuple)
     edit_version: int = 0
+    edit_document_id: str | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         self.validate_geometry()

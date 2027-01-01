@@ -184,7 +184,8 @@ class Document:
 
     def freeze(self):
         self.finish()
-        return replace(self.layers,mask=self.mask,flattened=self.composite,edit_version=self.version)
+        return replace(self.layers, mask=self.mask, flattened=self.composite,
+                       edit_version=self.version, edit_document_id=self.id)
 
     def confirm(self,version):
         if version >= self.saved:

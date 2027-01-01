@@ -52,8 +52,15 @@ class Saves:
         log("info","save_submitted",version=key[1],depth=len(self.pending))
 
     def retry(self):
+        # A newer write may already be queued or finished but not yet polled.
+        latest = {}
+        for doc_id, version, target in (*self.pending, *self.failed):
+            dest = (doc_id, target)
+            latest[dest] = max(version, latest.get(dest, -1))
         for key in list(self.failed):
-            self.enqueue(key,self.failed.pop(key))
+            doc_id, version, target = key
+            if version == latest[doc_id, target] and key not in self.pending:
+                self.enqueue(key, self.failed.pop(key))
 
     def redirect(self, key, target):
         """Save the exact failed revision, even if its editor has since closed."""
@@ -64,9 +71,10 @@ class Saves:
         item = Save(item.owner, item.layers, item.raw, item.top, item.metadata, target)
         self.enqueue(new_key, item)
 
-    def _resolve_revision(self, key):
+    def resolve_revision(self, key):
+        """Retire the saved revision or earlier revisions of this document at this target."""
         for old in list(self.failed):
-            if old[:2] == key[:2]:
+            if old[:2] == key[:2] or (old[0] == key[0] and old[2] == key[2] and old[1] < key[1]):
                 del self.failed[old]
                 log("info", "failed_save_superseded", version=key[1])
 
@@ -82,12 +90,12 @@ class Saves:
                 log("error","save_failed",reason=type(exc).__name__,version=key[1])
                 notify(f"保存失败 · {exc} · 可重试")
                 continue
+            if key[2] is not None:
+                self.resolve_revision(key)
             if getattr(item, "generation", self.generation) != self.generation:
                 log("info", "stale_save_completed", version=key[1])
                 continue
             self.last_path = path
-            if key[2] is not None:
-                self._resolve_revision(key)
             doc = item.owner()
             if doc is not None:
                 doc.confirm(key[1])

@@ -392,3 +392,206 @@ def test_autosave_reopens_and_preflights_without_conflict(book3, tmp_path, previ
         stream.write(b"changed")
     assert browse_project(*args)[1] == "rejected"
     assert batch.preflight(work, [pair], root)[0].status == "conflict"
+
+
+@pytest.mark.parametrize("action", ["auto", "save", "cancel", "discard"])
+def test_match_list_switch_protects_edits(book3, tmp_path, monkeypatch, action):
+    from unittest.mock import Mock
+    from PyQt6.QtWidgets import QMessageBox
+
+    win = book3
+    win._select_source_row(0)
+    pair, doc = _edited_page(win)
+    win.identity = pair.raw.page_id
+    win.stack.setCurrentIndex(0)
+    win.controls.desktop["auto_save"].setChecked(action == "auto")
+    buttons = QMessageBox.StandardButton
+    ask = Mock(return_value={"save": buttons.Save, "discard": buttons.Discard}.get(action, buttons.Cancel))
+    monkeypatch.setattr(QMessageBox, "question", ask)
+    win.table.selectRow(1)
+    _wait(lambda: not win.saves.pending)
+    assert ask.call_count == int(action != "auto")
+    assert win.current() == (0 if action == "cancel" else 1)
+    path = project_path(tmp_path / "out", pair.raw)
+    if action in ("auto", "save"):
+        assert not doc.dirty and open_project(path)[1].mask[20, 20] == 255
+    else:
+        assert not path.exists()
+    if action == "cancel":
+        assert win.canvas.doc is doc and doc.dirty
+
+
+@pytest.mark.parametrize("change", ["base", "top", "rematch"])
+def test_cancel_input_change_keeps_document(book3, tmp_path, monkeypatch, change):
+    from PyQt6.QtWidgets import QMessageBox
+
+    win = book3
+    win._select_source_row(0)
+    pair, doc = _edited_page(win)
+    win.identity = pair.raw.page_id
+    win.controls.desktop["auto_save"].setChecked(False)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Cancel)
+    before = [f.text() for f in win.paths]
+    if change == "rematch":
+        win.match()
+    else:
+        win.paths[int(change == "top")].setText(str(tmp_path / "other"))
+    assert [f.text() for f in win.paths] == before
+    assert not win.tasks.current and win.canvas.doc is doc and doc.dirty
+    assert win.pairs.rows[0] == pair
+
+
+@pytest.mark.parametrize("retry_before_poll", [False, True])
+def test_retry_old_failure_cannot_replace_newer_revision(book3, tmp_path, monkeypatch, retry_before_poll):
+    from manga_remake.editor.saves import Save
+
+    win = book3
+    _, doc = _edited_page(win)
+    path = tmp_path / "edit.mrp"
+    original = Save.write
+
+    def fail(item, token):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Save, "write", fail)
+    try:
+        win.saves.submit(doc, path)
+        _wait(lambda: not win.saves.pending)
+        assert len(win.saves.failed) == 1
+        monkeypatch.setattr(Save, "write", original)
+        doc.paint((15, 40), (30, 40), 5, 255)
+        win.saves.submit(doc, path)
+        if retry_before_poll:
+            win.saves.retry()
+            assert len(win.saves.pending) == 1
+        _wait(lambda: not win.saves.pending)
+        win.saves.retry()
+        _wait(lambda: not win.saves.pending)
+        assert not win.saves.failed and not doc.dirty
+        np.testing.assert_array_equal(open_project(path)[1].mask, doc.mask)
+    finally:
+        win.saves.failed.clear()
+
+
+def _export_page(win, root):
+    pair = win.pairs.rows[0]
+    work = win.tasks.work
+    work.runner.config = win.values()[0]
+    work.render = lambda page, token: _fake_outcome(page)
+    job, = batch.preflight(work, [pair], root)
+    assert batch.execute(work, [job])["ok"]
+    win._select_source_row(0)
+    return job
+
+
+@pytest.mark.parametrize("mode", ["EXPORT_IMAGE", "EXPORT_NATIVE_PSD", "EXPORT_LAYERED_DIR"])
+def test_autosave_export_modes(book3, tmp_path, mode):
+    from manga_remake.domain.config import AlgorithmId
+    from manga_remake.storage.files import digest, read_json
+
+    win, root = book3, tmp_path / "out"
+    field = win.controls.fields["output", "exporter_id"]
+    exporter = getattr(AlgorithmId, mode)
+    field.setCurrentIndex(field.findData(exporter))
+    assert win.values()[0].output.exporter_id == exporter
+    job = _export_page(win, root)
+    win.preview(browse=True)
+    _wait(lambda: not win.tasks.current and not win.files.pending)
+    doc = win.canvas.doc
+    try:
+        for y in (20, 40):
+            doc.paint((15, y), (30, y), 5, 255)
+            doc.finish()
+            assert win._auto_save_on_page_switch(doc)
+            _wait(lambda: not win.saves.pending)
+            assert not win.saves.failed and not doc.dirty
+            record = read_json(job.paths["receipt"])
+            assert record["files"] == {k: digest(p) for k, p in job.paths.items() if k != "receipt"}
+            assert open_project(job.paths["project"])[1].mask[y, 20] == 255
+            assert batch.preflight(win.tasks.work, [job.pair], root)[0].status == "reused"
+            if "mask.png" in job.paths:
+                assert Image.open(job.paths["mask.png"]).getpixel((20, y)) == 255
+    finally:
+        win.saves.failed.clear()
+
+
+@pytest.mark.parametrize("during", ["none", "paint", "reopen"])
+def test_manual_save_confirms_only_submitted_document_and_revision(book3, tmp_path, during, monkeypatch):
+    win = book3
+    win._select_source_row(0)
+    pair, doc = _edited_page(win)
+    win.identity = pair.raw.page_id
+    submitted = doc.version
+    win.stack.setCurrentIndex(1)
+    win.preview_key = win.preview_signature(pair, win.values()[0])
+    record = win._record_export_outcomes
+
+    def before_confirmation(*args, **kwargs):
+        nonlocal doc
+        if during == "paint":
+            doc.paint((15, 40), (30, 40), 5, 255)
+            doc.finish()
+        elif during == "reopen":
+            _, doc = _edited_page(win)
+        return record(*args, **kwargs)
+
+    monkeypatch.setattr(win, "_record_export_outcomes", before_confirmation)
+    win.export()
+    _wait(lambda: not win.tasks.current and not win.files.pending)
+    assert win.result and win.result["ok"], win.result
+    saved = open_project(project_path(tmp_path / "out", pair.raw))[1]
+    assert saved.mask[20, 20] == 255 and saved.mask[40, 20] == 0
+    assert doc.dirty == (during != "none")
+    assert doc.saved == (0 if during == "reopen" else submitted)
+
+
+def test_browse_retains_review_reason(book3, tmp_path):
+    win = book3
+    job = _export_page(win, tmp_path / "out")
+    pid = job.pair.raw.page_id
+    win.editor_queue_model.mark_saved(pid, review_reason="alignment")
+    win.preview(browse=True)
+    _wait(lambda: not win.tasks.current and not win.files.pending)
+    assert win.canvas.doc is not None and not win.canvas.doc.dirty
+    assert win.editor_queue_model._review_reasons[pid] == "alignment"
+
+
+def test_layered_autosave_adds_mask_to_full_top(book3, tmp_path):
+    from dataclasses import replace
+    from manga_remake.domain.config import AlgorithmId
+    from manga_remake.storage.files import digest, read_json
+
+    win, root = book3, tmp_path / "out"
+    field = win.controls.fields["output", "exporter_id"]
+    field.setCurrentIndex(field.findData(AlgorithmId.EXPORT_LAYERED_DIR))
+    field = win.controls.fields["mask", "model_id"]
+    field.setCurrentIndex(field.findData(AlgorithmId.MASK_FULL_TOP))
+    pair = win.pairs.rows[0]
+    work = win.tasks.work
+    work.runner.config = win.values()[0]
+
+    def render(page, token):
+        result = _fake_outcome(page)
+        return replace(result, layers=replace(result.layers, mask=None))
+
+    work.render = render
+    job, = batch.preflight(work, [pair], root)
+    assert "mask.png" not in job.paths
+    assert batch.execute(work, [job])["ok"]
+    win._select_source_row(0)
+    win.preview(browse=True)
+    _wait(lambda: not win.tasks.current and not win.files.pending)
+    doc = win.canvas.doc
+    try:
+        for y in (20, 40):
+            doc.paint((15, y), (30, y), 5, 0)
+            doc.finish()
+            assert doc.dirty and win._auto_save_on_page_switch(doc)
+            _wait(lambda: not win.saves.pending)
+            assert not win.saves.failed and not doc.dirty
+            record = read_json(job.paths["receipt"])
+            mask = job.paths["manifest.json"].with_name("mask.png")
+            assert record["files"]["mask.png"] == digest(mask)
+            assert open_project(job.paths["project"])[1].mask[y, 20] == 0
+    finally:
+        win.saves.failed.clear()
