@@ -45,6 +45,55 @@ _LAYER_SPECS = (
 )
 
 
+class _SaveIndicator(QLabel):
+    """A quiet text label with a six-pixel status dot."""
+
+    def __init__(self, palette, parent):
+        super().__init__(parent)
+        self.setContentsMargins(12, 0, 0, 0)
+        self._state = None
+        self._opacity = QGraphicsOpacityEffect(self)
+        self.setGraphicsEffect(self._opacity)
+        self._expiry = QTimer(self)
+        self._expiry.setSingleShot(True)
+        self._expiry.timeout.connect(self._fade_out)
+        self.apply_palette(palette)
+        self.hide()
+
+    def apply_palette(self, palette):
+        self._colors = dict(dirty=palette.heat_mid_text, saving="#559bef",
+                            saved=palette.heat_high_text, failed=palette.heat_low_text)
+        self.setStyleSheet(f"color:{palette.text_muted}; font-size:12px; background:transparent; "
+                           "border:none; padding:0;")
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._state:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(self._colors[self._state]))
+            painter.drawEllipse(QRectF(0, (self.height() - 6) / 2, 6, 6))
+            painter.end()
+
+    def display(self, state, text):
+        self.setText(text)
+        if self._state == state:
+            return
+        self._expiry.stop()
+        self._state = state
+        self.setVisible(bool(state))
+        if state:
+            self._opacity.setOpacity(0)
+            tween(self, "save", 0, 1, 140, self._opacity.setOpacity)
+        if state == "saved":
+            self._expiry.start(2000)
+
+    def _fade_out(self):
+        tween(self, "save", 1, 0, 180, self._opacity.setOpacity, self.hide)
+
+
 def read_document(path):
     meta, layers = open_project(path)
     raw = Path(meta["raw_path"])
@@ -270,11 +319,10 @@ class Editor:
             "border: none; border-radius: 11px; padding: 0 9px;"
         )
         self.ed_page_count.hide()
-        self.ed_unsaved_pill = StatusPill(tr("未保存", "Unsaved"), "mid", pal, self.ed_toolbar)
-        self.ed_saving_pill = StatusPill(tr("保存中", "Saving"), "accent", pal, self.ed_toolbar)
-        self.ed_failed_pill = StatusPill(tr("保存失败", "Save failed"), "low", pal, self.ed_toolbar)
+        self.ed_save_state = _SaveIndicator(pal, self.ed_toolbar)
+        self.ed_failed_pill = _SaveIndicator(pal, self.ed_toolbar)
         self.ed_readonly_pill = StatusPill(tr("只读 MRP", "Read-only MRP"), "neutral", pal, self.ed_toolbar)
-        for pill in (self.ed_unsaved_pill, self.ed_saving_pill, self.ed_failed_pill, self.ed_readonly_pill):
+        for pill in (self.ed_save_state, self.ed_failed_pill, self.ed_readonly_pill):
             pill.hide()
         caption = QHBoxLayout()
         caption.setSpacing(10)
@@ -324,7 +372,7 @@ class Editor:
         self.ed_save_btn.setProperty("variant", "primary")
         self.ed_save_btn.clicked.connect(lambda: self.export())
         actions.addStretch(1)
-        for pill in (self.ed_unsaved_pill, self.ed_saving_pill, self.ed_failed_pill, self.ed_readonly_pill):
+        for pill in (self.ed_save_state, self.ed_failed_pill, self.ed_readonly_pill):
             actions.addWidget(pill)
         actions.addWidget(self.ed_remake_btn)
         actions.addWidget(self.ed_dual_btn)
@@ -898,9 +946,23 @@ class Editor:
         return self.editor_queue_model.by_id.get(doc.raw.page_id, -1)
 
     def _sync_ed_pills(self, doc: Document | None) -> None:
-        self.ed_unsaved_pill.setVisible(bool(doc and doc.dirty))
-        self.ed_saving_pill.setVisible(bool(self.saves.pending))
-        self.ed_failed_pill.setVisible(bool(self.saves.failed))
+        tr = self.trx
+        key = (doc.id, doc.version) if doc else None
+        failed = any(k[:2] == key for k in self.saves.failed)
+        saving = any(k[:2] == key for k in self.saves.pending)
+        self.ed_failed_pill.display("failed" if self.saves.failed else None, tr("保存失败", "Save failed"))
+        if failed:
+            self.ed_save_state.display(None, "")
+        elif saving and not doc.before:
+            self.ed_save_state.display("saving", tr("保存中…", "Saving…"))
+        elif doc and doc.dirty:
+            self.ed_save_state.display("dirty", tr("未保存", "Unsaved"))
+        elif key is not None and key == getattr(self, "_saved_notice", None):
+            self.ed_save_state.display("saved", tr("已保存", "Saved"))
+        else:
+            self.ed_save_state.display(None, "")
+        if not doc or doc.dirty or key != getattr(self, "_saved_notice", None):
+            self._saved_notice = None
         self.ed_readonly_pill.setVisible(bool(doc and getattr(self, "inspecting", False)))
 
     def _update_edit_state(self):
@@ -1090,7 +1152,7 @@ class Editor:
         self.canvas.set_bg_color(canvas_bg)
         self.ref_canvas.set_bg_color(canvas_bg)
         self.ed_well.setStyleSheet(self.ed_well.styleSheet() + f"QFrame#editorWell {{background:{canvas_bg.name()};}}")
-        for widget in (self.ed_unsaved_pill, self.ed_saving_pill, self.ed_failed_pill, self.ed_readonly_pill,
+        for widget in (self.ed_save_state, self.ed_failed_pill, self.ed_readonly_pill,
                        self._brush_popover, self._opacity_popover, self.ed_collapse_btn,
                        self.ed_size_slider, self.ed_hardness_slider, self.ed_opacity_slider):
             widget.apply_palette(palette)

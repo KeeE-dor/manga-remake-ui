@@ -1718,9 +1718,14 @@ class Window(Editor, QMainWindow):
         self.saves.poll(self.say)
         if len(self.saves.pending) != len(before):
             for key, (_, _, item) in before.items():
-                if key not in self.saves.pending and key not in self.saves.failed and isinstance(item, _ReplaceSave):
-                    if item.generation != self._export_generation:
-                        continue
+                if key in self.saves.pending or key in self.saves.failed:
+                    continue
+                if getattr(item, "generation", self._export_generation) != self._export_generation:
+                    continue
+                doc = self.canvas.doc
+                if doc and key[:2] == (doc.id, doc.version) and not doc.dirty:
+                    self._saved_notice = key[:2]
+                if isinstance(item, _ReplaceSave):
                     pid = item.raw.page_id
                     self.saved_pages.add(pid)
                     if item.target is not None:
@@ -2778,6 +2783,8 @@ class Window(Editor, QMainWindow):
         doc = self.canvas.doc
         if doc and doc.id == snapshot.edit_document_id and doc.raw == job.pair.raw:
             doc.confirm(snapshot.edit_version)
+            if not doc.dirty and doc.version == snapshot.edit_version:
+                self._saved_notice = (doc.id, doc.version)
             self._update_edit_state()
 
     def _sync_outcome_filter(self):

@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .batch_summary import BatchSummary
-from .theme import DARK_PALETTE, Palette
+from .theme import CORAL, DARK_PALETTE, Palette
 from .transport import TransportButton
 from .widgets import StatusPill
 
@@ -108,18 +108,21 @@ class StatusBarWidget(QFrame):
         layout.setContentsMargins(16, 0, 16, 0)
         layout.setSpacing(12)
 
+        self.counter = QLabel(self)
+        self.counter.hide()
+        layout.addWidget(self.counter)
         self.progress = QProgressBar(self)
         self.progress.setObjectName("remakeProgress")
-        self.progress.setFixedHeight(8)
+        self.progress.setFixedHeight(5)
         self.progress.setTextVisible(False)
         self.progress.hide()
-        self.progress.setFixedWidth(140)
-        layout.addWidget(self.progress)
+        self.progress.setMinimumWidth(48)
+        layout.addWidget(self.progress, 1)
 
         self.pace_label = _ElidedLabel(self)
         self.pace_label.setObjectName("remakePace")
         self.pace_label.hide()
-        layout.addWidget(self.pace_label, 1)
+        layout.addWidget(self.pace_label)
         self.editor_info = QLabel()
         self.editor_info.setObjectName("muted")
         self.editor_info.hide()
@@ -170,29 +173,30 @@ class StatusBarWidget(QFrame):
         self.badge.setToolTip(tooltip)
 
     def _times(self, model, export):
-        return self._tr(f" · 模型加载 {model:.1f} 秒 · 导出 {export:.1f} 秒",
-                        f" · Model load {model:.1f}s · Export {export:.1f}s")
+        return self._tr(f"模型加载 {model:.1f} 秒 · 导出 {export:.1f} 秒",
+                        f"Model load {model:.1f}s · Export {export:.1f}s")
 
     def _format_pace(self) -> str:
         tr = self._tr
-        if self._avg_sec is not None and self._eta_sec is not None:
-            eta = format_eta(self._eta_sec, tr)
-            core = tr(
-                f"{self._done}/{self._total} · 平均 {self._avg_sec:.2f} 秒/页 · 预计剩余 {eta}",
-                f"{self._done}/{self._total} · Avg {self._avg_sec:.2f} s/page · ETA {eta}",
-            )
-        elif self._total > 0:
-            core = tr(
-                f"{self._done}/{self._total} · 正在估算…",
-                f"{self._done}/{self._total} · Estimating…",
-            )
-        else:
-            core = tr("准备重嵌…", "Preparing…")
-        page = getattr(self, "current_page", None)
-        if page is not None:
-            core += tr(f" · 当前第 {page} 页", f" · Page {page}")
-        prefix = tr("已暂停 · ", "Paused · ") if self._paused else ""
-        return prefix + core + self._breakdown
+        if self._avg_sec is None or self._eta_sec is None:
+            return tr("正在估算…", "Estimating…") if self._total else tr("准备中…", "Preparing…")
+        eta = format_eta(self._eta_sec, tr)
+        return tr(f"{self._avg_sec:.1f} 秒/页　剩余 {eta}", f"{self._avg_sec:.1f} s/page   {eta} left")
+
+    def _refresh_progress(self):
+        p = self._palette
+        title = self._tr("已暂停", "Paused") if self._paused else self._tr("重嵌中", "Remaking")
+        digits = ""
+        if self._total:
+            digits = (f'　<b style="color:{p.heat_mid_text if self._paused else p.accent}">{self._done}</b>'
+                      f'<span style="color:{p.text_muted}"> / {self._total}</span>')
+        self.counter.setText(f'<span style="color:{p.text_main}">{title}</span>{digits}')
+        self.counter.show()
+        self.pace_label.setText(self._format_pace())
+        self.pace_label.setFixedWidth(self.pace_label.fontMetrics().horizontalAdvance(self.pace_label.text()) + 4)
+        for widget in (self.counter, self.progress, self.pace_label):
+            widget.setToolTip(self._breakdown)
+        self.pace_label.show()
 
     def set_running(
         self,
@@ -215,7 +219,6 @@ class StatusBarWidget(QFrame):
             self.clearResultFilter.emit()
         self.details_btn.hide()
         self.dismiss.hide()
-        self.editor_metrics(self.editor_info.text())
         self.pace_label.setToolTip("")
         self.retry_btn.hide()
         if not active or not self._running:
@@ -229,6 +232,12 @@ class StatusBarWidget(QFrame):
             self.current_page = None
         from .motion import tween
         self._remaking = bool(active and remaking)
+        if not self._remaking:
+            self.counter.hide()
+            self.pace_label.setMinimumWidth(0)
+            self.pace_label.setMaximumWidth(16777215)
+        self.layout().setStretch(self.layout().indexOf(self.pace_label), int(not self._remaking))
+        self.editor_metrics(self.editor_info.text())
         self._paused = bool(active and paused)
         self._pausable = bool(active and pausable)
         self._done = max(0, int(done))
@@ -238,7 +247,7 @@ class StatusBarWidget(QFrame):
         if not (self._paused and was_paused):
             self._eta_sec = eta_sec
         if active:
-            self._tint("#efb452" if self._paused else self._palette.accent)
+            self._tint("#efb452" if self._paused else CORAL)
 
         self.stop.setEnabled(self._running)
         self.stop.reveal(self._running)
@@ -246,7 +255,7 @@ class StatusBarWidget(QFrame):
         self._sync_actions()
 
         if self._remaking:
-            style = f"color: {self._palette.text_main}; background: transparent;"
+            style = f"color: {self._palette.text_muted}; font-size: 12px; background: transparent;"
             if self.pace_label.styleSheet() != style:
                 self.pace_label.setStyleSheet(style)
             if self._total > 0:
@@ -261,9 +270,7 @@ class StatusBarWidget(QFrame):
             else:
                 self.progress.setRange(0, 0)
             self.progress.show()
-            self.pace_label.setText(self._format_pace())
-            self.pace_label.setToolTip(self._format_pace())
-            self.pace_label.show()
+            self._refresh_progress()
         else:
             tween(self, "progress", 0, 0, 0, lambda _: None)
             self.progress.hide()
@@ -273,7 +280,7 @@ class StatusBarWidget(QFrame):
 
     def editor_metrics(self, text=""):
         self.editor_info.setText(text)
-        self.editor_info.setVisible(bool(text) and self.width() >= 850 and self.dismiss.isHidden())
+        self.editor_info.setVisible(bool(text) and self.width() >= 850 and self.dismiss.isHidden() and not self._remaking)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -333,6 +340,8 @@ class StatusBarWidget(QFrame):
             return
         from .motion import tween
         self._stopping = True
+        self.counter.hide()
+        self.pace_label.setFixedWidth(self.pace_label.fontMetrics().horizontalAdvance(self._tr("正在停止…", "Stopping…")) + 6)
         self.stop.setEnabled(False)
         self.pause_btn.setEnabled(False)
         self.pace_label.setText(self._tr("正在停止…", "Stopping…"))
@@ -393,15 +402,17 @@ class StatusBarWidget(QFrame):
             f"QLabel#remakePace {{ color: {palette.text_main}; font-size: 12px; background: transparent; }}"
         )
         self._track = (
-            f"QProgressBar#remakeProgress {{ background-color: {palette.bg_panel}; "
-            f"border: 1px solid {palette.border}; border-radius: 4px; "
-            f"min-height: 8px; max-height: 8px; }}"
-            f"QProgressBar#remakeProgress::chunk {{ background-color: INK; border-radius: 3px; }}"
+            f"QProgressBar#remakeProgress {{ background-color: {palette.border}; "
+            f"border: none; border-radius: 2px; "
+            f"min-height: 5px; max-height: 5px; }}"
+            f"QProgressBar#remakeProgress::chunk {{ background-color: INK; border-radius: 2px; }}"
         )
         self._target = None
-        self._tint("#efb452" if self._paused else palette.accent, 0)
+        self._tint("#efb452" if self._paused else CORAL, 0)
         self.pause_btn.apply_palette(palette)
         self.stop.apply_palette(palette)
+        if self._remaking and not self._stopping:
+            self._refresh_progress()
         if not self._running and self.dismiss.isHidden():
             self._show_idle_or_busy()
 
@@ -418,7 +429,6 @@ class StatusBarWidget(QFrame):
         self.summary.refresh()
         self._sync_actions()
         if self._remaking:
-            self.pace_label.setText(self._format_pace())
-            self.pace_label.setToolTip(self._format_pace())
+            self._refresh_progress()
         elif self.dismiss.isHidden() and not self._stopping:
             self._show_idle_or_busy()

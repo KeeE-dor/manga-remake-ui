@@ -46,9 +46,11 @@ def test_status_breakdown(window):
     bar = window.status_bar
     bar.set_running(True, done=2, total=8, remaking=True, model_sec=15, export_sec=1.5)
     text = bar.pace_label.text()
-    assert "正在估算" in text and "15.0" in text and "1.5" in text
+    assert "正在估算" in text and "模型加载" not in text
+    assert "15.0" in bar.progress.toolTip() and "1.5" in bar.progress.toolTip()
+    assert bar.progress.height() == 5 and not bar.counter.isHidden()
     bar.set_running(True, done=3, total=8, remaking=True, avg_sec=2, eta_sec=10)
-    assert "预计剩余" in bar.pace_label.text()
+    assert "剩余" in bar.pace_label.text()
     bar.result_banner(8, 0, 30, False, timing=(15, 4.5))
     assert bar.progress.isHidden() and bar.pace_label.isHidden()
     assert bar.height() == 42 and not bar.summary.isHidden()
