@@ -120,6 +120,7 @@ def _inspect(job, overwrite):
             record = read_json(job.paths["receipt"])
         except ValueError:
             log("warning", "invalid_checkpoint", reason="invalid_json")
+    extra_mask = None
     matches = record.get("key") == job.key
     if job.edited is None and record.get("complete") and record.get("editor_base_key") == job.key:
         # Preserve manual edits on a subsequent batch with unchanged inputs/settings.
@@ -131,6 +132,7 @@ def _inspect(job, overwrite):
             mask = job.paths["manifest.json"].with_name("mask.png")
             matches = (matches and not mask.is_symlink() and mask.is_file()
                        and digest(mask) == files["mask.png"])
+            extra_mask = mask
     expected = record.get("files", {}) if matches else {}
     present = {k: v for k, v in job.previous.items() if k != "receipt"}
     if isinstance(expected, dict) and expected and all(expected.get(k) == v for k, v in present.items()):
@@ -138,6 +140,9 @@ def _inspect(job, overwrite):
         if overwrite and not complete:
             # Keep previous digests for atomic writes, but regenerate partial artifacts.
             return
+        if complete and extra_mask is not None:
+            job.paths["mask.png"] = extra_mask
+            job.previous["mask.png"] = present["mask.png"] = expected["mask.png"]
         job.done = present
         job.status = "reused" if complete else "resume"
     elif not overwrite:

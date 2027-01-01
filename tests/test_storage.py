@@ -276,3 +276,7 @@ def test_full_top_preflight_checks_autosaved_layer_mask(setup, damage):
         mask.write_bytes(b"changed")
     check, = batch.preflight(work, pairs, root)
     assert check.status == ("reused" if damage == "none" else "conflict")
+    if damage == "none":
+        mask.write_bytes(b"changed after preflight")
+        with pytest.raises(FileExistsError):
+            batch.verify_reused(check)
