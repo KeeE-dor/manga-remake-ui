@@ -511,6 +511,9 @@ class Window(Editor, QMainWindow):
         self.status_bar.retryRequested.connect(self.retry)
         self.status_bar.pauseRequested.connect(self.pause)
         self.status_bar.detailsRequested.connect(self.details)
+        self._result_pages = {}
+        self.status_bar.summary.filterRequested.connect(self._filter_outcome)
+        self.status_bar.clearResultFilter.connect(self._clear_outcome_filter)
         self.status_bar.stopRequested.connect(self._stop_batch)
 
     def _on_tab_changed(self, idx: int):
@@ -603,6 +606,9 @@ class Window(Editor, QMainWindow):
         self._assignment_commit = False
         self.model.modelAboutToBeReset.connect(self._cancel_assignment_preview)
         self.proxy = MatchSortProxy(self)
+        self.proxy.modelReset.connect(self._sync_outcome_filter)
+        self.proxy.rowsInserted.connect(self._sync_outcome_filter)
+        self.proxy.rowsRemoved.connect(self._sync_outcome_filter)
         self.proxy.setSourceModel(self.model)
         self.table.setModel(self.proxy)
         self.choices = Candidates(self)
@@ -2774,7 +2780,35 @@ class Window(Editor, QMainWindow):
             doc.confirm(snapshot.edit_version)
             self._update_edit_state()
 
+    def _sync_outcome_filter(self):
+        mode = getattr(self.proxy, "count_mode", None)
+        for key in ("needs_review", "conflict"):
+            item = self.status_bar.summary.counts[key]
+            if bool(item.property("active")) != (mode == key):
+                item.setProperty("active", mode == key)
+                item.style().unpolish(item)
+                item.style().polish(item)
+
+    def _clear_outcome_filter(self):
+        if getattr(self.proxy, "count_mode", None) in ("needs_review", "conflict"):
+            self.proxy.filter_counts(None)
+            self._sync_outcome_filter()
+
+    def _filter_outcome(self, key):
+        if getattr(self.proxy, "count_mode", None) == key:
+            self._clear_outcome_filter()
+            return
+        pages = self._result_pages.get(key)
+        if not pages:
+            return
+        self.stack.setCurrentWidget(self.remake_view)
+        self.remake_view.reset_filter()
+        self.proxy.setFilterFixedString("")
+        self.proxy.filter_counts(key, pages)
+        self._sync_outcome_filter()
+
     def _record_export_outcomes(self, result, jobs=None):
+        self._result_pages = {"needs_review": set(), "conflict": set()}
         ok_statuses = {"completed", "reused", "needs_review"}
         if jobs is not None:
             idx_by_id = self.editor_queue_model.by_id
@@ -2783,6 +2817,8 @@ class Window(Editor, QMainWindow):
                     continue
                 pid = job.pair.raw.page_id
                 status = row_item.get("status")
+                if status in self._result_pages:
+                    self._result_pages[status].add(pid)
                 if status in ok_statuses:
                     review_reason = _row_review_reason(row_item, self.trx)
                     self._confirm_export_edit(job)
@@ -2807,6 +2843,8 @@ class Window(Editor, QMainWindow):
             page, name = row_item.get("page"), row_item.get("name")
             for idx, pair in enumerate(self.pairs.rows):
                 if (page and pair.raw.relative_path == page) or (name and pair.raw.display_name == name):
+                    if status in self._result_pages:
+                        self._result_pages[status].add(pair.raw.page_id)
                     if status in ok_statuses:
                         self.saved_pages.add(pair.raw.page_id)
                         self.editor_queue_model.mark_saved(

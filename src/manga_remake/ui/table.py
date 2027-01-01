@@ -347,7 +347,7 @@ class MatchSortProxy(QSortFilterProxyModel):
             pair = self.sourceModel().index(source_row, 0, source_parent).data(ROLE_PAIR)
             if pair is None:
                 return False
-            if mode == "selected":
+            if mode in ("selected", "needs_review", "conflict"):
                 if pair.raw.page_id not in self.count_pages:
                     return False
             elif pair.decision.excluded or (pair.top is not None) != (mode == "matched"):

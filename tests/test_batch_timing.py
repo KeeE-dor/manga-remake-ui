@@ -50,7 +50,12 @@ def test_status_breakdown(window):
     bar.set_running(True, done=3, total=8, remaking=True, avg_sec=2, eta_sec=10)
     assert "预计剩余" in bar.pace_label.text()
     bar.result_banner(8, 0, 30, False, timing=(15, 4.5))
-    assert "模型加载 15.0" in bar.pace_label.text() and "导出 4.5" in bar.pace_label.text()
+    assert bar.progress.isHidden() and bar.pace_label.isHidden()
+    assert bar.height() == 42 and not bar.summary.isHidden()
+    assert bar.summary.counts["failed"].isHidden()
+    assert [value for _, value in bar.summary.detail_rows()][-2:] == ["15.0 秒", "4.5 秒"]
+    bar.dismiss.click()
+    assert bar.summary.isHidden() and bar.height() == 36
 
 
 def test_cached_models_do_not_add_load_time(tmp_path, monkeypatch):
@@ -66,3 +71,31 @@ def test_cached_models_do_not_add_load_time(tmp_path, monkeypatch):
     assert service.get_detector() is service.get_detector()
     assert service.get_roma() is service.get_roma()
     assert service.model_load_sec == 8
+
+
+def test_result_filter_and_details(window, app):
+    from types import SimpleNamespace
+    from PyQt6.QtWidgets import QMenu
+
+    bar = window.status_bar
+    jobs = [SimpleNamespace(pair=pair, edited=None) for pair in window.pairs.rows]
+    rows = [{"status": key} for key in ("needs_review", "conflict", "completed")]
+    window._record_export_outcomes({"rows": rows}, jobs)
+    bar.result_banner(2, 0, 59, False, conflicts=1, review=1, timing=(7.4, 5.8))
+    app.processEvents()
+    bar.summary.details.click()
+    app.processEvents()
+    menu = bar.summary.findChild(QMenu)
+    assert menu.isVisible()
+    menu.close()
+    for key, index in (("needs_review", 0), ("conflict", 1)):
+        bar.summary.counts[key].click()
+        assert window.proxy.rowCount() == 1
+        assert window.proxy.mapToSource(window.proxy.index(0, 0)).row() == index
+    bar.summary.counts["conflict"].click()
+    assert window.proxy.rowCount() == 3
+    bar.summary.counts["needs_review"].click()
+    bar.dismiss.click()
+    assert window.proxy.rowCount() == 3
+    bar.set_running(True, remaking=True, total=3)
+    assert bar.summary.isHidden() and not bar.progress.isHidden()

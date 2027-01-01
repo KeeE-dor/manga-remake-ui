@@ -1,9 +1,9 @@
-"""Fixed 36px bottom status bar with clean idle state and remake progress/ETA."""
+"""Compact bottom status bar with clean idle state and remake progress/ETA."""
 from __future__ import annotations
 
 from typing import Callable
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QPainter
 from PyQt6.QtWidgets import (
     QFrame,
@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .batch_summary import BatchSummary
 from .theme import DARK_PALETTE, Palette
 from .transport import TransportButton
 from .widgets import StatusPill
@@ -61,8 +62,9 @@ class _ElidedLabel(QLabel):
 
 
 class StatusBarWidget(QFrame):
-    """36px bottom chrome bar: always visible, progress + pace + controls while running."""
+    """Bottom chrome bar: always visible, progress + pace + controls while running."""
 
+    clearResultFilter = pyqtSignal()
     retryRequested = pyqtSignal()
     pauseRequested = pyqtSignal()
     detailsRequested = pyqtSignal()
@@ -122,7 +124,8 @@ class StatusBarWidget(QFrame):
         self.editor_info.setObjectName("muted")
         self.editor_info.hide()
         layout.addWidget(self.editor_info)
-        layout.addStretch(0)
+        self.summary = BatchSummary(self)
+        layout.addWidget(self.summary, 1)
 
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
@@ -146,9 +149,6 @@ class StatusBarWidget(QFrame):
         self.dismiss.setAccessibleName(self._tr("关闭", "Dismiss"))
         self.dismiss.setFixedSize(24, 24)
         self._failure_summary = None
-        self._result_timer = QTimer(self)
-        self._result_timer.setSingleShot(True)
-        self._result_timer.timeout.connect(self.dismiss_result)
         self.dismiss.clicked.connect(self.dismiss_result)
         self.dismiss.hide()
         layout.addWidget(self.details_btn)
@@ -209,7 +209,10 @@ class StatusBarWidget(QFrame):
         model_sec=0.0, export_sec=0.0,
     ) -> None:
         del pace
-        self._result_timer.stop()
+        if not self.summary.isHidden():
+            self.summary.hide()
+            self.setFixedHeight(36)
+            self.clearResultFilter.emit()
         self.details_btn.hide()
         self.dismiss.hide()
         self.editor_metrics(self.editor_info.text())
@@ -307,7 +310,7 @@ class StatusBarWidget(QFrame):
     def show_message(self, message, error=False):
         if self._running and not error:
             return
-        if self._result_timer.isActive():
+        if not self.summary.isHidden():
             self.dismiss_result()
         color = self._palette.heat_mid_text if error else self._palette.text_muted
         self.pace_label.setStyleSheet(f"color: {color}; background: transparent;")
@@ -323,7 +326,7 @@ class StatusBarWidget(QFrame):
         )
         if self._failure_summary and self._failure_summary[4]:
             self.retry_btn.setText(self._tr("重试并另存新版本", "Retry as new versions"))
-        self.retry_btn.setVisible(self._retry_count > 0 and self._failure_summary is not None and not self.dismiss.isHidden())
+        # Retry remains available in the result details popover.
 
     def stopping(self):
         if self._stopping:
@@ -349,40 +352,15 @@ class StatusBarWidget(QFrame):
             self.result_banner(*self._failure_summary)
 
     def result_banner(self, ok, bad, elapsed, cancelled, conflicts=0, skipped=0, pending=0, review=0, timing=None):
-        warn = bad or conflicts or skipped or pending or review
-        self._failure_summary = (ok, bad, elapsed, cancelled, conflicts, skipped, pending, review, timing) if warn else None
-        self.set_running(True)
-        self._running = False
-        self.stop.hide()
-        color = "#a2a2ab" if cancelled else "#efb452" if warn else "#52cf94"
-        self._tint(color)
-        if not cancelled:
-            self.progress.setRange(0, 1)
-            self.progress.setValue(1)
-            self.progress.show()
-        title = self._tr("已取消", "Cancelled") if cancelled else self._tr("重嵌完成", "Finished")
-        note = ""
-        if review:
-            note += self._tr(f" · {review} 张需复核", f" · {review} need review")
-        if conflicts:
-            note += self._tr(f" · {conflicts} 张输出冲突，已保留原文件", f" · {conflicts} output conflicts, originals kept")
-        if pending:
-            note += self._tr(f" · 另有 {pending} 张待重试", f" · {pending} other pages awaiting retry")
-        if skipped:
-            note += self._tr(f" · {skipped} 张跳过", f" · {skipped} skipped")
-        m, s = divmod(round(elapsed), 60)
-        self.pace_label.setText(self._tr(
-            f"{title}　{ok} 张成功 · {bad} 张失败{note} · 耗时 {m} 分 {s} 秒",
-            f"{title}   {ok} succeeded · {bad} failed{note} · {m}m {s}s") + (self._times(*timing) if timing else ""))
-        self.pace_label.setStyleSheet(f"color: {color}; background: transparent;")
-        self.pace_label.show()
-        self.pace_label.setToolTip(self.pace_label.text())
-        self.details_btn.setVisible(bool(warn))
-        self.dismiss.show()
+        result = (ok, bad, elapsed, cancelled, conflicts, skipped, pending, review, timing)
+        self._failure_summary = result if bad or conflicts or skipped or pending or review else None
+        self.set_running(False)
+        self.setFixedHeight(42)
+        self.pace_label.hide()
         self.editor_info.hide()
+        self.dismiss.show()
+        self.summary.present(result)
         self.set_retry_count(self._retry_count)
-        if not warn:
-            self._result_timer.start(5000 if timing else 1200)
 
     def _tint(self, target, ms=180):
         from PyQt6.QtGui import QColor
@@ -404,6 +382,13 @@ class StatusBarWidget(QFrame):
             f"border-top: 1px solid {palette.border}; }}"
         )
         self.badge.apply_palette(palette)
+        self.summary.refresh()
+        self.dismiss.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dismiss.setStyleSheet(
+            f"QPushButton {{ border:0; border-radius:5px; background:transparent; color:{palette.text_muted}; "
+            "font-size:18px; padding:0; }"
+            f"QPushButton:hover {{ background:{palette.bg_hover}; color:{palette.text_main}; }}"
+        )
         self.pace_label.setStyleSheet(
             f"QLabel#remakePace {{ color: {palette.text_main}; font-size: 12px; background: transparent; }}"
         )
@@ -430,6 +415,7 @@ class StatusBarWidget(QFrame):
 
     def retranslate(self, tr: Translator) -> None:
         self._tr = tr
+        self.summary.refresh()
         self._sync_actions()
         if self._remaking:
             self.pace_label.setText(self._format_pace())
