@@ -280,3 +280,14 @@ def test_full_top_preflight_checks_autosaved_layer_mask(setup, damage):
         mask.write_bytes(b"changed after preflight")
         with pytest.raises(FileExistsError):
             batch.verify_reused(check)
+
+
+def test_manual_export_preserves_edits_on_next_batch(setup):
+    work, pairs, root = setup
+    edits = {pairs[0].raw.page_id: replace(work.render.return_value.layers, edit_version=1)}
+    job, = batch.preflight(work, pairs, root, edits=edits)
+    assert batch.execute(work, [job])["ok"]
+    again, = batch.preflight(work, pairs, root)
+    assert again.status == "reused"
+    assert batch.execute(work, [again])["ok"]
+    work.render.assert_not_called()

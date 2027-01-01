@@ -189,6 +189,8 @@ def preflight(work, pairs, root, action="render", policy="fail", token=None, edi
             version += 1
         job = Job(pair, paths, key=_key(pair, signature), snapshot=(cfg, action), edited=edited)
         if edited is not None:
+            if action == "render":
+                job.editor_base_key = job.key
             job.key = edited_key(job.key, edited)
         for path in paths.values():
             _safe(root, path, inputs)
