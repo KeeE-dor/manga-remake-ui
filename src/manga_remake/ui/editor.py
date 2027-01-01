@@ -244,18 +244,20 @@ class Editor:
     def _build_ed_toolbar(self, pal: Palette) -> QFrame:
         self.ed_toolbar = EditorToolbar(self.editor_card)
         self.ed_toolbar.setObjectName("editorToolbar")
-        box = QVBoxLayout(self.ed_toolbar)
-        box.setContentsMargins(12, 8, 12, 8)
-        box.setSpacing(6)
-        box.addLayout(self._build_ed_row1(pal))
-        box.addLayout(self._build_ed_row2(pal))
+        self.ed_toolbar.setFixedHeight(48)
+        box = QHBoxLayout(self.ed_toolbar)
+        box.setContentsMargins(12, 7, 12, 8)
+        box.setSpacing(10)
+        left = self._build_ed_tools(pal)
+        left.addSpacing(6)
+        left.addLayout(self._build_ed_caption(pal), 1)
+        box.addLayout(left, 1)
+        box.addLayout(self._build_ed_view_controls())
+        box.addLayout(self._build_ed_actions(), 1)
         return self.ed_toolbar
 
-    def _build_ed_row1(self, pal: Palette) -> QHBoxLayout:
+    def _build_ed_caption(self, pal: Palette) -> QHBoxLayout:
         tr = self._tr
-        row1 = QHBoxLayout()
-        row1.setContentsMargins(0, 0, 0, 0)
-        row1.setSpacing(8)
         self.title = _ElidedLabel()
         self.title.setObjectName("editorFilename")
         self.title.setTextFormat(Qt.TextFormat.PlainText)
@@ -279,16 +281,12 @@ class Editor:
         caption.addWidget(self.title)
         caption.addWidget(self.ed_page_count)
         caption.addStretch(1)
-        row1.addLayout(caption, 1)
-        for pill in (self.ed_unsaved_pill, self.ed_saving_pill, self.ed_failed_pill, self.ed_readonly_pill):
-            row1.addWidget(pill)
-        row1.addLayout(self._build_ed_row1_actions())
-        return row1
+        return caption
 
     def _icon_button(self, glyph, label, width=32):
         button = QPushButton()
         button.setFixedSize(width, 32)
-        button.setIconSize(QSize(17, 17))
+        button.setIconSize(QSize(18, 18))
         button.setToolTip(label)
         button.setAccessibleName(label)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -306,7 +304,7 @@ class Editor:
         painter.end()
         button.setIcon(QIcon(pixmap))
 
-    def _build_ed_row1_actions(self) -> QHBoxLayout:
+    def _build_ed_actions(self) -> QHBoxLayout:
         tr = self._tr
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
@@ -317,28 +315,30 @@ class Editor:
         self.ed_dual_btn = self._icon_button("columns", tr("切换单双图", "Toggle split view"), 32)
         self.ed_dual_btn.setProperty("variant", "icon")
         self.ed_dual_btn.clicked.connect(self._toggle_dual_mode)
-        self.ed_clear_mask_btn = QPushButton(tr("清除蒙版", "Clear mask"))
-        self.ed_clear_mask_btn.setFixedHeight(28)
-        self.ed_clear_mask_btn.setIconSize(QSize(14, 14))
-        self.ed_clear_mask_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.ed_clear_mask_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.ed_clear_mask_btn.setProperty("variant", "compact")
+        self.ed_clear_mask_btn = self._icon_button("eraser", tr("清除蒙版", "Clear mask"))
+        self.ed_clear_mask_btn.setProperty("variant", "clearMask")
         self.ed_clear_mask_btn.setToolTip(tr("清除当前页所有蒙版（可 Ctrl+Z 撤销）", "Clear all mask on this page (Ctrl+Z to undo)"))
         self.ed_clear_mask_btn.setEnabled(False)
-        self._icon(self.ed_clear_mask_btn, "eraser")
         self.ed_clear_mask_btn.clicked.connect(lambda: self.canvas.clear_mask())
         self.ed_save_btn = self._icon_button("save", tr("保存", "Save"), 32)
-        self.ed_save_btn.setProperty("variant", "icon")
+        self.ed_save_btn.setProperty("variant", "primary")
         self.ed_save_btn.clicked.connect(lambda: self.export())
-        for btn in (self.ed_remake_btn, self.ed_dual_btn, self.ed_clear_mask_btn, self.ed_save_btn):
-            actions.addWidget(btn)
+        actions.addStretch(1)
+        for pill in (self.ed_unsaved_pill, self.ed_saving_pill, self.ed_failed_pill, self.ed_readonly_pill):
+            actions.addWidget(pill)
+        actions.addWidget(self.ed_remake_btn)
+        actions.addWidget(self.ed_dual_btn)
+        actions.addWidget(self.ed_zoom_reset_btn)
+        actions.addWidget(_make_vsep(self.ed_toolbar))
+        actions.addWidget(self.ed_clear_mask_btn)
+        actions.addWidget(self.ed_save_btn)
         return actions
 
-    def _build_ed_row2(self, pal: Palette) -> QHBoxLayout:
+    def _build_ed_tools(self, pal: Palette) -> QHBoxLayout:
         tr = self._tr
-        row2 = QHBoxLayout()
-        row2.setContentsMargins(0, 0, 0, 0)
-        row2.setSpacing(4)
+        tools = QHBoxLayout()
+        tools.setContentsMargins(0, 0, 0, 0)
+        tools.setSpacing(4)
 
         self.ed_brush_btn = QPushButton()
         self.ed_brush_btn.setFixedSize(32, 32)
@@ -377,25 +377,23 @@ class Editor:
         )
 
         bar = self.ed_toolbar
-        bar.tools = row2
+        bar.tools = tools
         bar.sliders = self.ed_size_slider, self.ed_hardness_slider, self.ed_opacity_slider
         bar.brush_buttons = (self.ed_brush_btn, self.ed_brush_tune_btn, self.ed_opacity_btn)
 
-        row2.addWidget(self.ed_brush_btn)
-        row2.addSpacing(2)
-        row2.addWidget(_make_vsep(self.ed_toolbar))
-        row2.addSpacing(2)
-        row2.addWidget(self.ed_brush_tune_btn)
-        row2.addWidget(self.ed_opacity_btn)
-        row2.addStretch(1)
-        row2.addLayout(self._build_ed_view_controls())
-        return row2
+        tools.addWidget(self.ed_brush_btn)
+        tools.addSpacing(2)
+        tools.addWidget(_make_vsep(self.ed_toolbar))
+        tools.addSpacing(2)
+        tools.addWidget(self.ed_brush_tune_btn)
+        tools.addWidget(self.ed_opacity_btn)
+        return tools
 
     def _build_ed_view_controls(self) -> QHBoxLayout:
         tr = self._tr
         view = QHBoxLayout()
         view.setContentsMargins(0, 0, 0, 0)
-        view.setSpacing(2)
+        view.setSpacing(1)
         self.ed_mask_btn = QPushButton(tr("蒙版", "Mask"))
         self.ed_mask_btn.clicked.connect(self._toggle_mask_overlay)
         self.ed_layer_btn = QPushButton(tr("成图", "Result"))
@@ -407,8 +405,6 @@ class Editor:
         self.ed_layer_btn.setProperty("edge", "right")
         view.addWidget(self.ed_mask_btn)
         view.addWidget(self.ed_layer_btn)
-        view.addSpacing(6)
-        view.addWidget(self.ed_zoom_reset_btn)
         return view
 
     def _build_ed_body(self, pal: Palette) -> QHBoxLayout:
@@ -1054,11 +1050,11 @@ class Editor:
             f"{{ background-color: {palette.primary}; color: {palette.accent_text}; border: 1px solid {palette.accent}; }}"
             f'QFrame#editorToolbar QPushButton[variant="primary"]:hover, QFrame#editorToolbar QPushButton[active="true"]:hover '
             f"{{ background-color: {palette.accent_hover}; border-color: {palette.accent_hover}; }}"
-            f'QFrame#editorToolbar QPushButton[variant="compact"] {{ background-color: {palette.bg_panel}; '
-            f"color: {palette.text_main}; border: 1px solid {palette.border}; border-radius: 6px; padding: 4px 7px; }}"
             f'QFrame#editorToolbar QPushButton[variant="icon"], '
-            f'QFrame#editorToolbar QPushButton[variant="icon"]:hover {{ background: transparent; '
-            f"color: {palette.text_main}; border: none; border-radius: 6px; padding: 0; }}"
+            f'QFrame#editorToolbar QPushButton[variant="clearMask"] {{ background: transparent; border: none; }}'
+            f'QFrame#editorToolbar QPushButton[variant="icon"]:hover {{ background: {palette.bg_hover}; }}'
+            'QFrame#editorToolbar QPushButton[variant="clearMask"]:enabled:hover { background: #c93445; }'
+            f'QFrame#editorToolbar QPushButton[variant="primary"]:disabled {{ background: {palette.bg_hover}; border: none; }}'
             f'QFrame#editorToolbar QPushButton[variant="icon"]:pressed, '
             f'QFrame#editorToolbar QPushButton[variant="icon"][active="true"], '
             f'QFrame#editorToolbar QPushButton[variant="icon"][active="true"]:hover {{ '
@@ -1066,8 +1062,8 @@ class Editor:
             f'QFrame#editorToolbar QPushButton[variant="icon"]:disabled {{ '
             f"background: transparent; border: none; }}"
             f"QFrame#edSep {{ background-color: {palette.border}; border: none; }}"
-            'QPushButton[edge="left"] {border-top-right-radius: 2px; border-bottom-right-radius: 2px;}'
-            'QPushButton[edge="right"] {border-top-left-radius: 2px; border-bottom-left-radius: 2px;}'
+            'QFrame#editorToolbar QPushButton[edge="left"] {border-top-right-radius: 2px; border-bottom-right-radius: 2px;}'
+            'QFrame#editorToolbar QPushButton[edge="right"] {border-top-left-radius: 2px; border-bottom-left-radius: 2px;}'
             f'QPushButton:disabled {{color: {palette.text_muted}; background: {palette.bg_input};}}')
         self.ed_well.setStyleSheet(
             f"QFrame#editorWell {{ background-color: {palette.bg_input}; border: none; }}"

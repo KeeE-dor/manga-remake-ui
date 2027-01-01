@@ -258,3 +258,24 @@ def test_reopened_failed_snapshot_keeps_revision_and_dirty_state(window, tmp_pat
         assert open_project(dest)[1].mask[40, 20] == 255
     finally:
         window.saves.failed.clear()
+
+
+def test_editor_toolbar_single_row(window, app):
+    window.stack.setCurrentIndex(1)
+    bar = window.ed_toolbar
+    buttons = (window.ed_brush_btn, window.ed_brush_tune_btn, window.ed_opacity_btn,
+               window.ed_mask_btn, window.ed_layer_btn, window.ed_remake_btn,
+               window.ed_dual_btn, window.ed_zoom_reset_btn, window.ed_clear_mask_btn,
+               window.ed_save_btn)
+    for width in (800, 1200):
+        window.resize(width, 700)
+        app.processEvents()
+        assert bar.height() == 48
+        assert all(b.isVisible() and b.height() == 32 for b in buttons)
+        assert len({b.y() for b in buttons}) == 1
+        assert all(a.geometry().right() < b.x() for a, b in zip(buttons, buttons[1:]))
+        assert buttons[-1].geometry().right() < bar.width()
+        center = (window.ed_mask_btn.x() + window.ed_layer_btn.geometry().right()) / 2
+        assert abs(center - bar.width() / 2) <= 1
+    assert not window.ed_clear_mask_btn.text() and window.ed_clear_mask_btn.accessibleName()
+    assert window.ed_save_btn.property("variant") == "primary"
