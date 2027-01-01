@@ -8,7 +8,8 @@
 import cv2
 import numpy as np
 
-from .protocol import SHARPEN_STRONG, TONE_AUTO, TONE_GENTLE, TONE_OFF, _SHARPEN_PRESETS
+from ..domain.config import TopDenoiseLevel as Denoise
+from .protocol import _log, TONE_AUTO, TONE_GENTLE, TONE_OFF, _SHARPEN_PRESETS
 
 
 def _build_tone_lut(b_lo, b_hi, t_lo, t_hi, strength, gamma):
@@ -73,13 +74,43 @@ def _apply_top_tone_match(base, top, in_bounds, mode):
     return lut_top, status
 
 
+_DENOISE_PRESETS = {Denoise.LIGHT: (3, 10), Denoise.MEDIUM: (5, 18), Denoise.STRONG: (7, 28)}
+
+
+def _auto_denoise_level(top):
+    """Estimate noise on sparse, low-contrast 8x8 patches, ignoring ink edges."""
+    h, w = top.shape[:2]
+    if min(h, w) < 8:
+        return Denoise.OFF
+    patches = np.lib.stride_tricks.sliding_window_view(top[:, :, 1], (8, 8))[::32, ::32]
+    flat = patches[np.ptp(patches, axis=(-2, -1)) < 48]
+    if len(flat) < 8:
+        return Denoise.OFF
+    # Adjacent differences reduce the influence of smooth gradients.
+    noise = np.median(np.abs(np.diff(flat.astype(np.int16), axis=2)))
+    if noise < 2:
+        return Denoise.OFF
+    return Denoise.LIGHT if noise < 5 else Denoise.MEDIUM
+
+
+def _apply_top_denoise(top, level):
+    if not level:
+        return top
+    chosen = _auto_denoise_level(top) if level == Denoise.AUTO else level
+    _log("info", "top_denoise", requested=int(level), applied=int(chosen))
+    if not chosen:
+        return top
+    diameter, sigma = _DENOISE_PRESETS[chosen]
+    return cv2.bilateralFilter(top, d=diameter, sigmaColor=sigma, sigmaSpace=sigma)
+
+
 def _apply_top_sharpen(top, level):
     """边缘门控非锐化掩蔽：仅在梯度超过阈值处分级增强，避免放大平坦纸面的扫描噪点。"""
     preset = _SHARPEN_PRESETS.get(level)
     if preset is None:
         return top
     amount, sigma, thresh = preset
-    src = cv2.bilateralFilter(top, d=5, sigmaColor=18, sigmaSpace=18) if level == SHARPEN_STRONG else top
+    src = top
     blur = cv2.GaussianBlur(src, (0, 0), sigma)
     c0, c1, c2 = cv2.split(cv2.absdiff(src, blur))
     mag = cv2.max(cv2.max(c0, c1), c2)

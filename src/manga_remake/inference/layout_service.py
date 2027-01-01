@@ -465,8 +465,9 @@ class LayoutInferenceService:
             )
             compose_ms = round((time.perf_counter() - t3) * 1000)
             top_objs = sum(len(g) for g in translated)
+        filtered = enhance._apply_top_denoise(aligned, opts["denoise_level"])
         final_top = enhance._clean_oob_pixels(
-            base, enhance._apply_top_sharpen(aligned, opts["sharpen_level"]), in_bounds, out_mask
+            base, enhance._apply_top_sharpen(filtered, opts["sharpen_level"]), in_bounds, out_mask
         )
         runtime._trim_cuda_cache(detector)
         elapsed_ms = round((time.perf_counter() - t_page) * 1000)

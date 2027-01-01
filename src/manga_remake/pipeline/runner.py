@@ -66,7 +66,7 @@ def _params_hash_for_stage(stage: PipelineStage, config: ConfigV2) -> str:
     if stage == PipelineStage.BLEND:
         return config.output.blend_id
     if stage == PipelineStage.ENHANCE:
-        return str(int(config.align.top_sharpen))
+        return f"{int(config.align.top_sharpen)}:{int(config.align.top_denoise)}"
     return export_params_fingerprint(config)
 
 

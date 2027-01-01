@@ -35,6 +35,7 @@ _DEFAULT_ALIGN_OPTS = {
     'nonrigid_strength': 1,
     'resample_filter': RESAMPLE_LANCZOS4,
     'tone_match': TONE_OFF,
+    'denoise_level': 0,
     'sharpen_level': SHARPEN_OFF,
     'mask_expand': MASK_STANDARD,
     'mask_coverage': MASK_COVERAGE_TEXT_ONLY,
@@ -77,13 +78,14 @@ def read_bytes(stream, n):
 
 
 def _parse_align_options(raw_bytes):
-    """解析 `<BBBBBBBB` 8 字节对齐选项（第 8 字节保留），非法/越界枚举回退默认值。"""
-    wm, ns, rf, tm, sh, me, mc, _r7 = struct.unpack('<BBBBBBBB', raw_bytes)
+    """解析 `<BBBBBBBB` 8 字节对齐选项（第 8 字节为顶图去噪），非法/越界枚举回退默认值。"""
+    wm, ns, rf, tm, sh, me, mc, dn = struct.unpack('<BBBBBBBB', raw_bytes)
     return {
         'warp_mode': wm if wm in (0, 1, 2, 3) else 0,
         'nonrigid_strength': ns if ns in (0, 1, 2) else 1,
         'resample_filter': rf if rf in (0, 1) else 0,
         'tone_match': tm if tm in (0, 1, 2, 3) else 0,
+        'denoise_level': dn if dn in range(5) else 0,
         'sharpen_level': sh if sh in (0, 1, 2, 3) else 0,
         'mask_expand': me if me in (0, 1, 2) else 1,
         'mask_coverage': mc if mc in (0, 1) else 0,

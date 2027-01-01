@@ -133,6 +133,14 @@ class TopToneMatchMode(IntEnum):
     STRONG = 3
 
 
+class TopDenoiseLevel(IntEnum):
+    OFF = 0
+    AUTO = 1
+    LIGHT = 2
+    MEDIUM = 3
+    STRONG = 4
+
+
 class TopSharpenLevel(IntEnum):
     OFF = 0
     LIGHT = 1
@@ -173,6 +181,7 @@ _WIRE_SERDE_NAMES: dict[type[IntEnum], dict[str, IntEnum]] = {
         "Gentle": TopToneMatchMode.GENTLE,
         "Strong": TopToneMatchMode.STRONG,
     },
+    TopDenoiseLevel: {v.name.title(): v for v in TopDenoiseLevel},
     TopSharpenLevel: {
         "Off": TopSharpenLevel.OFF,
         "Light": TopSharpenLevel.LIGHT,
@@ -320,6 +329,7 @@ class AlignConfig:
     top_tone_match: TopToneMatchMode = TopToneMatchMode.OFF
     top_sharpen: TopSharpenLevel = TopSharpenLevel.OFF
     local_alignment: bool = True
+    top_denoise: TopDenoiseLevel = TopDenoiseLevel.OFF
 
 
 @dataclass(frozen=True)
@@ -474,7 +484,7 @@ def encode_khl1_options(align: AlignConfig, mask: MaskConfig) -> bytes:
         int(align.top_sharpen),
         int(mask.mask_expand),
         int(mask.mask_coverage),
-        0,
+        int(align.top_denoise),
     )
 
 
@@ -493,6 +503,14 @@ _V1_OUTPUT_TO_ID = {
     OutputMode.NATIVE_PSD: AlgorithmId.EXPORT_NATIVE_PSD,
     OutputMode.LAYERED_FOLDER: AlgorithmId.EXPORT_LAYERED_DIR,
 }
+
+
+def _read_denoise(section):
+    if "top_denoise" in section:
+        return _parse_wire_enum(section["top_denoise"], TopDenoiseLevel, "align.top_denoise")
+    # Old strong sharpening included a bilateral filter.
+    sharp = _parse_wire_enum(section.get("top_sharpen", 0), TopSharpenLevel, "top_sharpen")
+    return TopDenoiseLevel.MEDIUM if sharp == TopSharpenLevel.STRONG else TopDenoiseLevel.OFF
 
 
 def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV2:
@@ -548,6 +566,7 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
         roma_nonrigid_strength=_parse_wire_enum(al.get("roma_nonrigid_strength", NonRigidStrength.BALANCED), NonRigidStrength, "align.roma_nonrigid_strength"),
         align_resample_filter=_parse_wire_enum(al.get("align_resample_filter", AlignResampleFilter.LANCZOS4), AlignResampleFilter, "align.align_resample_filter"),
         top_tone_match=_parse_wire_enum(al.get("top_tone_match", TopToneMatchMode.OFF), TopToneMatchMode, "align.top_tone_match"),
+        top_denoise=_read_denoise(al),
         top_sharpen=_parse_wire_enum(al.get("top_sharpen", TopSharpenLevel.OFF), TopSharpenLevel, "align.top_sharpen"),
     )
     mask = MaskConfig(
@@ -636,7 +655,7 @@ _V1_KNOWN_KEYS = frozenset(
         "output_format", "jpeg_quality", "rename_copy",
         "overwrite_existing_remake", "manual_mode", "roma_warp_mode",
         "roma_nonrigid_strength", "align_resample_filter", "top_tone_match",
-        "top_sharpen", "mask_expand", "mask_coverage",
+        "top_sharpen", "top_denoise", "mask_expand", "mask_coverage",
     }
 )
 
@@ -673,6 +692,7 @@ def _build_from_v1(raw: dict[str, Any], warnings: list[str]) -> ConfigV2:
             roma_nonrigid_strength=_parse_wire_enum(raw.get("roma_nonrigid_strength", NonRigidStrength.BALANCED), NonRigidStrength, "roma_nonrigid_strength"),
             align_resample_filter=_parse_wire_enum(raw.get("align_resample_filter", AlignResampleFilter.LANCZOS4), AlignResampleFilter, "align_resample_filter"),
             top_tone_match=_parse_wire_enum(raw.get("top_tone_match", TopToneMatchMode.OFF), TopToneMatchMode, "top_tone_match"),
+            top_denoise=_read_denoise(raw),
             top_sharpen=_parse_wire_enum(raw.get("top_sharpen", TopSharpenLevel.OFF), TopSharpenLevel, "top_sharpen"),
         ),
         mask=MaskConfig(

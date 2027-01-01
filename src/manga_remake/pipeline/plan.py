@@ -20,6 +20,7 @@ from ..domain.config import (
     SUPPORTED_EXPORTER_IDS,
     SUPPORTED_MASK_IDS,
     SUPPORTED_MATCHER_IDS,
+    TopDenoiseLevel,
     TopSharpenLevel,
     TopToneMatchMode,
     _WIRE_SERDE_NAMES,
@@ -114,7 +115,7 @@ def _builtins():
         registry.register(Module("mask.coverage", name, lambda m, l, c: MaskEngine()))
     registry.register(Module("enhance.top", "builtin.source", lambda m, l, c: SelectTop()))
     registry.register(Module("enhance.sharpen", "builtin.sharpen", lambda m, l, c: Sharpen(
-        c is None or bool(c.align.top_sharpen))))
+        c is None or bool(c.align.top_sharpen or c.align.top_denoise))))
     registry.register(Module("enhance.clean_oob", "builtin.bounds", lambda m, l, c: CleanBounds()))
     registry.register(Module("blend.soft_alpha", Id.BLEND_SOFT_ALPHA, lambda m, l, c: BlendEngine()))
     from ..engines.mask.engine import SerialFilter, contrast
@@ -488,13 +489,17 @@ def _override_filter(cfg: ConfigV2, row: dict[str, Any]) -> ConfigV2:
 def _override(cfg: ConfigV2, row: dict[str, Any]) -> ConfigV2:
     slot = row["slot"]
     if slot == "enhance.sharpen":
-        if set(row) - {"slot", "enabled", "level"} or type(row.get("enabled")) is not bool:
+        if set(row) - {"slot", "enabled", "level", "denoise"} or type(row.get("enabled")) is not bool:
             raise ValueError("Sharpen requires enabled")
         level = row.get("level", "medium" if row["enabled"] else "off")
         allowed = ("light", "medium", "strong") if row["enabled"] else ("off",)
         if level not in allowed:
             raise ValueError("Invalid sharpen level")
-        return replace(cfg, align=replace(cfg.align, top_sharpen=TopSharpenLevel[level.upper()]))
+        denoise = row.get("denoise", "medium" if level == "strong" else "off")
+        if denoise not in tuple(item.name.lower() for item in TopDenoiseLevel):
+            raise ValueError("Invalid denoise level")
+        return replace(cfg, align=replace(cfg.align, top_sharpen=TopSharpenLevel[level.upper()],
+                                          top_denoise=TopDenoiseLevel[denoise.upper()]))
     if slot == "enhance.filter":
         return _override_filter(cfg, row)
     allowed_keys = {"slot", "implementation", "version", "params"} if slot in _PARAM_ALLOWLIST else {"slot", "implementation", "version"}
@@ -600,6 +605,7 @@ def export_preset(cfg: ConfigV2, name: str = "custom", *, include_params: bool =
         slot="enhance.sharpen",
         enabled=bool(cfg.align.top_sharpen),
         level=cfg.align.top_sharpen.name.lower(),
+        denoise=cfg.align.top_denoise.name.lower(),
     ))
 
     exp_p = _collect_params(cur["export"], defaults["export"], include_params)
@@ -728,7 +734,7 @@ def _compile(align, mask, resource, blend_id, registry, rows, filter_rows, stage
         template=TEMPLATE, revision=12, operations=rows,
         modules=[(m.slot, m.implementation, m.version) for m in modules],
         align=align_params_fingerprint(cfg), mask=mask_params_fingerprint(cfg),
-        sharpen=int(cfg.align.top_sharpen), gpu=cfg.resource.use_gpu_directml,
+        sharpen=int(cfg.align.top_sharpen), denoise=int(cfg.align.top_denoise), gpu=cfg.resource.use_gpu_directml,
     )
     if stage_order:
         payload["stage_order"] = list(stage_order)

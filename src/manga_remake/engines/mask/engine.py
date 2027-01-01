@@ -241,14 +241,16 @@ class Sharpen:
                               serial_port=("selected_top", "sharp_top"))
 
     def run(self, inputs, ctx):
-        level = ctx.config.align.top_sharpen
+        level = ctx.config.align.top_sharpen if inputs["enhance_active"] else 0
         top = inputs["selected_top"]
-        if not inputs["enhance_active"] or not level:
+        if not (level or ctx.config.align.top_denoise):
             return dict(sharp_top=top, transient_view=True)
         start = time.monotonic()
         steps = Steps(ctx.config, ctx.cancel_token, ENH)
-        sharp = steps.run("top.sharpen", enhance._apply_top_sharpen, top, level)
-        report = _report(ctx, ENH, start, "sharpen", operations=steps.records)
+        sharp = enhance._apply_top_denoise(top, ctx.config.align.top_denoise)
+        if level:
+            sharp = steps.run("top.sharpen", enhance._apply_top_sharpen, sharp, level)
+        report = _report(ctx, ENH, start, "sharpen" if level else "denoise", operations=steps.records)
         return dict(sharp_top=as_readonly_view(sharp), report=report)
 
 
@@ -294,6 +296,7 @@ class CleanBounds:
         if active:
             top = steps.run("top.bounds", enhance._clean_oob_pixels, inputs["base_rgb"], top, aligned.valid_mask, result.coverage_mask)
         report = _report(ctx, ENH, start, "clean_oob" if active else "passthrough",
+                         denoise=int(ctx.config.align.top_denoise),
                          sharpen=int(ctx.config.align.top_sharpen) if active else 0, operations=steps.records)
         return dict(processed_top=as_readonly_view(top), report=report)
 
