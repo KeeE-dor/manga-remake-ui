@@ -8,12 +8,12 @@ from typing import Callable
 
 from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QGuiApplication, QRegion
-from PyQt6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QFrame, QLabel, QVBoxLayout, QWidget
 
 from ..storage.files import log
 from .theme import DARK_PALETTE, Palette
 
-TOOLTIP_DELAY = 0.500
+TOOLTIP_DELAY = 1.000
 TOOLTIP_FADE_DURATION = 0.240
 DROPDOWN_OPEN_DURATION = 0.160
 
@@ -163,7 +163,7 @@ class UiAnimations:
         return opacity, slide, height_ratio
 
     def tooltip_visual(self, tooltip_id: str) -> float | None:
-        """Return opacity `0.0..=1.0` after the 500 ms hover delay (pure fade, no slide)."""
+        """Return opacity after a full second of uninterrupted hover."""
         if self.dropdown_id is not None or self.tooltip_id != tooltip_id:
             return None
         if self.tooltip_hover_started_at is None:
@@ -457,10 +457,14 @@ def apply_dropdown_frame(
 ) -> None:
     """Update only the visible clipped slice, vertical slide, and opacity of a popup."""
     if progress >= 1.0:
-        popup.clearMask()
+        had_mask = not popup.mask().isEmpty()
+        if had_mask:
+            popup.clearMask()
         popup.setWindowOpacity(1.0)
         if popup.pos() != target_rect.topLeft():
             popup.move(target_rect.topLeft())
+        if had_mask:
+            popup.update()
         return
     dy = round(slide_px) if upward else -round(slide_px)
     vis_h = max(int(DROPDOWN_MIN_HEIGHT_PX), min(target_rect.height(), round(target_rect.height() * height_ratio)))
@@ -468,6 +472,7 @@ def apply_dropdown_frame(
     popup.move(target_rect.x(), target_rect.y() + dy)
     popup.setWindowOpacity(max(0.0, min(1.0, opacity)))
     popup.setMask(QRegion(0, mask_y, target_rect.width(), vis_h))
+    popup.update()
 
 
 class FloatingTooltip(QFrame):
@@ -514,13 +519,15 @@ class FloatingTooltip(QFrame):
         )
         self._label.setMaximumWidth(round(440 * max(1.0, self._zoom)))
 
-    def present(self, anchor: QWidget, text: str, opacity: float) -> None:
+    def present(self, anchor: QWidget, text: str, opacity: float, region: QRect | None = None) -> None:
         if self._label.text() != text:
             self._label.setText(text)
             self.adjustSize()
-        top_left = anchor.mapToGlobal(QPoint(0, 0))
-        anchor_global = QRect(top_left, anchor.size())
-        desired = QRect(top_left.x(), top_left.y() - self.height() - 6, self.width(), self.height())
+        region = region if region is not None else anchor.rect()
+        top_left = anchor.mapToGlobal(region.topLeft())
+        anchor_global = QRect(top_left, region.size())
+        x = top_left.x() + (region.width() - self.width()) // 2
+        desired = QRect(x, top_left.y() - self.height() - 6, self.width(), self.height())
         clamped, _ = clamp_popup_rect(desired, anchor_global, prefer_above=True)
         self.move(clamped.topLeft())
         self.setWindowOpacity(max(0.0, min(1.0, opacity)))
@@ -544,9 +551,11 @@ class TooltipController(QObject):
         self._closed = False
         self._targets: dict[str, QWidget] = {}
         self._ids: dict[int, str] = {}
+        self._regions = {}
+        self._hover_region = None
         self.popup = FloatingTooltip(palette, zoom, window)
         self._driver.frameAdvanced.connect(self._sync_popup)
-        window.installEventFilter(self)
+        QApplication.instance().installEventFilter(self)
 
     def register(self, widget: QWidget, tooltip_id: str | None = None) -> str:
         existing = self._ids.get(id(widget))
@@ -560,15 +569,33 @@ class TooltipController(QObject):
         key = tooltip_id or f"tip_{id(widget)}"
         old = self._targets.get(key)
         if old is not None:
-            old.removeEventFilter(self)
             self._forget(id(old))
         self._targets[key] = widget
         self._ids[id(widget)] = key
-        widget.installEventFilter(self)
         # A Qt-owned slot survives collection of the old Python controls during deleteLater.
         widget.setProperty("_mangaTooltipId", str(id(widget)))
         widget.destroyed.connect(self._destroyed)
         return key
+
+    def register_view(self, view, action_at=None) -> None:
+        """Use the same hover deadline for painted actions and model cell tips."""
+        def hit_test(pos):
+            index = view.indexAt(pos)
+            if not index.isValid():
+                return None
+            if action_at and index.column() == 4:
+                return action_at(pos)
+            text = index.data(Qt.ItemDataRole.ToolTipRole)
+            if not text:
+                return None
+            return str(text), view.visualRect(index).intersected(view.viewport().rect())
+
+        view.setMouseTracking(True)
+        view.viewport().setMouseTracking(True)
+        self._regions[self.register(view.viewport())] = hit_test
+        view.verticalScrollBar().valueChanged.connect(self.cancel)
+        view.horizontalScrollBar().valueChanged.connect(self.cancel)
+        view.model().modelAboutToBeReset.connect(self.cancel)
 
     @pyqtSlot()
     def _destroyed(self) -> None:
@@ -583,6 +610,7 @@ class TooltipController(QObject):
         if id(self._targets.get(key)) != wid:
             return
         self._targets.pop(key)
+        self._regions.pop(key, None)
         if self._driver.anim.tooltip_id == key:
             self._driver.clear_tooltip()
             self.popup.hide()
@@ -593,6 +621,7 @@ class TooltipController(QObject):
     def cancel(self) -> None:
         if self._closed:
             return
+        self._hover_region = None
         self._driver.clear_tooltip()
         self.popup.hide()
 
@@ -602,11 +631,10 @@ class TooltipController(QObject):
         self.cancel()
         # Children can still receive focus and leave events after the popup's deferred delete.
         self._closed = True
-        self._window.removeEventFilter(self)
+        QApplication.instance().removeEventFilter(self)
         self._driver.frameAdvanced.disconnect(self._sync_popup)
-        for widget in self._targets.values():
-            widget.removeEventFilter(self)
         self._targets.clear()
+        self._regions.clear()
         self._ids.clear()
         self.popup.close()
         self.popup.deleteLater()
@@ -625,11 +653,14 @@ class TooltipController(QObject):
             if self.popup.isVisible():
                 self.popup.hide()
             return
-        text = widget.toolTip().strip()
+        if tip_id in self._regions and self._hover_region:
+            text, region = self._hover_region
+        else:
+            text, region = widget.toolTip().strip(), None
         if not text:
             self.cancel()
             return
-        self.popup.present(widget, text, opacity)
+        self.popup.present(widget, text, opacity, region)
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
         if self._closed:
@@ -640,12 +671,29 @@ class TooltipController(QObject):
                 self.cancel()
             return False
         tip_id = self._ids.get(id(obj))
-        if tip_id is None or not isinstance(obj, QWidget):
+        if tip_id is None:
+            if etype not in (QEvent.Type.Enter, QEvent.Type.ToolTip):
+                return False
+            if not isinstance(obj, QWidget) or not self._window.isAncestorOf(obj):
+                return False
+            if not obj.toolTip().strip():
+                return False
+            tip_id = self.register(obj)
+        if not isinstance(obj, QWidget):
             return False
+        hit_test = self._regions.get(tip_id)
         if etype == QEvent.Type.ToolTip:
             return True
+        if hit_test and etype in (QEvent.Type.Enter, QEvent.Type.MouseMove) and hasattr(event, "position"):
+            region = hit_test(event.position().toPoint())
+            if region != self._hover_region or self._driver.anim.tooltip_id != tip_id:
+                self._driver.stop_tooltip(tip_id)
+                self._hover_region = region
+                if region is not None and not QApplication.mouseButtons():
+                    self._driver.start_tooltip(tip_id)
+            return False
         if etype == QEvent.Type.Enter:
-            if obj.isVisible() and obj.toolTip().strip():
+            if not hit_test and obj.isVisible() and obj.toolTip().strip():
                 self._driver.start_tooltip(tip_id)
         elif etype in (
             QEvent.Type.Leave,
@@ -654,6 +702,8 @@ class TooltipController(QObject):
             QEvent.Type.Wheel,
             QEvent.Type.FocusOut,
         ):
+            if self._driver.anim.tooltip_id != tip_id:
+                return False
             self._driver.stop_tooltip(tip_id)
             if self.popup.isVisible():
                 self.popup.hide()

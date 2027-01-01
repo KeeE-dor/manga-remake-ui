@@ -117,8 +117,11 @@ def _inspect(job, overwrite):
     expected = record.get("files", {}) if record.get("key") == job.key else {}
     present = {k: v for k, v in job.previous.items() if k != "receipt"}
     if isinstance(expected, dict) and expected and all(expected.get(k) == v for k, v in present.items()):
-        job.done = present
         complete = len(present) == len(job.paths)-1 and record.get("complete")
+        if overwrite and not complete:
+            # Keep previous digests for atomic writes, but regenerate partial artifacts.
+            return
+        job.done = present
         job.status = "reused" if complete else "resume"
     elif not overwrite:
         job.status = "conflict"

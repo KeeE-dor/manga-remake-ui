@@ -49,12 +49,14 @@ def regions(page, split=True, direction=ReadingDirection.RIGHT_TO_LEFT):
     return tuple(replace(page, region=r, display_name=f"{stem}_{n}") for n, r in enumerate(order, 1))
 
 
-def _scan_one(idx, path, split_candidate, cancel_token, skip_unreadable):
+def _scan_one(idx, path, split_candidate, cancel_token, skip_unreadable, metadata_only=False):
     if cancel_token:
         cancel_token.check_cancelled(PipelineStage.SCAN)
     try:
-        with path.open("rb") as stream:
-            digest = file_digest(stream, "sha256").hexdigest()
+        digest = ""
+        if not metadata_only:
+            with path.open("rb") as stream:
+                digest = file_digest(stream, "sha256").hexdigest()
     except OSError as exc:
         if not skip_unreadable:
             raise
@@ -67,7 +69,7 @@ def _scan_one(idx, path, split_candidate, cancel_token, skip_unreadable):
     return idx, digest, split
 
 
-def _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, skip_unreadable, report):
+def _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, skip_unreadable, report, metadata_only):
     total = len(paths)
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
         futures = [
@@ -78,6 +80,7 @@ def _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, sk
                 split_spreads and not (preserve_single_cover and idx == 0 and total > 1),
                 cancel_token,
                 skip_unreadable,
+                metadata_only,
             )
             for idx, path in enumerate(paths)
         ]
@@ -97,7 +100,7 @@ def _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, sk
 
 def scan_pages(directory, root_id, *, recursive=False, split_spreads=True,
                preserve_single_cover=False, direction=ReadingDirection.RIGHT_TO_LEFT,
-               output_dirs=(), cancel_token=None, skip_unreadable=False, progress=None):
+               output_dirs=(), cancel_token=None, skip_unreadable=False, progress=None, metadata_only=False):
     root = Path(directory).resolve(strict=True)
     outputs = {Path(p).resolve() for p in output_dirs}
     if not root_id or any(root.is_relative_to(p) for p in outputs):
@@ -113,13 +116,14 @@ def scan_pages(directory, root_id, *, recursive=False, split_spreads=True,
     if total >= 4:
         if cancel_token:
             cancel_token.check_cancelled(PipelineStage.SCAN)
-        entries = _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, skip_unreadable, report)
+        entries = _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token,
+                                 skip_unreadable, report, metadata_only)
     else:
         entries = []
         for idx, path in enumerate(paths):
             report(idx)
             split = split_spreads and not (preserve_single_cover and idx == 0 and total > 1)
-            entries.append(_scan_one(idx, path, split, cancel_token, skip_unreadable))
+            entries.append(_scan_one(idx, path, split, cancel_token, skip_unreadable, metadata_only))
     result = []
     for idx, digest, split in entries:
         if digest is None:
@@ -129,6 +133,26 @@ def scan_pages(directory, root_id, *, recursive=False, split_spreads=True,
         result.extend(regions(page, split, direction))
     emit_inference_log("info", "pages_scanned", files=total, regions=len(result))
     return tuple(result)
+
+
+def fingerprint_pages(pages, candidates, token, split):
+    """Finish the read-only name preview before publishing usable PageRefs."""
+    paths = dict.fromkeys(p.path for p in (*pages, *candidates))
+
+    def fingerprint(path):
+        _, digest, spread = _scan_one(0, path, split, token, False)
+        return digest, spread
+
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="page-digest") as pool:
+        results = dict(zip(paths, pool.map(fingerprint, paths), strict=True))
+
+    def verified(page):
+        digest, spread = results[page.path]
+        if spread != (page.region != CropRegion.FULL):
+            raise EngineError(PipelineStage.SCAN, ErrorCode.INPUT_CHANGED, "Spread changed during scan")
+        return replace(page, content_fingerprint=digest)
+
+    return tuple(map(verified, pages)), tuple(map(verified, candidates))
 
 
 def load_rgb(page):

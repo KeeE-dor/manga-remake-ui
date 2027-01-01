@@ -88,6 +88,7 @@ class StageContext:
     simulated: bool = False
     diagnostics: list[str] = field(default_factory=list)
     cache_hits: int = 0
+    refresh: bool = False
 
 
 class Stage(Protocol):

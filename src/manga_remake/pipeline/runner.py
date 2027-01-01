@@ -315,6 +315,7 @@ class SerialPipelineRunner:
             return outputs, hit_report, key_digest
 
         t0 = time.perf_counter()
+        ctx.refresh = refresh
         raw_out = _invoke_stage(stage, state, ctx)
         ctx.cancel_token.check_cancelled(spec.pipeline_stage, page_ref.page_id)
         elapsed = (time.perf_counter() - t0) * 1000.0

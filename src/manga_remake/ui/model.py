@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from ..application.workflow import Pair, Workspace
 from ..engines.match.manual import ManualPairs
+from ..domain.types import MatchStatus
 from ..pipeline import CancelToken
 from ..storage.files import config_dict, settings, digest, atomic, json_bytes, log
 from .worker_proc import RemoteWorkspace
@@ -57,10 +58,18 @@ class Pairs:
         page = pair.raw.page_id
         if action in ("unlock", "restore"):
             self.pins.unlock(page)
+            if self.auto[page].decision.locked:
+                top = pair.top
+                status = MatchStatus.CONFIRMED if top else MatchStatus.UNMATCHED
+                decision = pair.decision.auto(page, top.page_id if top else None, None, status=status)
+                self.auto[page] = Pair(pair.raw, top, decision)
         elif action == "exclude":
             self.pins.clear(page, exclude=True)
         elif action == "unpair":
-            self.pins.clear(page, exclude=False)
+            self.pins.unlock(page)
+            decision = pair.decision.auto(page, None, None, candidates=self.auto[page].decision.candidates,
+                                          status=MatchStatus.UNMATCHED, reason="解除配对")
+            self.auto[page] = Pair(pair.raw, None, decision)
         else:
             self._choose_pair(row, pair, page, action, target, reuse, transfer, swap)
         self.refresh()
@@ -69,6 +78,11 @@ class Pairs:
         if target is None and pair.top:
             target = pair.top.page_id
         decisions = [p.decision for p in self.rows]
+        if action == "lock" and pair.top and pair.top.page_id == target:
+            reuse = True
+        if action == "replace" and (swap or transfer):
+            if any(self.rows[i].decision.locked for i in self.occupants(target, exclude_row=row)):
+                raise ValueError("该顶图已被锁定，请先解锁占用页，或选择复用")
         if action == "replace" and swap:
             owners = self.occupants(target, exclude_row=row)
             if len(owners) == 1:
@@ -80,6 +94,28 @@ class Pairs:
             self.pins.pair(page, target, decisions=decisions, transfer=True)
             return
         self.pins.pair(page, target, decisions=decisions, reuse=reuse)
+
+    def confirm_candidate(self, row, target, *, reuse=False, transfer=False, swap=False):
+        if self.rows[row].decision.locked:
+            raise ValueError("当前页已锁定，请先解锁再换图")
+        affected = [row]
+        if transfer or swap:
+            affected.extend(self.occupants(target, exclude_row=row))
+        self.choose(row, "replace", target, reuse=reuse, transfer=transfer, swap=swap)
+        # Keep the result as the unlocked baseline after conflict resolution.
+        for index in affected:
+            pair = self.rows[index]
+            pid = pair.raw.page_id
+            original = self.auto[pid].decision
+            matched = pair.decision.matched_page
+            score = original.score if matched == original.matched_page else None
+            decision = original.auto(
+                pid, matched, score, candidates=original.candidates,
+                status=pair.decision.status, reason="手动配对" if pair.top else "解除配对",
+            )
+            self.auto[pid] = Pair(pair.raw, pair.top, decision)
+            self.pins.unlock(pid)
+        self.refresh()
 
     def candidates(self, row):
         scores = {c.page_id:c.score for c in self.auto[self.rows[row].raw.page_id].decision.candidates}
@@ -262,7 +298,7 @@ class Tasks:
             return Workspace(cfg, self.models)
         return RemoteWorkspace(cfg, self.models, extensions=self.extensions)
 
-    def submit(self, name, cfg, run, done):
+    def submit(self, name, cfg, run, done, *, preview_read=None):
         if self.current:
             if self.current[0] not in _PREVIEW_TASKS or name not in _PREVIEW_TASKS:
                 return False
@@ -291,7 +327,14 @@ class Tasks:
             self.work.runner.config = cfg
             self.work.runner.progress = notify
             return run(self.work, token, notify)
-        self.current = (name, self.pool.submit(task), token, done, monotonic())
+        if preview_read is None:
+            future = self.pool.submit(task)
+        else:
+            # Reads do not use the live inference workspace. A slow superseded
+            # render must not hold up an already prepared page.
+            executor, read = preview_read
+            future = executor.submit(read, token)
+        self.current = (name, future, token, done, monotonic())
         return True
 
     def drain_stale(self):

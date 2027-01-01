@@ -1,5 +1,6 @@
 """Qt canvas with cursor anchored zoom, soft brush cursor and reference sync."""
-from PyQt6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, pyqtSignal
+import math
+from PyQt6.QtCore import QTimer, QEvent, QPointF, QRect, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QRegion, QTransform, qRgba
 from PyQt6.QtWidgets import QWidget
 
@@ -25,10 +26,146 @@ def _qimage(arr):
     return QImage(arr.data, arr.shape[1], arr.shape[0], arr.strides[0], fmt)
 
 
-class Canvas(QWidget):
+def _build_pyramid(source, stop, budget):
+    """Build Format_RGB32 half-step mipmap levels within budget (worker-safe)."""
+    current = _qimage(source).convertToFormat(QImage.Format.Format_RGB32)
+    images = []
+    remaining = budget
+    while max(current.width(), current.height()) > 800 and min(current.width(), current.height()) >= 2:
+        if stop.is_set():
+            return (), remaining
+        w, h = (current.width() + 1) // 2, (current.height() + 1) // 2
+        if w * h * 4 > remaining:
+            break
+        current = current.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation)
+        if current.isNull():
+            break
+        if current.format() != QImage.Format.Format_RGB32:
+            current = current.convertToFormat(QImage.Format.Format_RGB32)
+        images.append(current)
+        remaining -= current.sizeInBytes()
+    return tuple(images), remaining
+
+
+def build_result_levels(composite, stop, budget=24 << 20):
+    """Worker-only. Build Format_RGB32 display levels for a composite snapshot."""
+    images, _ = _build_pyramid(composite, stop, budget)
+    return images
+
+
+def build_levels(layers, stop):
+    """Worker-only. Never sample a mutable brush buffer or create a QPixmap."""
+    levels = {}
+    remaining = 64 << 20
+    for name, source in (("base", layers.base), ("result", layers.flattened), ("top", layers.top)):
+        images, remaining = _build_pyramid(source, stop, remaining)
+        if stop.is_set():
+            return {}
+        levels[name] = images
+    return levels
+
+
+class _PageCanvas(QWidget):
+    held = None
+    _dimmed = False
+    _interacting = False
+
+    def _begin_interaction(self, settle_ms: int = 120):
+        self._interacting = True
+        if not hasattr(self, "_hq_timer"):
+            self._hq_timer = QTimer(self)
+            self._hq_timer.setSingleShot(True)
+            self._hq_timer.timeout.connect(self._finish_interaction)
+        self._hq_timer.start(settle_ms)
+
+    def _finish_interaction(self):
+        if getattr(self, "drag", None) is not None or getattr(self, "_transition_zoom", None):
+            return
+        if self._interacting:
+            self._interacting = False
+            self.update()
+
+    def _stop_zoom(self):
+        anim = getattr(self, "_transition_zoom", None)
+        if anim:
+            anim.stop()
+            anim.deleteLater()
+            self._transition_zoom = None
+
+    def _wheel_zoom(self, event):
+        if not self.doc or getattr(self, "pen", None) is not None:
+            return
+        from ..ui.motion import tween
+        anchor = QPointF(event.position())
+        point = self.transform().inverted()[0].map(anchor)
+        base = self._goal_zoom if getattr(self, "_transition_zoom", None) else self.zoom
+        steps = event.angleDelta().y() / 120 or event.pixelDelta().y() / 120
+        self._goal_zoom = min(16., max(.25, base * 1.18 ** max(-8., min(8., steps))))
+        self._begin_interaction(140)
+
+        def apply(value):
+            if self.doc:
+                self._begin_interaction(140)
+                self.zoom = value
+                self.offset += anchor - self.transform().map(point)
+                self.viewportChanged.emit(self.zoom, QPointF(self.offset))
+                self.update()
+        tween(self, "zoom", self.zoom, self._goal_zoom, 80, apply, self._finish_interaction)
+        event.accept()
+
+    def hold_frame(self):
+        if self.doc is not None:
+            # Retain the buffer owner along with its borrowed QImages. The
+            # interactive document is detached before the next event arrives.
+            self.held = (self.doc, self.transform(), self._frame_layers())
+            self._dimmed = False
+            if not hasattr(self, "_dim_timer"):
+                self._dim_timer = QTimer(self)
+                self._dim_timer.setSingleShot(True)
+                self._dim_timer.timeout.connect(self._dim_frame)
+            self._dim_timer.start(100)
+
+    def _dim_frame(self):
+        if self.held:
+            self._dimmed = True
+            self.update()
+
+    def _draw_layers(self, painter, transform, layers):
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not self._interacting)
+        painter.setTransform(transform)
+        for image, opacity in layers:
+            painter.setOpacity(opacity)
+            source = QRectF(image.rect())
+            h, w = (self.doc or self.held[0]).mask.shape
+            painter.drawImage(QRectF(0, 0, w, h), image, source)
+        painter.setOpacity(1.)
+
+    def _draw_held(self, painter):
+        if self.held:
+            self._draw_layers(painter, self.held[1], self.held[2])
+            if self._dimmed:
+                painter.resetTransform()
+                painter.fillRect(self.rect(), QColor(0, 0, 0, 42))
+
+    def _level(self, name, original):
+        scale = _image_scale(self, self.doc, self.zoom) * self.devicePixelRatioF()
+        if scale > .51 or name is None:
+            return original
+        best = original
+        for image in getattr(self.doc, "display_levels", {}).get(name, ()):
+            if image.width() < original.width() * scale or image.height() < original.height() * scale:
+                break
+            best = image
+        return best
+
+
+class Canvas(_PageCanvas):
+    firstPainted = pyqtSignal()
     viewportChanged = pyqtSignal(float, QPointF)
     edited = pyqtSignal()
     previewTapped = pyqtSignal()
+    resultLevelsStale = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -36,42 +173,69 @@ class Canvas(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self.doc = self.drag = self.pen = None
-        self.layer = 0
+        self._layer = 0
         self.radius = 16
         self.value = 255
         self.hardness = 100
         self.top_opacity = 100
         self.mask_overlay = False
+        self.overlay_alpha = 0.
         self.bg_color = QColor("#222225")
         self.zoom = 1.0
         self.offset = QPointF()
         self._cursor_pos = None
+        self._cursor_shape = None
         self.preview_on_space = True
         self._space_pan = self._panned = False
         self._stroke_button = None
+        self._stroke_dirty: set[tuple[int, int]] = set()
+        self._stroke_base_version = None
         self._overlay_img = None
         self._images = ()
 
+    @property
+    def layer(self):
+        return self._layer
+
+    @layer.setter
+    def layer(self, value):
+        self._layer = value
+        self._sync_cursor()
+
     def attach(self, doc):
+        self._stop_zoom()
         self.doc = doc
+        self._first_paint = doc is not None
+        if doc:
+            self.held = None
         self.pen = self.drag = self._stroke_button = None
+        self._stroke_dirty.clear()
+        self._stroke_base_version = None
+        self._interacting = False
         self._overlay_img = None
         self._images = tuple(map(_qimage, (doc.composite, doc.layers.base, doc.layers.top,
                                            doc.mask, doc.auto))) if doc else ()
+        self._sync_cursor()
         self.fit()
 
     def composite_image(self):
         return self._images[0]
 
     def fit(self):
+        self._stop_zoom()
         self.zoom = 1.0
         self.offset = QPointF()
         self.viewportChanged.emit(self.zoom, QPointF(self.offset))
         self.update()
 
-    def set_viewport(self, zoom: float, offset: QPointF):
+    def set_viewport(self, zoom: float, offset: QPointF, *, interacting: bool = False):
+        self._stop_zoom()
         self.zoom = float(zoom)
         self.offset = QPointF(offset)
+        if interacting:
+            self._begin_interaction(140)
+        elif self._interacting:
+            self._interacting = False
         self.update()
 
     def set_bg_color(self, color: QColor):
@@ -86,6 +250,7 @@ class Canvas(QWidget):
         return int(point.x()), int(point.y())
 
     def magnify(self, p, factor, low=0.1, high=64.0):
+        self._stop_zoom()
         point = self.transform().inverted()[0].map(p)
         self.zoom = min(high, max(low, self.zoom * factor))
         self.offset += p - self.transform().map(point)
@@ -93,10 +258,7 @@ class Canvas(QWidget):
         self.update()
 
     def wheelEvent(self, e):
-        if self.doc:
-            factor = 1.18 if e.angleDelta().y() > 0 else 1.0 / 1.18
-            self.magnify(e.position(), factor, low=0.25, high=16.0)
-            e.accept()
+        self._wheel_zoom(e)
 
     def _ensure_overlay(self):
         # Indexed8 reads the live mask. Only its 256-entry color table is allocated.
@@ -136,8 +298,32 @@ class Canvas(QWidget):
         if new_rect is not None:
             self.update(new_rect)
 
+    def _shows_brush_cursor(self) -> bool:
+        return (
+            self.doc is not None
+            and self._cursor_pos is not None
+            and self._layer in (0, 3)
+            and not self._space_pan
+            and self.drag is None
+        )
+
+    def _sync_cursor(self) -> None:
+        if self._space_pan:
+            shape = Qt.CursorShape.OpenHandCursor
+        elif self._shows_brush_cursor():
+            shape = Qt.CursorShape.BlankCursor
+        else:
+            shape = None
+        if shape == self._cursor_shape:
+            return
+        self._cursor_shape = shape
+        if shape is None:
+            self.unsetCursor()
+        else:
+            self.setCursor(shape)
+
     def _draw_cursor(self, painter):
-        if self._cursor_pos is None or self.layer not in (0, 3) or self._space_pan or self.drag is not None:
+        if not self._shows_brush_cursor():
             return
         r = max(1.0, self.radius * _image_scale(self, self.doc, self.zoom))
         painter.save()
@@ -150,28 +336,79 @@ class Canvas(QWidget):
         painter.drawEllipse(self._cursor_pos, max(0.5, r - 0.5), max(0.5, r - 0.5))
         painter.restore()
 
+    def _frame_layers(self):
+        name = {0: "result", 1: "base", 2: "top"}.get(self.layer)
+        if self.layer == 0 and (
+            self.doc.before
+            or getattr(self.doc, "_result_levels_version", None) != self.doc.version
+        ):
+            name = None
+        main = self._level(name, self._images[self.layer])
+        layers = [(main, 1.)]
+        if self.layer == 0 and self.top_opacity < 100:
+            layers = [(self._level("base", self._images[1]), 1.), (main, self.top_opacity / 100)]
+        overlay = self.overlay_alpha if getattr(self, "_transition_overlay", None) else float(self.mask_overlay)
+        if overlay > 0:
+            layers.append((self._ensure_overlay(), overlay))
+        return layers
+
+    def _sync_result_levels(self, dirty_tiles, prev_version):
+        doc = self.doc
+        if not doc or not dirty_tiles:
+            return
+        levels = getattr(doc, "display_levels", None)
+        if not levels:
+            return
+        result_levels = levels.get("result")
+        if not result_levels or getattr(doc, "_result_levels_version", None) != prev_version:
+            self.resultLevelsStale.emit(doc)
+            return
+        h, w = doc.mask.shape
+        x0 = max(0, min(tx for tx, _ in dirty_tiles))
+        y0 = max(0, min(ty for _, ty in dirty_tiles))
+        x1 = min(w, max(tx + TILE for tx, _ in dirty_tiles))
+        y1 = min(h, max(ty + TILE for _, ty in dirty_tiles))
+        if x0 >= x1 or y0 >= y1:
+            return
+        src_img = self._images[0]
+        for level_img in result_levels:
+            lw, lh = level_img.width(), level_img.height()
+            sx, sy = lw / w, lh / h
+            dx0 = max(0, int(math.floor(x0 * sx)) - 1)
+            dy0 = max(0, int(math.floor(y0 * sy)) - 1)
+            dx1 = min(lw, int(math.ceil(x1 * sx)) + 1)
+            dy1 = min(lh, int(math.ceil(y1 * sy)) + 1)
+            if dx0 >= dx1 or dy0 >= dy1:
+                continue
+            dst_rect = QRectF(dx0, dy0, dx1 - dx0, dy1 - dy0)
+            src_rect = QRectF(dx0 / sx, dy0 / sy, (dx1 - dx0) / sx, (dy1 - dy0) / sy)
+            p = QPainter(level_img)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            p.drawImage(dst_rect, src_img, src_rect)
+            p.end()
+        doc._result_levels_version = doc.version
+
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), self.bg_color)
+        painter.fillRect(event.rect(), self.bg_color)
         if not self.doc:
+            self._draw_held(painter)
             painter.end()
             return
-        image = self._images[self.layer]
-        painter.setTransform(self.transform())
-        if self.layer == 0 and self.top_opacity < 100:
-            painter.drawImage(0, 0, self._images[1])
-            painter.setOpacity(self.top_opacity / 100)
-        painter.drawImage(0, 0, image)
-        painter.setOpacity(1.0)
-        if self.mask_overlay:
-            painter.drawImage(0, 0, self._ensure_overlay())
+        self._draw_layers(painter, self.transform(), self._frame_layers())
         self._draw_cursor(painter)
         painter.end()
+        if self._first_paint:
+            self._first_paint = False
+            self.firstPainted.emit()
 
     def segment(self, p):
         end = self.position(p)
         val = self._active_value(self._stroke_button)
         dirty = self.doc.paint(self.pen, end, self.radius, val, self.hardness)
+        if dirty:
+            self._stroke_dirty.update(dirty)
         self._update_tiles(dirty)
         self.pen = end
 
@@ -187,11 +424,13 @@ class Canvas(QWidget):
 
     def enterEvent(self, e):
         self._cursor_pos = e.position()
+        self._sync_cursor()
         self._update_cursor_region(None)
 
     def leaveEvent(self, e):
         old_rect = self._cursor_rect()
         self._cursor_pos = None
+        self._sync_cursor()
         self._update_cursor_region(old_rect)
 
     def event(self, event):
@@ -205,7 +444,7 @@ class Canvas(QWidget):
         if e.key() == Qt.Key.Key_Space and not e.isAutoRepeat():
             self._space_pan = True
             self._panned = False
-            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self._sync_cursor()
             self._update_cursor_region(self._cursor_rect())
             e.accept()
             return
@@ -216,7 +455,7 @@ class Canvas(QWidget):
             if self._space_pan and not self._panned and self.preview_on_space:
                 self.previewTapped.emit()
             self._space_pan = False
-            self.unsetCursor()
+            self._sync_cursor()
             self._update_cursor_region(self._cursor_rect())
             e.accept()
             return
@@ -224,10 +463,11 @@ class Canvas(QWidget):
 
     def focusOutEvent(self, e):
         self._space_pan = False
-        self.unsetCursor()
+        self._sync_cursor()
         super().focusOutEvent(e)
 
     def mousePressEvent(self, e):
+        self._stop_zoom()
         if not self.doc:
             return
         self._cursor_pos = e.position()
@@ -238,43 +478,73 @@ class Canvas(QWidget):
         ):
             self._panned = True
             self.drag = e.position()
+            self._begin_interaction(120)
+            self._sync_cursor()
+            self._update_cursor_region(self._cursor_rect())
             return
         if btn in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton) and can_draw:
             self._stroke_button = btn
+            self._stroke_dirty.clear()
+            self._stroke_base_version = self.doc.version
             self.pen = self.position(e.position())
             self.segment(e.position())
 
     def mouseMoveEvent(self, e):
         old_rect = self._cursor_rect()
         self._cursor_pos = e.position()
+        self._sync_cursor()
         if self.drag is not None:
+            self._begin_interaction(120)
             self.offset += e.position() - self.drag
             self.drag = e.position()
             self.viewportChanged.emit(self.zoom, QPointF(self.offset))
             self.update()
             return
         if self.pen is not None:
-            self.segment(e.position())
+            if self.position(e.position()) != self.pen:
+                self.segment(e.position())
         self._update_cursor_region(old_rect)
 
     def mouseReleaseEvent(self, e):
         old_rect = self._cursor_rect()
+        was_dragging = self.drag is not None
         if self.pen is not None:
-            self.segment(e.position())
+            if self.position(e.position()) != self.pen:
+                self.segment(e.position())
+            prev_ver = self._stroke_base_version
+            dirty_tiles = tuple(self._stroke_dirty)
+            self._stroke_dirty.clear()
+            self._stroke_base_version = None
             self.doc.finish()
+            self._sync_result_levels(dirty_tiles, prev_ver)
             self.edited.emit()
         self.pen = self.drag = self._stroke_button = None
+        if was_dragging:
+            self._finish_interaction()
+        self._sync_cursor()
         self._update_cursor_region(old_rect)
+
+    def clear_mask(self):
+        if self.doc is None or self.pen is not None:
+            return
+        previous = self.doc.version
+        dirty = self.doc.clear_mask()
+        if dirty:
+            self._sync_result_levels(dirty, previous)
+            self.update()
+            self.edited.emit()
 
     def history(self, redo=False):
         if self.doc:
+            prev_ver = self.doc.version
             dirty = self.doc.change(redo)
             if dirty:
+                self._sync_result_levels(dirty, prev_ver)
                 self._update_tiles(dirty)
                 self.edited.emit()
 
 
-class ReferenceCanvas(QWidget):
+class ReferenceCanvas(_PageCanvas):
     viewportChanged = pyqtSignal(float, QPointF)
 
     def __init__(self, parent=None):
@@ -289,9 +559,13 @@ class ReferenceCanvas(QWidget):
         self.bg_color = QColor("#222225")
 
     def attach(self, doc):
+        self._stop_zoom()
         self.doc = doc
+        if doc:
+            self.held = None
         self._images = dict(base=_qimage(doc.layers.base), top=_qimage(doc.layers.top)) if doc else {}
         self.drag = None
+        self._interacting = False
         self.zoom = 1.0
         self.offset = QPointF()
         self.update()
@@ -307,9 +581,14 @@ class ReferenceCanvas(QWidget):
         self.update()
         return self.mode
 
-    def set_viewport(self, zoom: float, offset: QPointF):
+    def set_viewport(self, zoom: float, offset: QPointF, *, interacting: bool = False):
+        self._stop_zoom()
         self.zoom = float(zoom)
         self.offset = QPointF(offset)
+        if interacting:
+            self._begin_interaction(140)
+        elif self._interacting:
+            self._interacting = False
         self.update()
 
     def set_bg_color(self, color: QColor):
@@ -320,37 +599,36 @@ class ReferenceCanvas(QWidget):
         return _image_transform(self, self.doc, self.zoom, self.offset)
 
     def wheelEvent(self, e):
-        if not self.doc:
-            return
-        factor = 1.18 if e.angleDelta().y() > 0 else 1.0 / 1.18
-        point = self.transform().inverted()[0].map(e.position())
-        self.zoom = min(16.0, max(0.25, self.zoom * factor))
-        self.offset += e.position() - self.transform().map(point)
-        self.viewportChanged.emit(self.zoom, QPointF(self.offset))
-        self.update()
-        e.accept()
+        self._wheel_zoom(e)
 
     def mousePressEvent(self, e):
+        self._stop_zoom()
         if self.doc and e.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
             self.drag = e.position()
+            self._begin_interaction(120)
 
     def mouseMoveEvent(self, e):
         if self.drag is None:
             return
+        self._begin_interaction(120)
         self.offset += e.position() - self.drag
         self.drag = e.position()
         self.viewportChanged.emit(self.zoom, QPointF(self.offset))
         self.update()
 
     def mouseReleaseEvent(self, e):
-        self.drag = None
+        if self.drag is not None:
+            self.drag = None
+            self._finish_interaction()
+
+    def _frame_layers(self):
+        return [(self._level(self.mode, self._images[self.mode]), 1.)]
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), self.bg_color)
-        if not self.doc:
-            painter.end()
-            return
-        painter.setTransform(self.transform())
-        painter.drawImage(0, 0, self._images[self.mode])
+        painter.fillRect(event.rect(), self.bg_color)
+        if self.doc:
+            self._draw_layers(painter, self.transform(), self._frame_layers())
+        else:
+            self._draw_held(painter)
         painter.end()

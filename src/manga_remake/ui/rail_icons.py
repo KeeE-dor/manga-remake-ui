@@ -45,24 +45,30 @@ def _gear(p):
     p.drawEllipse(QPointF(12, 12), 3.2, 3.2)
 
 
-def draw_rail_item(p, rect, name, label, color, progress, phase=0.0):
+def draw_rail_item(p, rect, name, label, color, progress, phase=0.0, *, glyph_color=None):
     motion = math.sin(math.pi * phase) ** 2
     p.save()
     p.setRenderHint(p.RenderHint.Antialiasing)
     p.translate(10, (rect.height() - 18) / 2)
     p.scale(18 / 24, 18 / 24)
-    p.setPen(QPen(color, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setPen(QPen(glyph_color or color, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     p.setBrush(Qt.BrushStyle.NoBrush)
     if name == 'menu':
         for sign in (-1, 1):
             _stroke(p, (3 + 6 * progress, 12 + sign * 6), (21, 12 + sign * 6))
             _stroke(p, (3, 12), (3 + 4 * progress, 12 + sign * 4 * progress))
         _stroke(p, (3 + 7 * progress, 12), (21, 12))
-    elif name == 'copy':
-        p.translate(2 * motion, 2 * motion)
-        p.drawRoundedRect(QRectF(8, 8, 13, 13), 2, 2)
-        p.translate(-4 * motion, -4 * motion)
-        _stroke(p, (5, 16), (3, 16), (3, 3), (16, 3), (16, 5))
+    elif name in ('layers', 'copy'):
+        lift = 1.6 * motion
+        p.save()
+        p.translate(0, -lift)
+        _stroke(p, (12, 3), (21, 7.5), (12, 12), (3, 7.5), (12, 3))
+        p.restore()
+        _stroke(p, (3, 12), (12, 16.5), (21, 12))
+        p.save()
+        p.translate(0, lift)
+        _stroke(p, (3, 16.5), (12, 21), (21, 16.5))
+        p.restore()
     elif name == 'square-pen':
         _stroke(p, (12, 3), (5, 3), (3, 5), (3, 19), (5, 21), (19, 21), (21, 19), (21, 12))
         p.translate(4 * motion, 1.5 * math.sin(4 * math.pi * phase) * motion)

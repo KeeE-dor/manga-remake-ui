@@ -8,6 +8,8 @@ import numpy as np
 from ...domain.config import AlgorithmId as Id
 from ...domain.errors import EngineError, ErrorCode, PipelineStage
 from ...domain.types import MaskResult, StageReport, _require_rgb_u8, as_readonly_view
+from ..align.coarse import coarse_align
+from ..align.engine import DeferredCoarse
 from ...inference.device import check_provider_policy, emit_inference_log, inference_failure
 from ...inference.ctd import predict_prob_map
 from ...layout import enhance, mask
@@ -36,7 +38,8 @@ def _report(ctx, stage, start, actual, *, device="cpu", warnings=(), reason=None
 def _backup_ctd(manager, coarse, cfg, token):
     token.check_cancelled(SEG)
     session = manager.get_session("ctd.onnx").session
-    return predict_prob_map(session, coarse, tiled_inference=cfg.tiled_inference,
+    return predict_prob_map(session, coarse, small_text_enhancement=cfg.small_text_enhancement,
+                            tiled_inference=cfg.tiled_inference,
                             tile_size=cfg.tile_size, tile_overlap=cfg.tile_overlap)
 
 
@@ -61,6 +64,10 @@ class DetectionStage:
             raise inference_failure(SEG, "Top detection failed", error) from error
         coarse, prior = inputs["ctd_backup"]
         cfg = ctx.config.mask
+        if isinstance(coarse, DeferredCoarse):
+            if ctx.config.align.algorithm_id != Id.ALIGN_DIRECT_RESIZE:
+                check_provider_policy(self.manager, ctx.config, SEG)
+            coarse = coarse_align(coarse.base_rgb, coarse.top_rgb, self.manager, ctx, steps=steps).image
         if cfg.roma_refine:
             check_provider_policy(self.manager, ctx.config, SEG)
             dual = steps.run("ctd.top", _backup_ctd, self.manager, coarse, cfg, ctx.cancel_token)

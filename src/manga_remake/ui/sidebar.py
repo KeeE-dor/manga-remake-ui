@@ -15,7 +15,7 @@ from .widgets import FolderCard, NavButton
 Translator = Callable[[str, str], str]
 
 _NAV_ITEMS = (
-    ("重嵌", "Remake", "copy"),
+    ("重嵌", "Remake", "layers"),
     ("编辑", "Editor", "square-pen"),
     ("设置", "Settings", "settings"),
 )
@@ -65,8 +65,7 @@ class SidebarWidget(QFrame):
         self._anim_pos = 0.0
 
         self.setObjectName("sidebar")
-        self.setFixedWidth(self.EXPANDED)
-        self.expanded = True
+        self.expanded = False
         self._slide = QVariantAnimation(self)
         self._slide.setDuration(220)
         self._slide.setStartValue(self.COLLAPSED)
@@ -115,6 +114,7 @@ class SidebarWidget(QFrame):
             self.folder_cards.append(card)
             self._sync_card(idx)
 
+        self._resize_rail(self.COLLAPSED)
         self.set_current_tab(0)
         self.apply_palette(self._palette)
 
@@ -221,7 +221,7 @@ class SidebarWidget(QFrame):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(self._palette.bg_hover))
+        painter.setBrush(QColor(self._palette.selected_bg))
         painter.drawRoundedRect(pill, 8.0, 8.0)
         bar_y = pill.y() + (pill.height() - 16.0) / 2.0
         painter.setBrush(QColor(self._palette.accent))

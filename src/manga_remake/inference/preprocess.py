@@ -122,6 +122,8 @@ def preprocess_xfeat_rgb(images: np.ndarray | Sequence[np.ndarray]) -> np.ndarra
 def preprocess_ctd_1024_rgb(
     images: np.ndarray | Sequence[np.ndarray],
     target_size: int = 1024,
+    *,
+    out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[tuple[int, int, int, int]]]:
     """Aspect-ratio resize to `target_size` with bottom-right zero padding (aligned with `segment.rs`).
 
@@ -130,7 +132,11 @@ def preprocess_ctd_1024_rgb(
     from PIL import Image
 
     batch = _as_rgb_batch(images)
-    out = np.zeros((len(batch), 3, target_size, target_size), dtype=np.float32)
+    shape = (len(batch), 3, target_size, target_size)
+    if out is None:
+        out = np.empty(shape, dtype=np.float32)
+    elif out.shape != shape or out.dtype != np.float32 or not out.flags.c_contiguous:
+        raise ValueError("Invalid CTD input buffer")
     meta: list[tuple[int, int, int, int]] = []
     for idx, rgb in enumerate(batch):
         if rgb.ndim != 3 or rgb.shape[2] != 3:
@@ -140,6 +146,8 @@ def preprocess_ctd_1024_rgb(
         nw = max(1, min(target_size, math.floor(w * scale + 0.5)))
         nh = max(1, min(target_size, math.floor(h * scale + 0.5)))
         # Most CTD tiles are already target-sized strided views into a larger page.
+        out[idx, :, nh:, :] = 0
+        out[idx, :, :nh, nw:] = 0
         resized = rgb
         if (nw, nh) != (w, h) or rgb.dtype != np.uint8:
             resized = np.asarray(Image.fromarray(rgb).resize((nw, nh), Image.Resampling.BILINEAR))

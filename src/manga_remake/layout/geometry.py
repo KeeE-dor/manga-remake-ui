@@ -123,14 +123,14 @@ def _fill_holes(mask):
     return out
 
 
-def _upsample_mask_roi(m, h, w):
+def _upsample_mask_roi(m, h, w, occupied=1.0):
     """按预测掩膜非零 bbox 做局部仿射上采样，仅映射原图可见区域并返回紧凑 `(sub, bbox)`。"""
     mb = _mask_bbox(m > 0)
     if mb is None:
         return None
     my0, my1, mx0, mx1 = mb
     mh, mw = m.shape[:2]
-    factor = mh / max(h, w)
+    factor = mh * occupied / max(h, w)
     half = (factor - 1.0) / 2.0
     x0 = 0 if mx0 == 0 else max(0, int(np.floor((mx0 - 1.0 - half) / factor)) - 2)
     x1 = w if mx1 >= mw else min(w, int(np.ceil((mx1 - half) / factor)) + 2)
@@ -166,13 +166,13 @@ def _is_duplicate_roi(sub, bbox, area, existing, areas):
     return False
 
 
-def _postprocess_kept_masks(kept_masks, h, w):
+def _postprocess_kept_masks(kept_masks, h, w, occupied=1.0):
     """将检测掩膜上采样并按 4 类（TEXT/EFFECT/BUBBLE/PANEL）分组；仅气泡与分格做重叠去重。"""
     groups = [[] for _ in range(4)]
     group_areas = [[] for _ in range(4)]
     for k, m in kept_masks:
         # Remap only the visible part of a top-left letterboxed page via exact ROI warp.
-        roi = _upsample_mask_roi(m, h, w)
+        roi = _upsample_mask_roi(m, h, w, occupied)
         if roi is None:
             continue
         sub, bbox = roi

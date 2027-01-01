@@ -391,6 +391,93 @@ def test_dropdown_animation_keyboard_esc_scroll_and_cross_screen(anim_window):
     assert avail.contains(clamped)
 
 
+def test_unregistered_widget_uses_shared_tooltip(anim_window):
+    from PyQt6.QtWidgets import QPushButton
+
+    win = anim_window
+    button = QPushButton(win)
+    button.setToolTip("解除配对")
+    button.move(200, 200)
+    button.show()
+    clock = FakeClock()
+    _install_fake_clock(win, clock)
+    win.tooltips.cancel()
+    _send_enter(button)
+    clock.advance(0.99)
+    win.anim_driver._on_tooltip_ready()
+    assert not win.tooltips.popup.isVisible()
+    clock.advance(0.13)
+    win.anim_driver._on_tooltip_ready()
+    assert win.tooltips.popup._label.text() == button.toolTip()
+    assert 0 < win.tooltips.popup.windowOpacity() < 1
+    _send_leave(button)
+    assert not win.tooltips.popup.isVisible()
+
+
+def test_batch_tooltip_above_button_after_one_second(anim_window):
+    win = anim_window
+    # Leave room above the header even on the small offscreen display.
+    win.move(win.screen().availableGeometry().topLeft() + QPoint(10, 100))
+    QApplication.processEvents()
+    button = win.remake_view.batch_btn
+    clock = FakeClock(100.0)
+    _install_fake_clock(win, clock)
+    win.tooltips.cancel()
+    _send_enter(button)
+    assert win.tooltips.eventFilter(button, QEvent(QEvent.Type.ToolTip))
+    clock.advance(0.999)
+    win.anim_driver._on_tooltip_ready()
+    assert not win.tooltips.popup.isVisible()
+    clock.advance(0.001 + TOOLTIP_FADE_DURATION / 2)
+    win.anim_driver._on_tooltip_ready()
+    popup = win.tooltips.popup
+    assert popup.isVisible() and 0 < popup.windowOpacity() < 1
+    assert popup.geometry().bottom() < button.mapToGlobal(QPoint()).y()
+    _send_leave(button)
+    assert not popup.isVisible()
+
+
+def test_scores_update_while_slider_held_and_moving(anim_window):
+    model = anim_window.model
+    scores = model.pair_scores
+    bar = anim_window.table.verticalScrollBar()
+    updates = []
+    model.dataChanged.connect(lambda first, last, roles: updates.append(first.column()))
+    bar.setSliderDown(True)
+    try:
+        scores.messages.put((scores.token, [(0, "test", None)], [0.864]))
+        scores.receive()
+        assert model.index(0, 2).data() == "86.4%"
+        assert 2 in updates
+        updates.clear()
+        for i in range(7):
+            bar.sliderMoved.emit(i)
+            scores.messages.put((scores.token, [(0, "test", None)], [0.91]))
+            scores.receive()
+            QTest.qWait(20)
+        assert bar.isSliderDown() and 2 in updates
+        assert model.index(0, 2).data() == "91.0%"
+    finally:
+        bar.setSliderDown(False)
+
+
+def test_drag_defers_uncached_thumbnails(anim_window, monkeypatch):
+    win = anim_window
+    model, view = win.model, win.table
+    bar = view.verticalScrollBar()
+    page = win.pairs.rows[0].raw
+    idx = model.index(0, 1)
+    model.cache.pop((model.epoch, page.page_id, page.content_fingerprint, model.size), None)
+    load = Mock(return_value=None)
+    monkeypatch.setattr(model, "thumbnail", load)
+    bar.sliderMoved.emit(10)
+    assert model.cell_thumbnail(page, view, idx) is None
+    load.assert_not_called()
+    bar.sliderReleased.emit()
+    model.cell_thumbnail(page, view, idx)
+    load.assert_called_once_with(page)
+
+
 def test_tooltip_delay_fade_sweep_switch_and_cancellation(anim_window):
     win = anim_window
     clock = FakeClock(300.0)
@@ -408,7 +495,7 @@ def test_tooltip_delay_fade_sweep_switch_and_cancellation(anim_window):
     # Native Qt ToolTip event is consumed so duplicate native tooltip never shows
     assert win.tooltips.eventFilter(title_a, QEvent(QEvent.Type.ToolTip)) is True
 
-    # Rapid sweep (< 500 ms) never flashes tooltip
+    # Rapid sweep never flashes a tooltip.
     _send_enter(title_a)
     assert win.anim_driver.anim.tooltip_id == "setting_0_0"
     assert not win.tooltips.popup.isVisible()
@@ -419,7 +506,7 @@ def test_tooltip_delay_fade_sweep_switch_and_cancellation(anim_window):
     win.anim_driver._on_tooltip_ready()
     assert not win.tooltips.popup.isVisible()
 
-    # Switching A -> B before A finishes cancels A and starts fresh 500 ms for B
+    # Switching A -> B starts a fresh delay for B.
     _send_enter(title_a)
     clock.advance(0.300)
     _send_leave(title_a)
@@ -430,7 +517,7 @@ def test_tooltip_delay_fade_sweep_switch_and_cancellation(anim_window):
     assert win.anim_driver.anim.tooltip_visual("setting_0_1") is None
     assert not win.tooltips.popup.isVisible()
 
-    # Reach 500 ms for B -> pure fade-in over 240 ms (no slide)
+    # Reach the delay for B, then fade in over 240 ms.
     clock.advance(TOOLTIP_DELAY - 0.250)
     win.anim_driver._on_tooltip_ready()
     assert win.tooltips.popup.isVisible()
@@ -510,11 +597,11 @@ def test_reduce_motion_themes_zoom_resize_and_no_side_effects(anim_window, monke
     assert not win.anim_driver.frame_timer_active
     combo.hidePopup()
 
-    # Tooltip still waits 500 ms, then jumps straight to opacity 1.0 with zero fade frames
+    # Reduced motion still observes the full delay.
     win.controls.tab_bar._tabs[0].click()
     title_a = win.controls._cards[0]._rows[0]._title
     _send_enter(title_a)
-    clock.advance(0.499)
+    clock.advance(TOOLTIP_DELAY - 0.001)
     assert win.anim_driver.anim.tooltip_visual("setting_0_0") is None
     clock.advance(0.002)
     win.anim_driver._on_tooltip_ready()

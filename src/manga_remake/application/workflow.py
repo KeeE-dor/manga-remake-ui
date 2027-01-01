@@ -8,6 +8,8 @@ from pathlib import Path
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..domain.types import CropRegion, MatchStatus, PairDecision, PageRef, VersionGuard
 from ..engines.match import load_rgb, scan_pages
+from ..engines.match.pages import fingerprint_pages
+from ..engines.match.feature_cache import FeatureCache
 from ..pipeline.plan import BUILTINS, compile_plan, verify_extensions
 from ..pipeline.operations import Steps
 from ..inference.manifest import resolve_models_dir
@@ -151,6 +153,8 @@ class Workspace:
         return self.manager
 
     def close(self):
+        if isinstance(self.match_cache, FeatureCache):
+            self.match_cache.close()
         if self.layout:
             self.layout.release_all()
         if self.manager:
@@ -158,21 +162,37 @@ class Workspace:
         self.manager = self.layout = self.graph = None
         self.match_cache = BoundedMemoryCache(max_entries=4096)
 
-    def match(self, raw, top, strategy, split=False, manual=None, token=None, outputs=()):
+    def match(self, raw, top, strategy, split=False, manual=None, token=None, outputs=(), *,
+              excluded_raw=(), preview=None, feature_folder=None):
         m = self.runner.config.matching
         opts = dict(split_spreads=split, output_dirs=outputs, cancel_token=token)
         steps = Steps(self.runner.config, token, PipelineStage.SCAN)
         report = _match_progress(self.runner.progress)
+        early = (preview is not None and strategy in ("name", "order")
+                 and not {"match.scan", "match.simple"}.intersection(steps.bound))
         scan = partial(scan_pages, progress=report)
+        if early:
+            scan = partial(scan, metadata_only=True)
         pages = steps.run("match.scan", scan, raw, "raw", recursive=m.raw_recursive, **opts)
         candidates = steps.run("match.scan", scan, top, "top", recursive=m.top_recursive, **opts)
         if not pages or not candidates:
             raise ValueError("目录中未找到可用图像")
+        if excluded_raw:
+            pages = tuple(page for page in pages if (page.path, page.region) not in excluded_raw)
+            if not pages:
+                return [], () if early else candidates
+        if strategy == "model" and feature_folder is not None and not isinstance(self.match_cache, FeatureCache):
+            self.match_cache = FeatureCache(feature_folder)
         algorithm = m.matcher_id if strategy == "model" else strategy
         factory = BUILTINS.resolve("match.pages", algorithm).factory
         engine = factory(self.sessions() if strategy == "model" else None, strategy=strategy,
                          manual=manual, cache=self.match_cache, progress=report)
         decisions, _ = self.runner.run_batch_match(pages, candidates, engine, token)
+        if early:
+            labels = {page.page_id: page.display_name for page in candidates}
+            preview(tuple((page.display_name, labels.get(d.matched_page, ""))
+                          for page, d in zip(pages, decisions, strict=True)))
+            pages, candidates = fingerprint_pages(pages, candidates, token, split)
         lookup = {p.page_id: p for p in candidates}
         return [Pair(a, lookup.get(d.matched_page), d) for a, d in zip(pages, decisions, strict=True)], candidates
 
@@ -189,6 +209,8 @@ class Workspace:
         if self.layout is None:
             from ..inference.layout_service import LayoutInferenceService
             self.layout = LayoutInferenceService(self.models, **self.options)
+        if hasattr(self.layout, "configure_koharu"):
+            self.layout.configure_koharu(self.runner.config.resource.effective_koharu_percent)
         if self.graph is None or self.plan_digest != plan.digest:
             self.graph = plan.build(self.sessions(), self.layout, self.runner.config)
             self.plan_digest = plan.digest

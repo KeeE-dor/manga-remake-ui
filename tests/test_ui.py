@@ -25,7 +25,16 @@ def app():
 
 
 @pytest.fixture
-def window(tmp_path,app):
+def window(tmp_path, app, monkeypatch):
+    from PyQt6 import QtCore
+
+    settings = QtCore.QSettings
+    def isolated_settings(*args, **kwargs):
+        if args == ("MangaRemake", "MatchingView"):
+            return settings(str(tmp_path / "matching.ini"), settings.Format.IniFormat)
+        return settings(*args, **kwargs)
+
+    monkeypatch.setattr(QtCore, "QSettings", isolated_settings)
     raw, top = fixture(tmp_path)
     for directory in (raw, top):
         Image.new("RGB",(90,140),"white").save(directory/"002.png")
@@ -95,8 +104,10 @@ def test_filter_and_epoch(window):
 
 def test_settings_restart(window):
     fields = window.controls.desktop
-    for key in ("language","zoom","color"):
-        fields[key].setCurrentIndex(1)
+    for key, value in (("language", "en"), ("zoom", 125), ("color", "iris")):
+        index = fields[key].findData(value)
+        assert index >= 0, key
+        fields[key].setCurrentIndex(index)
     fields["match"].setKeySequence(QKeySequence("Ctrl+K"))
     window.controls.fields["output","conflict_policy"].setCurrentIndex(1)
     window.save()
@@ -172,7 +183,8 @@ def test_header_strategy_and_transport(window, monkeypatch):
         QTest.mouseClick(view.match_btn, Qt.MouseButton.LeftButton)
         assert not combo.view().isVisible()
     assert calls == ['model', 'name', 'order', 'order']
-    monkeypatch.setattr(window, 'export', calls.append)
+    window.model.pair_scores.scores.update({0: 0.9, 1: 0.9})
+    monkeypatch.setattr(window, 'export', lambda all_pages, *, targets: calls.append(all_pages))
     view.batch_btn.click()
     assert calls[-1] is True and view.stop_btn.isHidden()
     release = Event()
@@ -181,7 +193,10 @@ def test_header_strategy_and_transport(window, monkeypatch):
         QApplication.processEvents()
         assert view.batch_btn.kind == 'pause' and view.stop_btn.isVisible()
         assert not view.strategy.isEnabled() and not view.rename_btn.isEnabled()
-        assert view.stop_btn.parentWidget().width() >= 78
+        QTest.qWait(200)  # Allow the stop button to finish expanding.
+        for button in (view.batch_btn, view.stop_btn):
+            assert button.width() == button.height() == view.rename_btn.height()
+        assert view.batch_btn.geometry().right() < view.stop_btn.geometry().left()
         view.batch_btn.click()
         assert window.flow.paused.is_set() and view.batch_btn.kind == 'play'
         view.batch_btn.click()
@@ -252,7 +267,7 @@ def test_drawer_tracks_selection(window):
     window.table.selectRow(1)
     assert window.listing.currentIndex().row()==1
     window.choose("replace")
-    assert window.pairs.rows[1].decision.locked and window.candidate.isHidden()
+    assert not window.pairs.rows[1].decision.locked and window.candidate.isHidden()
 
 
 def test_error_and_retry(window,tmp_path):
@@ -380,8 +395,11 @@ def test_retry_keeps_edited_mask_after_switch_and_rechecks_conflict(window):
 def test_editor_exports_current_only_even_when_list_has_multiple_selections(window):
     from PyQt6.QtCore import QItemSelectionModel
     flags = QItemSelectionModel.SelectionFlag
-    window.table.selectionModel().select(window.proxy.index(1, 0), flags.Select | flags.Rows)
-    assert len(window.table.selectionModel().selectedRows()) == 2
+    selection = window.table.selectionModel()
+    assert not selection.selectedRows()
+    for row in (0, 1):
+        selection.select(window.proxy.index(row, 0), flags.Select | flags.Rows)
+    assert len(selection.selectedRows()) == 2
     doc = _edited_preview(window)
     seen = []
     window.decide = lambda summary, jobs, cfg: seen.append([j.pair.raw for j in jobs])
@@ -407,12 +425,27 @@ def test_force_cpu_reaches_onnx_and_layout_options(tmp_path, monkeypatch):
         work.close()
 
 
+def test_regular_ui_typography(window):
+    for theme, zoom in (("dark", 100), ("light", 150)):
+        window.apply_theme(theme=theme, zoom=zoom)
+        title = window.remake_view.candidate._title
+        setting = window.controls._cards[0]._rows[0]._title
+        for widget in (title, setting, window.controls.save_btn, window.controls.tab_bar._tabs[0],
+                       window.controls._section_labels[0], window.remake_view._page_title):
+            widget.ensurePolished()
+            assert widget.font().weight() == 400
+        assert title.font().pixelSize() == setting.font().pixelSize() == round(13 * zoom / 100)
+
+
 def test_live_theme_switch_and_palette(window, app):
     from manga_remake.ui.theme import DARK_PALETTE, LIGHT_PALETTE, get_palette
 
     assert window.palette.bg_app == DARK_PALETTE.bg_app
-    window.controls.desktop["theme"].setCurrentIndex(1)
-    window.controls.desktop["color"].setCurrentIndex(1)
+    for key, value in (("theme", "light"), ("color", "iris")):
+        combo = window.controls.desktop[key]
+        index = combo.findData(value)
+        assert index >= 0, key
+        combo.setCurrentIndex(index)
     expected = get_palette("light", "iris")
     assert window.palette == expected
     assert window.palette.bg_app == LIGHT_PALETTE.bg_app
@@ -485,9 +518,144 @@ def test_remake_five_cols_sort_modes_and_thumb_sizes(window):
 
     assert window.table.verticalHeader().defaultSectionSize() == MatchRowDelegate.ROW_STD
     window.remake_view.thumb_size_btn.click()
+    slider = window.remake_view._size_slider
+    slider.setValue(280)
+    QTest.qWait(50)
     assert window.table.verticalHeader().defaultSectionSize() == MatchRowDelegate.ROW_LARGE
-    window.remake_view.thumb_size_btn.click()
+    assert window.remake_view.thumb_size_btn._style_key[0] == "maximize-2"
+    slider.setValue(122)
+    QTest.qWait(50)
+    assert window.table.verticalHeader().defaultSectionSize() == 176
+    slider.setValue(160)
+    QTest.qWait(50)
+    window.remake_view._size_popup.hide()
     assert window.table.verticalHeader().defaultSectionSize() == MatchRowDelegate.ROW_STD
+    assert window.remake_view.thumb_size_btn._style_key[0] == "maximize-2"
+    assert not window.find.placeholderText()
+
+
+def test_toolbar_selection_scope(window, monkeypatch):
+    view = window.remake_view
+    tools = view._bulk_buttons
+    assert not window._selected_rows() and view.bulk_bar.isVisible()
+    assert not tools["trash"].isEnabled()
+    view.sort_dir_btn.click()
+    window.table.selectRow(0)
+    assert window._selected_rows() == [1]
+    assert all(b.isVisible() and b.isEnabled() for b in tools.values())
+    lock_style = tools["lock"]._style_key
+    assert lock_style[0] == "lock"
+    tools["lock"].click()
+    assert window.pairs.rows[1].decision.locked
+    assert tools["lock"]._style_key == lock_style
+    tools["lock"].click()
+    assert not window.pairs.rows[1].decision.locked
+    assert tools["lock"]._style_key == lock_style
+    plans = []
+    monkeypatch.setattr(window, "confirm", lambda planned: plans.append([j.pair for j in planned[0]]))
+    tools["selected"].click()
+    assert not tools["selected"].isEnabled()
+    assert "部分重嵌 1/2" in view.stats_label.toolTip()
+    wait(window)
+    assert plans[-1] == [window.pairs.rows[1]]
+    assert tools["selected"].isEnabled()
+    view.threshold_stepper.setValue(0.75)
+    window.model.pair_scores.scores.update({0: 0.9, 1: 0.75})
+    view.batch_btn.click()
+    wait(window)
+    assert plans[-1] == [window.pairs.rows[0]]
+    tools["clear"].click()
+    assert not window._selected_rows() and view._bulk_badge.isHidden()
+    assert not tools["selected"].isEnabled()
+    window.model.pair_scores.scores[1] = 0.85
+    view.batch_btn.click()
+    wait(window)
+    assert plans[-1] == window.pairs.rows
+    window.table.selectAll()
+    tools["lock"].click()
+    assert window._selected_rows() == [0, 1]
+    assert all(pair.decision.locked for pair in window.pairs.rows)
+    tools["lock"].click()
+    assert not any(pair.decision.locked for pair in window.pairs.rows)
+    tools["unpair"].click()
+    assert all(pair.top is None for pair in window.pairs.rows)
+
+
+def test_session_trash(window):
+    view = window.remake_view
+    pages = list(window.pairs.pages)
+    window.table.selectRow(0)
+    view._bulk_buttons["lock"].click()
+    view._bulk_buttons["trash"].click()
+    assert window.pairs.pages == pages[1:] and not window._selected_rows()
+    assert not window.pairs.pins.snapshot()["locks"]
+    assert window.editor_queue_model.by_id == {pages[1].page_id: 0}
+    window.invalidate()
+    window.match()
+    wait(window)
+    assert window.pairs.pages == pages[1:]
+    window.table.selectRow(0)
+    view._bulk_buttons["trash"].click()
+    window.match()
+    wait(window)
+    assert not window.pairs.rows and all(page.path.is_file() for page in pages)
+    work = Workspace(ConfigV2(), window.tasks.models)
+    try:
+        assert len(work.match(window.paths[0].text(), window.paths[1].text(), "name")[0]) == 2
+    finally:
+        work.close()
+
+
+def test_repair_score_uses_actual_top_and_ignores_stale_reply(window):
+    from dataclasses import replace
+    from manga_remake.domain.types import MatchCandidate
+
+    pair, other = window.pairs.rows
+    candidates = (MatchCandidate(pair.top.page_id, 0.91), MatchCandidate(other.top.page_id, 0.72))
+    window.pairs.auto[pair.raw.page_id] = replace(pair, decision=replace(pair.decision, candidates=candidates))
+    scores = window.model.pair_scores
+    previous = scores.token
+    window.pairs.choose(0, "unpair")
+    window.refresh(0)
+    assert window.model.index(0, 2).data() == ""
+    window.pairs.choose(0, "replace", other.top.page_id, reuse=True)
+    window.refresh(0)
+    scores.messages.put((previous, [(0, None, pair)], [0.91]))
+    scores.receive()
+    assert window.model.index(0, 2).data() == "72.0%"
+    assert window.pairs.rows[0].decision.score is None
+    window.pairs.choose(0, "replace", pair.top.page_id)
+    window.refresh(0)
+    assert window.model.index(0, 2).data() == "91.0%"
+
+
+def test_background_scores_publish_after_pairing(window, monkeypatch):
+    import numpy as np
+    from threading import get_ident
+    from manga_remake.engines.match import MatchEngine
+
+    release = Event()
+    threads = []
+
+    def similarity(self, raw, tops, *args, **kwargs):
+        threads.append(get_ident())
+        assert release.wait(3)
+        return np.diag([0.81, 0.93])
+
+    monkeypatch.setattr(MatchEngine, "similarity", similarity)
+    window.strategy.setCurrentIndex(window.strategy.findData("order"))
+    try:
+        window.match()
+        wait(window)
+        assert all(pair.top for pair in window.pairs.rows)
+        assert window.model.index(0, 2).data() == ""
+    finally:
+        release.set()
+    stop = monotonic() + 3
+    while not window.model.index(1, 2).data() and monotonic() < stop:
+        QTest.qWait(10)
+    assert threads and get_ident() not in threads
+    assert [window.model.index(i, 2).data() for i in range(2)] == ["81.0%", "93.0%"]
 
 
 def test_match_row_delegate_checkbox_and_actions(window):
@@ -525,11 +693,85 @@ def test_match_row_delegate_checkbox_and_actions(window):
     assert window.candidate.isVisible()
     window.candidate.hide()
 
-    click_row_action(0, "exclude")
-    assert window.pairs.rows[0].decision.excluded
+    removed = window.pairs.rows[0].raw
+    click_row_action(0, "trash")
+    assert removed not in window.pairs.pages and removed.path.is_file()
 
-    click_row_action(0, "restore")
-    assert not window.pairs.rows[0].decision.excluded and window.pairs.rows[0].top is not None
+
+def test_checkbox_shape_and_selection_background_stay_fixed(window, monkeypatch):
+    from PyQt6.QtGui import QColor, QImage, QPainter
+    from PyQt6.QtWidgets import QStyle, QStyleOptionViewItem
+    from manga_remake.ui import motion
+
+    monkeypatch.setattr(motion, "_should_animate", lambda widget: True)
+    table = window.table
+    delegate = table.delegate
+    delegate.hovered_row = -1
+    view = QStyleOptionViewItem()
+    view.widget = table
+    view.rect = table.visualRect(window.proxy.index(0, 0))
+    view.rect.moveTo(0, 0)
+    view.state = QStyle.StateFlag.State_Selected
+    box = delegate.checkbox_rect(view.rect)
+
+    def render(row):
+        image = QImage(view.rect.size(), QImage.Format.Format_ARGB32)
+        with QPainter(image) as painter:
+            delegate.paint(painter, view, window.proxy.index(row, 0))
+        assert image.pixelColor(2, 2) == QColor(delegate.palette.bg_panel)
+        assert image.pixelColor(box.left() + 1, box.center().y()) == QColor(delegate.palette.accent)
+        return image.copy(box)
+
+    first = render(0)
+    QTest.qWait(200)
+    assert first == render(0) == render(1)
+
+
+def test_pair_button_keeps_checks_and_closes_on_second_click(window, monkeypatch):
+    from manga_remake.ui import motion
+
+    monkeypatch.setattr(motion, "_should_animate", lambda widget: True)
+    window.resize(1440, 900)
+    QApplication.processEvents()
+    view = window.remake_view
+    view._resize_candidate(365)
+    window.table.selectRow(0)
+    sm = window.table.selectionModel()
+    checked = [idx.row() for idx in sm.selectedRows()]
+    window._handle_row_action(1, "swap")
+    assert not window.candidate.isHidden()
+    assert window.candidate.width() == 365
+    assert window.table.delegate.pairing_row == window.choices.current_row == 1
+    assert [idx.row() for idx in sm.selectedRows()] == checked
+    window._handle_row_action(1, "swap")
+    assert window.candidate.isHidden()
+    assert window.table.delegate.pairing_row == -1
+    assert window.model.pair_scores.candidate_token is None
+    window._handle_row_action(1, "swap")
+    assert window.candidate.width() == 365
+    window.candidate.widthRequested.emit(400)
+    QTest.qWait(210)
+    assert window.candidate.width() == 400
+    window.candidate._close_btn.click()
+    assert window.candidate.isHidden()
+    assert [idx.row() for idx in sm.selectedRows()] == checked
+
+
+def test_candidate_keyboard_change_dismisses_old_conflict(window):
+    window._handle_row_action(0, "swap")
+    current = window.listing.currentIndex()
+    other = window.choices.index(1 - current.row(), 0)
+    window.listing.setCurrentIndex(other)
+    window.candidate._on_item_clicked(other)
+    assert not window.candidate._conflict_banner.isHidden()
+    # Navigating across columns on the same base page keeps the chosen top.
+    sm = window.table.selectionModel()
+    sm.setCurrentIndex(sm.currentIndex().siblingAtColumn(2), sm.SelectionFlag.NoUpdate)
+    assert window.listing.currentIndex() == other
+    assert not window.candidate._conflict_banner.isHidden()
+    window.listing.setCurrentIndex(current)
+    assert window.candidate._conflict_banner.isHidden()
+    assert window.candidate._conflict_target is None
 
 
 def test_candidate_drawer_swap_and_transfer(window):
@@ -553,11 +795,14 @@ def test_candidate_drawer_swap_and_transfer(window):
     click_candidate_for(top1)
     assert window.candidate._conflict_banner.isVisible()
     assert window.candidate._swap_btn.isVisible()
+    other_pid = window.pairs.rows[1].raw.page_id
+    window._page_reports[other_pid] = ()
     window.candidate._swap_btn.click()
+    assert other_pid not in window._page_reports
 
     assert window.pairs.rows[0].top.page_id == top1
     assert window.pairs.rows[1].top.page_id == top0
-    assert window.pairs.rows[0].decision.locked and window.pairs.rows[1].decision.locked
+    assert not any(pair.decision.locked for pair in window.pairs.rows[:2])
     assert window.candidate.isHidden()
 
     window.table.selectRow(0)
@@ -569,6 +814,7 @@ def test_candidate_drawer_swap_and_transfer(window):
 
     assert window.pairs.rows[0].top.page_id == top0
     assert window.pairs.rows[1].top is None
+    assert not any(pair.decision.locked for pair in window.pairs.rows[:2])
     assert window.candidate.isHidden()
 
 
@@ -779,6 +1025,11 @@ def test_candidate_reuse_and_cancel(window):
     drawer._reuse_btn.click()
     assert window.pairs.rows[0].top == window.pairs.rows[1].top == target
     assert drawer.isHidden()
+    window.show_choices()
+    drawer._replace_btn.click()
+    assert drawer.isHidden()
+    assert window.pairs.rows[0].top == window.pairs.rows[1].top == target
+    assert not window.pairs.rows[0].decision.locked
 
 
 def test_palette_contrast_and_assets(app):

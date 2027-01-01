@@ -1,7 +1,7 @@
 """Portable settings, verified atomic writes and legacy MRP1 projects."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from io import BytesIO
 import json
 import os
@@ -157,7 +157,7 @@ def project_bytes(layers, raw, top=None, saved=None, metadata=None):
     return b"MRP1" + b"".join(pack("<I", len(c)) + c for c in chunks)
 
 
-def _chunk(stream):
+def _chunk(stream, checksum=None):
     prefix = stream.read(4)
     size = int.from_bytes(prefix, "little")
     if len(prefix) != 4 or size > LIMIT or size > os.fstat(stream.fileno()).st_size - stream.tell():
@@ -165,6 +165,9 @@ def _chunk(stream):
     block = stream.read(size)
     if len(block) != size:
         raise ValueError("Truncated MRP")
+    if checksum is not None:
+        checksum.update(prefix)
+        checksum.update(block)
     return block
 
 
@@ -172,19 +175,43 @@ def _plane(data, mode, size):
     with Image.open(BytesIO(data), formats=["PNG"]) as img:
         if img.size != size:
             raise ValueError("MRP layer dimensions changed")
-        return np.asarray(img.convert(mode))
+        # Native MRP planes are 8-bit grayscale or RGB PNG. Keep Pillow's
+        # conversions for older palettes, alpha, 16-bit and animated PNGs.
+        if img.mode == mode and data[24:25] == b"\x08" and not getattr(img, "is_animated", False):
+            import cv2
+            try:
+                pixels = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+            except cv2.error:
+                pixels = None
+            if pixels is not None and pixels.shape[:2] == size[::-1] and pixels.dtype == np.uint8:
+                if mode == "RGB" and pixels.shape[2:] == (3,):
+                    pixels = cv2.cvtColor(pixels, cv2.COLOR_BGR2RGB)
+                elif mode != "L" or pixels.ndim != 2:
+                    return np.asarray(img)
+                pixels.setflags(write=False)
+                return pixels
+        return np.asarray(img if img.mode == mode else img.convert(mode))
 
 
-def open_project(path):
+def open_project(path, *, expected_digest=None, expected_raw=None):
     path = Path(path)
     with path.open("rb") as stream:
         if stream.read(4) != b"MRP1":
             raise ValueError("Not an MRP1 project")
-        header, mask, review, top = (_chunk(stream) for _ in range(4))
+        checksum = sha256(b"MRP1") if expected_digest is not None else None
+        header, mask, review, top = (_chunk(stream, checksum) for _ in range(4))
+        if checksum is not None and checksum.hexdigest() != expected_digest:
+            raise ValueError("Project checksum mismatch")
         if stream.read(1):
             raise ValueError("Trailing MRP bytes")
     meta = dict(line.split("=", 1) for line in header.decode().splitlines() if "=" in line)
     raw = Path(meta.get("raw_path", ""))
+    if expected_raw is not None and (
+        raw != expected_raw.path.resolve()
+        or meta.get("raw_sha256") != expected_raw.content_fingerprint
+        or meta.get("raw_region") != REGION[expected_raw.region]
+    ):
+        raise ValueError("Project does not match selected source")
     if not raw.is_absolute():
         raw = path.parent / raw
     if not raw.is_file():
@@ -192,18 +219,35 @@ def open_project(path):
     region = {v: k for k, v in REGION.items()}.get(meta.get("raw_region", "full"))
     if not region:
         raise ValueError("Unknown crop region")
-    fingerprint = digest(raw)
+    # load_rgb validates the exact bytes it decodes. Keep legacy standalone checks.
+    fingerprint = digest(raw) if expected_raw is None else expected_raw.content_fingerprint
     if "raw_sha256" not in meta:
         log("warning", "project_original_unverified", reason="legacy_no_fingerprint")
     elif meta["raw_sha256"] != fingerprint:
         log("error", "project_original_changed", reason="fingerprint_mismatch")
         raise ValueError("工程原图内容已改变 / Project original changed")
-    base = load_rgb(PageRef("raw", raw.name, raw.stem, fingerprint, region, raw))
-    size = base.shape[1::-1]
-    if size != (int(meta.get("width", 0)), int(meta.get("height", 0))):
-        raise ValueError("Original dimensions changed")
-    a, b = _plane(mask, "L", size), _plane(top, "RGB", size)
-    text = _plane(review, "L", size) if review else None
+    page = PageRef("raw", raw.name, raw.stem, fingerprint, region, raw)
+    size = (int(meta.get("width", 0)), int(meta.get("height", 0)))
+
+    def read_base():
+        base = load_rgb(page)
+        if size != base.shape[1::-1]:
+            raise ValueError("Original dimensions changed")
+        return base
+
+    # Bound concurrent allocations. Compare each PNG header to the project
+    # dimensions before decoding and check them against the original as well.
+    if min(size) > 0 and 512 * 512 <= size[0] * size[1] <= 16_000_000:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="mrp") as pool:
+            color = pool.submit(_plane, top, "RGB", size)
+            alpha = pool.submit(_plane, mask, "L", size)
+            base = read_base()
+            text = _plane(review, "L", size) if review else None
+            a, b = alpha.result(), color.result()
+    else:
+        base = read_base()
+        a, b = _plane(mask, "L", size), _plane(top, "RGB", size)
+        text = _plane(review, "L", size) if review else None
     edited = meta.get("edited") in ("true", "1")
     log("info", "project_opened", edited=edited, width=size[0], height=size[1])
     return meta, PageLayers(base, b, a, text, blend_soft_alpha(base, b, a), edit_version=int(edited))

@@ -40,11 +40,11 @@ _PARAM_ALLOWLIST: dict[str, frozenset[str]] = {
     "align.geometry": frozenset({
         "algorithm_id", "roma_warp_mode", "roma_nonrigid_strength",
         "align_resample_filter", "top_tone_match", "align_review_mae_threshold",
-        "roma_refine", "koharu_layout",
+        "roma_refine", "koharu_layout", "local_alignment",
     }),
     "mask.coverage": frozenset({
         "model_id", "mask_expand", "manual_mode",
-        "tiled_inference", "tile_size", "tile_overlap",
+        "small_text_enhancement", "tiled_inference", "tile_size", "tile_overlap",
     }),
     "match.pages": frozenset({"similar_threshold", "use_hungarian_matching"}),
     "export": frozenset({"output_format", "jpeg_quality", "png_compress_level", "conflict_policy"}),
@@ -355,10 +355,12 @@ def _apply_align_params(cfg: ConfigV2, params: dict[str, Any]) -> ConfigV2:
     if "align_review_mae_threshold" in params:
         al = replace(al, align_review_mae_threshold=_require_float(
             params["align_review_mae_threshold"], "align_review_mae_threshold"))
+    if "local_alignment" in params:
+        al = replace(al, local_alignment=_require_bool(params["local_alignment"], "local_alignment"))
     if "roma_refine" in params:
         mk = replace(mk, roma_refine=_require_bool(params["roma_refine"], "roma_refine"))
     if "koharu_layout" in params:
-        mk = replace(mk, koharu_layout=_require_bool(params["koharu_layout"], "koharu_layout"))
+        _require_bool(params["koharu_layout"], "koharu_layout")  # Legacy preset option, ignored.
     return replace(cfg, align=al, mask=mk)
 
 
@@ -373,6 +375,9 @@ def _apply_mask_params(cfg: ConfigV2, params: dict[str, Any]) -> ConfigV2:
         mk = replace(mk, mask_expand=_parse_preset_wire(params["mask_expand"], MaskExpandLevel, "mask_expand"))
     if "manual_mode" in params:
         mk = replace(mk, manual_mode=_require_bool(params["manual_mode"], "manual_mode"))
+    if "small_text_enhancement" in params:
+        mk = replace(mk, small_text_enhancement=_require_bool(
+            params["small_text_enhancement"], "small_text_enhancement"))
     if "tiled_inference" in params:
         mk = replace(mk, tiled_inference=_require_bool(params["tiled_inference"], "tiled_inference"))
     if "tile_size" in params:
@@ -542,13 +547,14 @@ def _slot_param_dicts(cfg: ConfigV2) -> dict[str, dict[str, Any]]:
             align_resample_filter=_WIRE_TO_NAME[AlignResampleFilter][cfg.align.align_resample_filter],
             top_tone_match=_WIRE_TO_NAME[TopToneMatchMode][cfg.align.top_tone_match],
             align_review_mae_threshold=cfg.align.align_review_mae_threshold,
+            local_alignment=cfg.align.local_alignment,
             roma_refine=cfg.mask.roma_refine,
-            koharu_layout=cfg.mask.koharu_layout,
         ),
         "mask.coverage": dict(
             model_id=cfg.mask.model_id,
             mask_expand=_WIRE_TO_NAME[MaskExpandLevel][cfg.mask.mask_expand],
             manual_mode=cfg.mask.manual_mode,
+            small_text_enhancement=cfg.mask.small_text_enhancement,
             tiled_inference=cfg.mask.tiled_inference,
             tile_size=cfg.mask.tile_size,
             tile_overlap=cfg.mask.tile_overlap,

@@ -117,6 +117,8 @@ def simple_match(raw, tops, strategy, locks=None, *, progress=None):
     if strategy not in ("name", "order") or (raw and not tops):
         raise ValueError("Expected name/order and a nonempty candidate list")
     locks = locks or {}
+    occupied = {lock.matched_page for lock in locks.values()}
+    available = (p.page_id for p in tops if p.page_id not in occupied)
     names = {}
     for page in tops:
         stem, folder = name_key(page)
@@ -128,13 +130,15 @@ def simple_match(raw, tops, strategy, locks=None, *, progress=None):
         if page.page_id in locks:
             decisions.append(locks[page.page_id])
         elif strategy == "order":
-            target = tops[i].page_id if i < len(tops) else None
+            target = next(available, None)
             decisions.append(PairDecision.by_order(page.page_id, target, "按页序配对（无模型分数，待人工复核）"))
         else:
             stem, folder = name_key(page)
-            pool = names.get(stem, [])
+            pool = [(folder_id, pid) for folder_id, pid in names.get(stem, ()) if pid not in occupied]
             fallback = next((p for parent,p in pool if not parent or not folder), None)
             target = next((p for parent,p in pool if parent == folder), fallback)
+            if target is not None:
+                occupied.add(target)
             status = MatchStatus.CONFIRMED if target else MatchStatus.UNMATCHED
             reason = "按文件名匹配（忽略后缀）" if target else "未找到同名上层图"
             decisions.append(PairDecision.auto(page.page_id, target, None, status=status, reason=reason))

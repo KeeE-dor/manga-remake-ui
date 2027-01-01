@@ -77,9 +77,10 @@
 
 以 `zoom`（默认 `1.0`，支持 `1.0` / `1.25` / `1.5` / `1.75` / `2.0`）按比例缩放并设置最小可读下限：
 
-- `f_xl = max(18, round(20 * zoom))` — `20px` Bold：视图主标题（如「重嵌」）。
-- `f_sm = max(13, round(14 * zoom))` — `14px` Semibold / Medium：设置子标签（`SubTabBar`）、弹窗标题、设置项标题（`SettingRow`）、编辑工具栏文件名与尺寸标题。
-- `f_xs = max(11, round(12 * zoom))` — `12px` Regular / Semibold：正文、按钮、状态胶囊（`StatusPill`）、表头、底栏状态文本、等宽数值读数（`MONO_FONT`）。
+- 界面文字统一使用常规字重（400），用字号、颜色和下划线区分层级与选中状态。匹配度数字和快捷键保留专用字体。
+- `f_xl = max(18, round(20 * zoom))` 用于视图主标题。
+- `f_setting = max(12, round(13 * zoom))` 用于设置项、表头和「手动配对」等小标题。
+- `f_xs = max(11, round(12 * zoom))` 用于正文、按钮、状态标签和分组标题。
 
 ---
 

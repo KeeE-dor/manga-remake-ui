@@ -37,6 +37,16 @@ def test_restore_probability_crop_then_bilinear():
     assert np.count_nonzero(actual >= 128) == 2500
 
 
+@pytest.mark.parametrize("width", [112, 1856])
+def test_disable_small_text_keeps_only_whole_page_even_with_tiling(width):
+    session = Session([.5])
+    image = np.zeros((64, width, 3), np.uint8)
+    actual = predict_prob_map(session, image, small_text_enhancement=False,
+                              tiled_inference=True, tile_size=64, tile_overlap=16)
+    assert session.calls == 1
+    assert actual.shape == image.shape[:2] and (actual == 128).all()
+
+
 def test_overlap_ramp_at_128_and_last_tile():
     session = Session([0, 1])
     actual = predict_prob_map(session, np.zeros((64, 112, 3), np.uint8), tile_size=64, tile_overlap=16)
@@ -47,7 +57,7 @@ def test_overlap_ramp_at_128_and_last_tile():
 
 
 @pytest.mark.parametrize("tiled", [False, True])
-def test_large_ctd_always_unions_global_and_local(tiled):
+def test_large_ctd_defaults_to_global_and_local(tiled):
     session = Session([.5, 0, 1])
     actual = predict_prob_map(session, np.zeros((384, 1856, 3), np.uint8), tiled_inference=tiled)
     assert session.calls == 3

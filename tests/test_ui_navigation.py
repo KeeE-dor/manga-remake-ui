@@ -288,3 +288,104 @@ def test_local_composite_and_undo_roundtrip(book, hardness):
             np.testing.assert_array_equal(doc.mask, before)
             doc.change(True)
             np.testing.assert_array_equal(doc.composite, expected)
+
+
+def test_prefetch_in_flight_transfers_and_freezes_previous_page(book, monkeypatch):
+    from manga_remake.ui import window
+    win, calls = book
+    job = save_second(win)
+    calls.clear()
+    original = window.read_saved
+    entered, release = Event(), Event()
+    reads = []
+
+    def delayed(pair, *args):
+        if pair == job.pair:
+            reads.append(pair)
+            entered.set()
+            assert release.wait(5)
+        return original(pair, *args)
+
+    monkeypatch.setattr(window, "read_saved", delayed)
+    try:
+        win.preview()
+        wait(entered.is_set)
+        previous = win.canvas.doc
+        win.step(1)
+        assert win.canvas.doc is None and win.ref_canvas.doc is None
+        assert win.canvas.held[0] is previous
+        assert win.ed_canvas_stack.currentWidget() is win.ed_well
+        assert "prefetch" not in win.files.pending
+    finally:
+        release.set()
+    idle(win)
+    assert reads == [job.pair] and len(calls) == 1
+    assert win.canvas.doc.raw == job.pair.raw
+    assert win.canvas.held is None and win.ref_canvas.held is None
+
+
+def test_cached_navigation_avoids_repeat_digest_and_pipeline(book, monkeypatch):
+    from manga_remake.ui import pages
+    win, _ = book
+    job = save_second(win)
+    win.preview()
+    idle(win)
+    cached = win.pages.get(job.pair.raw.page_id)
+    assert cached and cached.versions
+    with monkeypatch.context() as patch:
+        def unexpected(*args, **kwargs):
+            raise AssertionError("unexpected full read or render")
+        patch.setattr(pages, "digest", unexpected)
+        patch.setattr(batch, "_verify_inputs", unexpected)
+        patch.setattr(win.tasks.pool, "submit", unexpected)
+        win.step(1)
+        idle(win)
+    assert win.canvas.doc is cached.doc
+
+
+def test_superseded_read_cannot_replace_latest_page(book, monkeypatch):
+    from manga_remake.ui import window
+    win, _ = book
+    win.preview()
+    idle(win)
+    entered, release = Event(), Event()
+    first, second, third = win.pairs.rows
+
+    def delayed(pair, *args):
+        if pair == second:
+            entered.set()
+            assert release.wait(5)
+        return None
+
+    monkeypatch.setattr(window, "read_saved", delayed)
+    try:
+        win.step(1)
+        wait(entered.is_set)
+        win.step(1)
+        assert win.canvas.held[0].raw == first.raw
+        wait(lambda: win.canvas.doc is not None)
+        assert win.canvas.doc.raw == third.raw
+    finally:
+        release.set()
+    idle(win)
+    assert win.canvas.doc.raw == third.raw
+
+
+def test_mipmap_does_not_hide_brush_pixels_or_mutate_layers(book):
+    from manga_remake.editor.canvas import build_levels
+    win, _ = book
+    base = np.zeros((1801, 1201, 3), np.uint8)
+    layers = PageLayers(base, 255 - base, base[..., 0], None, base)
+    doc = Document(layers, win.pairs.rows[0].raw)
+    doc.display_levels = build_levels(layers, Event())
+    win.canvas.attach(doc)
+    win.canvas.zoom = .1
+    assert len(doc.display_levels["result"]) >= 2
+    assert win.canvas._frame_layers()[0][0].width() < base.shape[1]
+    dirty = doc.paint((20, 20), (25, 25), 5, 255)
+    win.canvas._update_tiles(dirty)
+    assert win.canvas._frame_layers()[0][0].width() == base.shape[1]
+    assert win.canvas.composite_image().pixelColor(20, 20).red() == 255
+    assert not np.any(layers.flattened)
+    win.canvas.history()
+    assert win.canvas.composite_image().pixelColor(20, 20).red() == 0

@@ -5,9 +5,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 import sys
 
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QGuiApplication, QIcon
 
-UI_FONT = "'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC', sans-serif"
+UI_FAMILIES = ("Inter", "Segoe UI", "Source Han Sans SC", "Noto Sans CJK SC",
+               "Microsoft YaHei UI", "PingFang SC")
+UI_FONT = ", ".join(f"'{family}'" for family in UI_FAMILIES) + ", sans-serif"
 MONO_FONT = "'Consolas', 'Menlo', 'DejaVu Sans Mono', monospace"
 
 
@@ -46,45 +49,55 @@ class Palette:
     tooltip_text: str
 
     @property
+    def dark(self) -> bool:
+        return self.bg_app == DARK_PALETTE.bg_app
+
+    @property
+    def selected_bg(self) -> str:
+        return "#3b151e" if self.accent == CORAL else self.bg_hover
+
+    @property
     def primary(self) -> str:
-        """Darker fill for small white labels. Keep the original accent for indicators."""
+        """Button and badge fill paired with accent_text."""
         return {"#3b82f6": "#2563eb", "#8b5cf6": "#7c3aed", "#0284c7": "#0369a1", "#059669": "#047857"}.get(
             self.accent, self.accent
         )
 
 
+CORAL = "#ef7b8a"
+
 DARK_PALETTE = Palette(
-    bg_chrome="#0f0f10",
-    bg_app="#0f0f10",
-    bg_panel="#171719",
-    bg_card="#171719",
-    bg_hover="#222225",
-    bg_input="#222225",
-    border="#242428",
-    border_row="#242428",
-    checkbox_bg="#222228",
-    checkbox_border="#71717a",
-    checkbox_border_hover="#a1a1aa",
-    text_main="#fafafa",
-    text_muted="#a1a1aa",
-    text_subtle="#71717a",
-    accent="#3b82f6",
-    accent_hover="#2563eb",
-    accent_text="#ffffff",
-    accent_text_fg="#60a5fa",
+    bg_chrome="#110d0e",
+    bg_app="#000000",
+    bg_panel="#0b0b0b",
+    bg_card="#0e0d0d",
+    bg_hover="#211e1f",
+    bg_input="#242424",
+    border="#292627",
+    border_row="#242222",
+    checkbox_bg="#161414",
+    checkbox_border="#807b7c",
+    checkbox_border_hover="#afa9aa",
+    text_main="#f3f1f1",
+    text_muted="#b0aaab",
+    text_subtle="#938e8f",
+    accent=CORAL,
+    accent_hover="#ff929e",
+    accent_text="#2c0b12",
+    accent_text_fg="#ffc2cb",
     danger="#dc2626",
     danger_hover="#b91c1c",
     danger_text="#ffffff",
     heat_high_bg="#162922",
-    heat_high_text="#6ee7b7",
+    heat_high_text="#53d6a0",
     heat_mid_bg="#2b2316",
-    heat_mid_text="#fcd34d",
+    heat_mid_text="#e9b872",
     heat_low_bg="#2c1a1d",
-    heat_low_text="#fda4af",
+    heat_low_text="#f07878",
     mask_overlay="rgba(239,68,68,115)",
-    tooltip_bg="#18181b",
-    tooltip_border="#3f3f46",
-    tooltip_text="#f4f4f5",
+    tooltip_bg="#1d191a",
+    tooltip_border="#403839",
+    tooltip_text="#f3f1f1",
 )
 
 LIGHT_PALETTE = Palette(
@@ -122,6 +135,10 @@ LIGHT_PALETTE = Palette(
 )
 
 ACCENT_PRESETS: dict[str, dict[str, tuple[str, str, str]]] = {
+    "coral": {
+        "dark": (CORAL, DARK_PALETTE.accent_hover, DARK_PALETTE.accent_text_fg),
+        "light": ("#b02f49", "#94263d", "#982b42"),
+    },
     "blue": {
         "dark": ("#3b82f6", "#2563eb", "#60a5fa"),
         "light": ("#3b82f6", "#2563eb", "#2563eb"),
@@ -141,16 +158,34 @@ ACCENT_PRESETS: dict[str, dict[str, tuple[str, str, str]]] = {
 }
 
 
-def get_palette(theme: str = "dark", accent: str = "blue") -> Palette:
+def resolve_theme(theme: str = "dark") -> str:
+    """Resolve 'dark', 'light', or 'system' to an effective palette mode."""
+    if theme in ("dark", "light"):
+        return theme
+    if theme == "system":
+        app = QGuiApplication.instance()
+        if app is not None:
+            try:
+                if app.styleHints().colorScheme() == Qt.ColorScheme.Light:
+                    return "light"
+            except AttributeError:
+                pass
+        return "dark"
+    return "dark"
+
+
+def get_palette(theme: str = "dark", accent: str | None = None) -> Palette:
     """Return a Palette for the given theme mode and accent preset."""
-    mode = theme if theme in ("dark", "light") else "dark"
+    mode = resolve_theme(theme)
     base = DARK_PALETTE if mode == "dark" else LIGHT_PALETTE
-    preset = ACCENT_PRESETS.get(accent, ACCENT_PRESETS["blue"])
+    default = "coral" if mode == "dark" else "blue"
+    preset = ACCENT_PRESETS.get(accent or default, ACCENT_PRESETS[default])
     accent_hex, hover_hex, fg_hex = preset[mode]
-    return replace(base, accent=accent_hex, accent_hover=hover_hex, accent_text_fg=fg_hex)
+    return replace(base, accent=accent_hex, accent_hover=hover_hex, accent_text_fg=fg_hex,
+                   accent_text=DARK_PALETTE.accent_text if accent_hex == CORAL else "#ffffff")
 
 
-def _qss_base(p: Palette, f_xs: int, f_sm: int, f_xl: int) -> str:
+def _qss_base(p: Palette, f_xs: int, f_setting: int, f_xl: int) -> str:
     return f"""
     QMainWindow {{
         background-color: {p.bg_app};
@@ -160,6 +195,7 @@ def _qss_base(p: Palette, f_xs: int, f_sm: int, f_xl: int) -> str:
         color: {p.text_main};
         font-family: {UI_FONT};
         font-size: {f_xs}px;
+        font-weight: 400;
     }}
     QFrame#chrome {{
         background-color: {p.bg_chrome};
@@ -167,12 +203,12 @@ def _qss_base(p: Palette, f_xs: int, f_sm: int, f_xl: int) -> str:
     QFrame#panel {{
         background-color: {p.bg_panel};
         border: 1px solid {p.border};
-        border-radius: 14px;
+        border-radius: 10px;
     }}
     QFrame#card {{
         background-color: {p.bg_card};
         border: 1px solid {p.border};
-        border-radius: 12px;
+        border-radius: 8px;
     }}
     QScrollArea, QScrollArea > QWidget > QWidget {{
         background: transparent;
@@ -183,17 +219,14 @@ def _qss_base(p: Palette, f_xs: int, f_sm: int, f_xl: int) -> str:
     }}
     QLabel#pageTitle {{
         font-size: {f_xl}px;
-        font-weight: 700;
         color: {p.text_main};
     }}
     QLabel#sectionTitle {{
         font-size: {f_xs}px;
-        font-weight: 600;
         color: {p.text_muted};
     }}
-    QLabel#subTitle {{
-        font-size: {f_sm}px;
-        font-weight: 600;
+    QLabel#settingLabel, QLabel#subTitle {{
+        font-size: {f_setting}px;
         color: {p.text_main};
     }}
     QLabel#muted {{
@@ -209,15 +242,19 @@ def _qss_base(p: Palette, f_xs: int, f_sm: int, f_xl: int) -> str:
 
 
 def _qss_buttons(p: Palette, f_xs: int) -> str:
-    hover_neutral = "#2c2c30" if p.bg_app == "#0f0f10" else "#e4e4e7"
+    hover_neutral = "#322b2c" if p.dark else "#e4e4e7"
     return f"""
     QPushButton {{
         background-color: {p.bg_hover};
         color: {p.text_main};
         border: 1px solid transparent;
-        border-radius: 8px;
+        border-radius: 6px;
         padding: 6px 12px;
         font-size: {f_xs}px;
+        outline: none;
+    }}
+    QToolButton, QCheckBox, QRadioButton {{
+        outline: none;
     }}
     QPushButton:hover {{
         background-color: {hover_neutral};
@@ -230,7 +267,6 @@ def _qss_buttons(p: Palette, f_xs: int) -> str:
         background-color: {p.primary};
         color: {p.accent_text};
         border: 1px solid {p.accent};
-        font-weight: 600;
     }}
     QPushButton[variant="primary"]:hover, QPushButton[active="true"]:hover {{
         background-color: {p.accent_hover};
@@ -240,7 +276,6 @@ def _qss_buttons(p: Palette, f_xs: int) -> str:
         background-color: {p.danger};
         color: {p.danger_text};
         border: 1px solid {p.danger};
-        font-weight: 600;
     }}
     QPushButton[variant="danger"]:hover {{
         background-color: {p.danger_hover};
@@ -280,7 +315,7 @@ def _qss_inputs(p: Palette) -> str:
         color: {p.text_main};
         border: 1px solid {p.border};
         border-radius: 6px;
-        padding: 5px 10px;
+        padding: 4px 8px;
         selection-background-color: {p.primary};
         selection-color: {p.accent_text};
     }}
@@ -296,11 +331,11 @@ def _qss_inputs(p: Palette) -> str:
         border: none;
     }}
     QComboBox {{
-        background-color: {p.bg_panel};
+        background-color: {p.bg_input if p.dark else p.bg_panel};
         color: {p.text_main};
         border: 1px solid {p.border};
         border-radius: 6px;
-        padding: 5px 24px 5px 10px;
+        padding: 4px 24px 4px 8px;
     }}
     QComboBox:hover, QComboBox:on, QComboBox:focus {{
         border-color: {p.accent};
@@ -323,7 +358,7 @@ def _qss_inputs(p: Palette) -> str:
         border-radius: 8px;
         padding: 4px;
         outline: 0;
-        selection-background-color: {p.bg_hover};
+        selection-background-color: {p.selected_bg};
         selection-color: {p.accent_text_fg};
     }}
     QComboBox QAbstractItemView::item {{
@@ -337,7 +372,7 @@ def _qss_inputs(p: Palette) -> str:
 
 
 def _qss_views_and_bars(p: Palette, f_xs: int) -> str:
-    handle_bg = "rgba(161, 161, 170, 96)" if p.bg_app == "#0f0f10" else "rgba(75, 85, 99, 96)"
+    handle_bg = "rgba(176, 170, 171, 96)" if p.dark else "rgba(75, 85, 99, 96)"
     handle_hover = p.text_muted
     return f"""
     QTableView, QListView {{
@@ -346,7 +381,7 @@ def _qss_views_and_bars(p: Palette, f_xs: int) -> str:
         color: {p.text_main};
         border: none;
         outline: 0;
-        selection-background-color: {p.bg_hover};
+        selection-background-color: {p.selected_bg};
         selection-color: {p.text_main};
     }}
     QTableView::item, QListView::item {{
@@ -356,7 +391,7 @@ def _qss_views_and_bars(p: Palette, f_xs: int) -> str:
         background-color: {p.bg_panel};
         color: {p.text_muted};
         font-size: {f_xs}px;
-        font-weight: 600;
+        font-weight: 400;
         padding: 8px 12px;
         border: none;
         border-bottom: 1px solid {p.border};
@@ -365,11 +400,12 @@ def _qss_views_and_bars(p: Palette, f_xs: int) -> str:
         background-color: {p.bg_chrome};
         width: 14px;
         margin: 0px;
-        border-left: 1px solid {p.border};
+        border: none;
     }}
     QScrollBar::handle:vertical {{
         background-color: {handle_bg};
         min-height: 48px;
+        border: none;
         border-radius: 4px;
         margin: 3px;
     }}
@@ -386,11 +422,12 @@ def _qss_views_and_bars(p: Palette, f_xs: int) -> str:
         background-color: {p.bg_chrome};
         height: 14px;
         margin: 0px;
-        border-top: 1px solid {p.border};
+        border: none;
     }}
     QScrollBar::handle:horizontal {{
         background-color: {handle_bg};
         min-width: 48px;
+        border: none;
         border-radius: 4px;
         margin: 3px;
     }}
@@ -420,7 +457,7 @@ def _qss_overlays(p: Palette, f_xs: int) -> str:
         border-radius: 5px;
     }}
     QMenu::item:selected {{
-        background-color: {p.bg_hover};
+        background-color: {p.selected_bg};
         color: {p.accent_text_fg};
     }}
     QToolTip {{
@@ -449,18 +486,124 @@ def _qss_overlays(p: Palette, f_xs: int) -> str:
     """
 
 
+def _qss_settings(p: Palette, scale: float) -> str:
+    f_hero = max(18, round(20 * scale))
+    f_group = max(13, round(15 * scale))
+    f_row = max(12, round(13 * scale))
+    f_desc = max(12, round(12 * scale))
+    f_ctl = max(12, round(13 * scale))
+    field_bg = "#141315" if p.dark else "#ffffff"
+    field_hover_border = "#3d393b" if p.dark else "#cbd5e1"
+    btn_bg = "#171618" if p.dark else "#f8fafc"
+    btn_hover = "#232124" if p.dark else "#eff1f5"
+    return f"""
+    QFrame#settingsHeader {{
+        background-color: {p.bg_app};
+        border: none;
+        border-bottom: 1px solid {p.border};
+    }}
+    QLabel#settingsHeroTitle {{
+        font-size: {f_hero}px;
+        font-weight: 500;
+        color: {p.text_main};
+    }}
+    QLabel#settingsHeroSub {{
+        font-size: {f_ctl}px;
+        color: {p.text_muted};
+    }}
+    QLabel#settingsGroupTitle {{
+        font-size: {f_group}px;
+        font-weight: 400;
+        color: {p.text_main};
+    }}
+    QLabel#settingRowTitle {{
+        font-size: {f_row}px;
+        font-weight: 400;
+        color: {p.text_main};
+    }}
+    QLabel#settingRowTitle:disabled {{
+        color: {p.text_subtle};
+    }}
+    QLabel#settingRowDesc {{
+        font-size: {f_desc}px;
+        color: {"#b8b6bc" if p.dark else "#556070"};
+    }}
+    QLabel#settingRowDesc:disabled {{
+        color: {p.text_subtle};
+    }}
+    QFrame#settingCard[spacious="true"] QComboBox {{
+        background-color: {field_bg};
+        color: {p.text_main};
+        border: 1px solid {p.border};
+        border-radius: 10px;
+        padding: 8px 34px 8px 14px;
+        min-height: 22px;
+        font-size: {f_ctl}px;
+    }}
+    QFrame#settingCard[spacious="true"] QComboBox:disabled {{
+        color: {p.text_subtle};
+        background-color: {"#101012" if p.dark else "#f4f4f6"};
+        border-color: {p.border_row};
+    }}
+    QFrame#settingCard[spacious="true"] QComboBox:hover {{
+        border-color: {field_hover_border};
+    }}
+    QFrame#settingCard[spacious="true"] QComboBox:focus {{
+        border-color: {p.border};
+    }}
+    QFrame#settingCard[spacious="true"] QComboBox:on {{
+        border-color: {p.accent};
+    }}
+    QFrame#settingCard[spacious="true"] QKeySequenceEdit,
+    QFrame#settingCard[spacious="true"] QLineEdit {{
+        background-color: {field_bg};
+        color: {p.text_main};
+        border: 1px solid {p.border};
+        border-radius: 10px;
+        padding: 7px 12px;
+        min-height: 22px;
+        font-size: {f_ctl}px;
+    }}
+    QFrame#settingCard[spacious="true"] QKeySequenceEdit:hover,
+    QFrame#settingCard[spacious="true"] QLineEdit:hover {{
+        border-color: {field_hover_border};
+    }}
+    QFrame#settingCard[spacious="true"] QKeySequenceEdit:focus,
+    QFrame#settingCard[spacious="true"] QLineEdit:focus {{
+        border-color: {p.accent};
+    }}
+    QFrame#settingCard[spacious="true"] QPushButton {{
+        background-color: {btn_bg};
+        color: {p.text_main};
+        border: 1px solid {p.border};
+        border-radius: 10px;
+        padding: 7px 16px;
+        font-size: {f_ctl}px;
+    }}
+    QFrame#settingCard[spacious="true"] QPushButton:hover {{
+        background-color: {btn_hover};
+        border-color: {field_hover_border};
+    }}
+    QFrame#settingCard[spacious="true"] QPushButton[variant="compact"] {{
+        padding: 7px 12px;
+    }}
+    """
+
+
 def build_stylesheet(palette: Palette, zoom: float = 1.0) -> str:
     """Build the complete application QSS stylesheet scaled by zoom."""
     scale = max(0.75, float(zoom))
-    f_xs = max(11, round(12 * scale))
-    f_sm = max(13, round(14 * scale))
-    f_xl = max(18, round(20 * scale))
+    f_xs = max(11, round(13 * scale))
+    f_setting = max(12, round(13 * scale))
+    f_xl = max(16, round(18 * scale))
     return "\n".join((
-        _qss_base(palette, f_xs, f_sm, f_xl),
+        _qss_base(palette, f_xs, f_setting, f_xl),
         _qss_buttons(palette, f_xs),
         _qss_inputs(palette),
         _qss_views_and_bars(palette, f_xs),
+        f"QTableView QHeaderView::section {{ font-size: {f_setting}px; font-weight: 400; }}",
         _qss_overlays(palette, f_xs),
+        _qss_settings(palette, scale),
         # High-density bars have fixed physical roles even at large text zoom.
         f"""
         QFrame#statusBar QWidget, QFrame#editorQueueHeader QWidget,
@@ -468,7 +611,7 @@ def build_stylesheet(palette: Palette, zoom: float = 1.0) -> str:
         QFrame#subToolbar QWidget, CandidateDrawer QPushButton {{
             font-size: {min(f_xs, 13)}px;
         }}
-        QFrame#editorToolbar QLabel#subTitle {{ font-size: {min(f_sm, 16)}px; }}
+        QFrame#editorToolbar QLabel#subTitle {{ font-size: {min(f_setting, 16)}px; }}
         QFrame#statusBar QWidget {{ font-size: 12px; }}
         """,
     ))

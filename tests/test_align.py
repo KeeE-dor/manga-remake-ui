@@ -180,10 +180,23 @@ def test_layout_error_recomputes_processed_prior(monkeypatch):
     assert calls[0] == calls[2] != calls[1] and result.warped_prior.min() == 3
 
 
+def test_disable_local_alignment_keeps_initial_resize(monkeypatch):
+    cfg = ConfigV2()
+    simple = replace(cfg, align=replace(cfg.align, local_alignment=False))
+    assert align_params_fingerprint(simple) != align_params_fingerprint(cfg)
+    inputs = _inputs()
+    calls = []
+    monkeypatch.setattr(coarse, "check_patch", lambda *args: calls.append(1))
+    for config in (simple, cfg):
+        result = coarse.coarse_align(inputs["base_rgb"], inputs["top_rgb"], None, StageContext(config))
+        assert result.image.shape == inputs["base_rgb"].shape
+        assert len(calls) == int(config.align.local_alignment)
+
+
 def test_geometry_cache_excludes_coverage():
     cfg = ConfigV2()
     key = align_params_fingerprint(cfg)
-    for setting in ("manual_mode", "koharu_layout", "roma_refine", "tiled_inference"):
+    for setting in ("manual_mode", "koharu_layout", "roma_refine", "tiled_inference", "small_text_enhancement"):
         changed = replace(cfg.mask, **{setting: not getattr(cfg.mask, setting)})
         assert key != align_params_fingerprint(replace(cfg, mask=changed))
 
@@ -942,3 +955,72 @@ def test_overlap_uses_ctd_session_device():
     assert not stage._should_overlap_coarse(_ctx(), False, True)
     sessions[-1]["actual_device"] = "cuda"
     assert stage._should_overlap_coarse(_ctx(), False, True)
+
+
+def test_lazy_coarse_skips_when_roma_succeeds_and_runs_on_roma_off(monkeypatch):
+    data = _inputs()
+    coarse_calls = []
+    real_coarse = engine.coarse_align
+
+    def tracked_coarse(base, top, manager, ctx, **kwargs):
+        coarse_calls.append(1)
+        return real_coarse(base, top, manager, ctx, **kwargs)
+
+    monkeypatch.setattr(engine, "coarse_align", tracked_coarse)
+    monkeypatch.setattr(engine, "_ctd", lambda m, rgb, c, t: np.full(rgb.shape[:2], 15, np.uint8))
+
+    out_roma = AlignmentEngine(None, Layout()).run(data, _ctx(roma_refine=True, koharu_layout=True))
+    assert coarse_calls == []
+    assert isinstance(out_roma["ctd_backup"][0], engine.DeferredCoarse)
+    assert out_roma["report"].details["coarse"]["deferred"] is True
+    assert out_roma["report"].details["coarse_ms"] == 0
+
+    out_no_roma = AlignmentEngine(None, Layout()).run(data, _ctx(roma_refine=False, koharu_layout=True))
+    assert len(coarse_calls) == 1
+    assert isinstance(out_no_roma["ctd_backup"][0], np.ndarray)
+    assert not out_no_roma["report"].details["coarse"].get("deferred", False)
+
+
+def test_lazy_coarse_materializes_on_refine_and_detect_top_fallback(monkeypatch):
+    from manga_remake.engines.mask import engine as mask_engine
+    from manga_remake.engines.mask.engine import DetectionStage
+
+    data = _inputs()
+    coarse_calls = []
+    real_coarse = engine.coarse_align
+
+    def tracked_coarse(base, top, manager, ctx, **kwargs):
+        coarse_calls.append(1)
+        return real_coarse(base, top, manager, ctx, **kwargs)
+
+    monkeypatch.setattr(engine, "coarse_align", tracked_coarse)
+    monkeypatch.setattr(mask_engine, "coarse_align", tracked_coarse)
+    monkeypatch.setattr(engine, "_ctd", lambda m, rgb, c, t: np.full(rgb.shape[:2], 21, np.uint8))
+    monkeypatch.setattr(mask_engine, "predict_prob_map",
+                        lambda sess, img, **kw: np.full(img.shape[:2], 88, np.uint8))
+
+    # 1. Refine failure materializes coarse inside AlignmentEngine.
+    fail_align_layout = Layout()
+    fail_align_layout.get_detector = lambda: (_ for _ in ()).throw(RuntimeError("detector down"))
+    fallback_out = AlignmentEngine(None, fail_align_layout).run(data, _ctx(roma_refine=True))
+    assert len(coarse_calls) == 1
+    assert fallback_out["align_result"].route == "ctd_fallback"
+    assert fallback_out["cacheable"] is False
+
+    # 2. Align succeeds lazily, then DetectionStage fails and materializes DeferredCoarse.
+    coarse_calls.clear()
+    mgr = _gpu_manager()
+    align_out = AlignmentEngine(mgr, GpuLayout()).run(data, _ctx(roma_refine=True))
+    assert coarse_calls == []
+    assert isinstance(align_out["ctd_backup"][0], engine.DeferredCoarse)
+
+    fail_top_layout = GpuLayout()
+    fail_top_layout.get_detector = lambda: (_ for _ in ()).throw(RuntimeError("top detect fail"))
+    det_out = DetectionStage(mgr, fail_top_layout).run(
+        dict(align_result=align_out["align_result"], ctd_backup=align_out["ctd_backup"]), _ctx(roma_refine=True)
+    )
+    assert len(coarse_calls) == 1
+    assert det_out["cacheable"] is False
+    expected_coarse = real_coarse(data["base_rgb"], data["top_rgb"], mgr, _ctx(roma_refine=True)).image
+    np.testing.assert_array_equal(det_out["detection_failure"][0], expected_coarse)
+    np.testing.assert_array_equal(det_out["detection_failure"][1], np.maximum(align_out["ctd_backup"][1], 88))

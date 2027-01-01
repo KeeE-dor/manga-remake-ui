@@ -46,7 +46,12 @@ def plan_renames(pairs: Iterable[Pair]) -> dict[Path, Path]:
         if top.path is None:
             raise ValueError("缺少顶图路径，请重新匹配")
         src = top.path
-        dst = src.with_name(raw.path.stem + src.suffix)
+        stem = raw.path.stem
+        if raw.region.value != "full" and top.region.value == "full":
+            stem = raw.display_name
+            if Path(stem).name != stem or stem not in (raw.path.stem + "_1", raw.path.stem + "_2"):
+                raise ValueError("无法确定拆分页名称，请重新匹配")
+        dst = src.with_name(stem + src.suffix)
         if origins.setdefault(src, raw.path) != raw.path:
             raise ValueError(f"同一顶图对应多张底图，请先调整匹配：{src}")
         if targets.setdefault(dst, src) != src:

@@ -1,8 +1,7 @@
-"""Durable recovery copies, serialized independently of inference."""
+"""Explicit project saves, serialized independently of inference."""
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
-from uuid import uuid4
 from weakref import ref
 
 from ..pipeline import CancelToken
@@ -17,39 +16,31 @@ class Save:
     raw: object
     top: object
     metadata: dict
-    recovery: Path
-    target: Path | None
-    journaled: bool = False
+    target: Path
 
     def write(self,token):
         data = project_bytes(self.layers,self.raw,self.top,metadata=self.metadata)
-        if not self.journaled:
-            atomic(self.recovery,data)
-            self.journaled = True
         token.check_cancelled(PipelineStage.EXPORT)
-        if self.target:
-            atomic(self.target,data)
-        return self.target or self.recovery
+        atomic(self.target, data)
+        return self.target
 
 
 class Saves:
-    def __init__(self,folder):
-        self.folder = folder
+    def __init__(self):
         self.pool = ThreadPoolExecutor(1,"editor-save")
         self.pending = {}
         self.failed = {}
         self.last_path = None
         self.on_complete = None
 
-    def submit(self,doc,target=None):
+    def submit(self, doc, target):
         doc.finish()
         key = (doc.id,doc.version,target)
         if key in self.pending:
             return
         if key in self.failed:
             return self.enqueue(key,self.failed.pop(key))
-        path = self.folder/f"{doc.id}-{doc.version}-{uuid4().hex[:8]}.mrp"
-        snapshot = Save(ref(doc),doc.freeze(),doc.raw,doc.top,doc.meta,path,target)
+        snapshot = Save(ref(doc), doc.freeze(), doc.raw, doc.top, doc.meta, target)
         self.enqueue(key,snapshot)
 
     def enqueue(self,key,item):
@@ -69,11 +60,7 @@ class Saves:
         if new_key in self.pending or target.exists():
             raise FileExistsError(target.name)
         item = self.failed.pop(key)
-        if item.journaled and item.recovery.is_file():
-            item = replace(item, target=target)
-        else:
-            # A different writable destination can itself be the durable copy.
-            item = replace(item, recovery=target, target=None, journaled=False)
+        item = Save(item.owner, item.layers, item.raw, item.top, item.metadata, target)
         self.enqueue(new_key, item)
 
     def _resolve_revision(self, key):

@@ -9,16 +9,24 @@ import numpy as np
 
 from ...domain.config import AlgorithmId as Id, encode_khl1_options
 from ...domain.errors import EngineError, ErrorCode, PipelineStage, WARN_ALIGN_FALLBACK, WARN_ALIGN_NEEDS_REVIEW
-from ...domain.types import AlignResult, StageReport, _require_rgb_u8
+from ...domain.types import AlignResult, StageReport, _require_rgb_u8, as_readonly_view
 from ...inference.ctd import predict_prob_map
 from ...inference.manifest import load_models_manifest
 from ...inference.device import check_provider_policy, emit_inference_log, inference_failure, provider_key
 from ...layout import protocol
 from ...pipeline.stage import StageSpec
-from ...pipeline.operations import Steps
-from .coarse import coarse_align
+from ...pipeline.operations import ImageSteps, Steps
+from .coarse import Coarse, coarse_align
 
 STAGE = PipelineStage.ALIGN
+
+
+@dataclass(frozen=True)
+class DeferredCoarse:
+    """Deferred coarse-alignment inputs materialized only if a fallback stage needs them."""
+
+    base_rgb: np.ndarray
+    top_rgb: np.ndarray
 
 _COARSE_POOL: ThreadPoolExecutor | None = None
 _COARSE_POOL_LOCK = threading.Lock()
@@ -69,7 +77,8 @@ def _ctd(manager, rgb, cfg, token):
     token.check_cancelled(STAGE)
     try:
         session = manager.get_session("ctd.onnx")
-        return predict_prob_map(session.session, rgb, tiled_inference=cfg.tiled_inference,
+        return predict_prob_map(session.session, rgb, small_text_enhancement=cfg.small_text_enhancement,
+                                tiled_inference=cfg.tiled_inference,
                                 tile_size=cfg.tile_size, tile_overlap=cfg.tile_overlap)
     except EngineError:
         raise
@@ -142,7 +151,8 @@ class AlignmentEngine:
         flags = _flags(base, selected, native_prior is not None, manual, roma)
         token.check_cancelled(STAGE)
         start = time.monotonic()
-        raw = steps.run("layout.base", lambda image: self.layout.get_detector().detect(image), base)
+        raw = steps.run_image("layout.base", base, cfg.resource.effective_koharu_percent,
+                              lambda image: self.layout.get_detector().detect(image), base)
         raw_ms = round((time.monotonic() - start) * 1000)
         token.check_cancelled(STAGE)
         args = (base, selected, raw, opts, prior, native_prior, roma, token)
@@ -193,15 +203,52 @@ class AlignmentEngine:
         prep = self._prepare(base, top, result_coarse.image, ctx, steps)
         return result_coarse, elapsed_coarse, prep
 
+    def _should_defer_coarse(self, ctx, manual, roma, steps) -> bool:
+        if self._overlap_coarse is not None:
+            return False
+        cfg = ctx.config.mask
+        full_top = cfg.model_id == Id.MASK_FULL_TOP and not manual
+        if not roma or full_top:
+            return False
+        return not {"align.coarse", "align.patch"}.intersection(steps.bound)
+
+    def _run_lazy_coarse(self, base, top, ctx, steps):
+        coarse_box = []
+
+        def run_coarse_once():
+            if not coarse_box:
+                coarse_box.append(_run_coarse_timed(base, top, self.manager, ctx, steps))
+            return coarse_box[0]
+
+        prepared = self._prepare(base, top, None, ctx, steps, join_coarse=run_coarse_once, defer_backup=True)
+        if coarse_box:
+            coarse, coarse_ms = coarse_box[0]
+        else:
+            coarse = Coarse(
+                None,
+                "roma_direct",
+                None,
+                dict(
+                    mae_initial=0.0,
+                    mae_after=0.0,
+                    review_threshold=ctx.config.align.align_review_mae_threshold,
+                    deferred=True,
+                ),
+            )
+            coarse_ms = 0
+        return coarse, coarse_ms, prepared
+
     def _execute_align(self, base, top, start, ctx, steps):
         cfg = ctx.config.mask
         manual = cfg.manual_mode or cfg.model_id == Id.MASK_BLANK_PROJECT
         roma = cfg.koharu_layout and cfg.roma_refine
+        if self._should_defer_coarse(ctx, manual, roma, steps):
+            return self._run_lazy_coarse(base, top, ctx, steps)
         if self._should_overlap_coarse(ctx, manual, roma):
             return self._run_overlapped(base, top, manual, ctx, steps)
         return self._run_serial(base, top, start, ctx, steps)
 
-    def _prepare(self, base, top, processed, ctx, steps, *, join_coarse=None):
+    def _prepare(self, base, top, processed, ctx, steps, *, join_coarse=None, defer_backup=False):
         cfg, token = ctx.config.mask, ctx.cancel_token
         manual = cfg.manual_mode or cfg.model_id == Id.MASK_BLANK_PROJECT
         roma = cfg.koharu_layout and cfg.roma_refine
@@ -213,10 +260,11 @@ class AlignmentEngine:
             check_provider_policy(self.manager, ctx.config, STAGE)
         if cfg.koharu_layout:
             check_provider_policy(self.layout, ctx.config, STAGE)
+        params = (cfg.small_text_enhancement, cfg.tiled_inference, cfg.tile_size, cfg.tile_overlap)
         prior = (np.zeros(base.shape[:2], np.uint8) if manual
-                 else steps.run("ctd.base", _ctd, self.manager, base, cfg, token))
+                 else steps.run_image("ctd.base", base, params, _ctd, self.manager, base, cfg, token))
         selected = top if roma else processed
-        second = None if manual else steps.run("ctd.top", _ctd, self.manager, selected, cfg, token)
+        second = None if manual else steps.run_image("ctd.top", selected, params, _ctd, self.manager, selected, cfg, token)
         if not roma:
             prior, second = steps.run("align.prior", np.maximum, prior, second), None
         if not cfg.koharu_layout:
@@ -241,7 +289,12 @@ class AlignmentEngine:
             return _local(processed, prior, "align_only" if manual else "ctd_fallback", reason)
 
         if not manual:
-            prepared.backup = (join_coarse()[0].image if join_coarse else processed, prior)
+            backup_img = (
+                DeferredCoarse(as_readonly_view(base), as_readonly_view(top))
+                if defer_backup
+                else (join_coarse()[0].image if join_coarse else processed)
+            )
+            prepared.backup = (backup_img, prior)
         return prepared
 
     def run(self, inputs, ctx):
@@ -252,7 +305,7 @@ class AlignmentEngine:
             raise EngineError(STAGE, ErrorCode.INVALID_SHAPE, "Empty alignment image")
         if ctx.config.align.algorithm_id != Id.ALIGN_DIRECT_RESIZE:
             check_provider_policy(self.manager, ctx.config, STAGE)
-        steps = Steps(ctx.config, ctx.cancel_token, STAGE)
+        steps = ImageSteps(ctx, self.spec)
         coarse, coarse_ms, prepared = self._execute_align(base, top, start, ctx, steps)
         ctx.cancel_token.check_cancelled(STAGE)
         elapsed = round((time.monotonic()-start)*1000)
@@ -262,6 +315,8 @@ class AlignmentEngine:
         metrics = {k: v for k, v in prepared.details.items() if isinstance(v, (int, float))}
         result = AlignResult(prepared.image, prepared.valid, "base_to_top_sampling", route,
                              warped_prior=prepared.prior, metrics=metrics, report=report)
+        if not prepared.failure and not report.fallback_reason:
+            steps.commit()
         emit_inference_log("info", "alignment_complete", coarse=coarse.route, route=route,
                            elapsed_ms=elapsed, warning_codes=report.warning_codes)
         return dict(align_result=result, raw_layout=prepared.raw, ctd_backup=prepared.backup, report=report,

@@ -196,6 +196,7 @@ class LayoutInferenceService:
         self._models_dir = resolve_models_dir(models_dir)
         self._requested_device = normalize_requested_device(requested_device)
         self._allow_cpu_fallback = bool(allow_cpu_fallback)
+        self._koharu_percent = None
         self._detector_factory = detector_factory
         self._roma_loader = roma_loader
         self._detector: Any | None = None
@@ -203,6 +204,9 @@ class LayoutInferenceService:
         self._roma_device = "cpu"
         from ..layout.runtime import LayoutRuntimeState
 
+        if self._requested_device == "cpu" and detector_factory is None and roma_loader is None:
+            from .cpu_policy import configure_torch_cpu
+            configure_torch_cpu()
         self._runtime_state = LayoutRuntimeState()
         self._roma_device = self._runtime_state.roma_device
         self.detector_load_count = 0
@@ -247,6 +251,12 @@ class LayoutInferenceService:
         except RuntimeError as exc:
             raise EngineError(stage, ErrorCode.EXTERNAL_TOOL_FAILED, str(exc)) from exc
 
+    def configure_koharu(self, percent):
+        if self._requested_device == "cpu" and self._detector_factory is None:
+            if self._koharu_percent != percent:
+                self._detector = None
+                self._koharu_percent = percent
+
     def get_detector(self) -> Any:
         if self._detector is not None:
             return self._detector
@@ -263,7 +273,7 @@ class LayoutInferenceService:
 
             try:
                 self._detector = runtime.Detector(
-                    weights,
+                    weights, percent=self._koharu_percent,
                     device=self._requested_device,
                     allow_cpu_fallback=self._allow_cpu_fallback,
                 )

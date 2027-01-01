@@ -114,7 +114,7 @@ def coarse_align(base, top, manager, ctx, *, steps=None):
         raise EngineError(PipelineStage.ALIGN, ErrorCode.INVALID_SHAPE, "Coarse output must be base RGB8")
     ctx.cancel_token.check_cancelled(PipelineStage.ALIGN)
     before = _mae(base, result.image)
-    if ctx.config.mask.model_id != Id.MASK_FULL_TOP:
+    if cfg.local_alignment and ctx.config.mask.model_id != Id.MASK_FULL_TOP:
         steps.run("align.patch", check_patch, base, top, result)
     after = _mae(base, result.image)
     result.metrics.update(mae_initial=before, mae_after=after, review_threshold=cfg.align_review_mae_threshold)

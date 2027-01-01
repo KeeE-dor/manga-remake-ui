@@ -203,18 +203,22 @@ def test_format_eta_and_status_bar_states(app):
     assert not sb.progress.isHidden()
     assert not sb.pace_label.isHidden()
     assert sb.pace_label.text() == "0/10 · 计算预计时间中…"
-    assert not sb.pause_btn.isHidden() and sb.pause_btn.text() == "暂停"
+    assert sb.progress.width() == 140
+    assert not sb.pause_btn.isHidden() and sb.pause_btn.kind == "pause"
+    assert sb.pause_btn.accessibleName() == "暂停" and sb.stop.kind == "stop"
     assert not sb.stop.isHidden() and sb.stop.isEnabled()
 
     # Mid-batch & paused: progress, avg/ETA, paused prefix, no FIFO or stage IDs.
     sb.set_running(
         True, done=3, total=10, avg_sec=2.5, eta_sec=17.2, paused=True, pausable=True, remaking=True
     )
-    assert sb.progress.maximum() == 10 and sb.progress.value() == 3
+    QTest.qWait(250)
+    assert (sb._done, sb._total) == (3, 10)
+    assert sb.progress.value() / sb.progress.maximum() == pytest.approx(0.3)
     text = sb.pace_label.text()
     assert text == "已暂停 · 3/10 · 平均 2.50 秒/页 · 预计剩余 17秒"
     assert "FIFO" not in text and "mask." not in text
-    assert sb.pause_btn.text() == "继续"
+    assert sb.pause_btn.kind == "play" and sb.pause_btn.accessibleName() == "继续"
 
     # Non-export task: only stop button visible & enabled.
     sb.set_running(True, remaking=False)
@@ -291,3 +295,37 @@ def test_flow_timing_excludes_skipped_pages_and_pause_duration(tmp_path: Path):
         assert flow2.avg_sec_per_page is not None and flow2.avg_sec_per_page < 0.15
     finally:
         work.close()
+
+
+def test_flow_eta_isolates_warmup_and_uses_rolling_10_page_window(monkeypatch):
+    import manga_remake.application.flow as flow_mod
+
+    now = [0.0]
+    monkeypatch.setattr(flow_mod, "monotonic", lambda: now[0])
+    flow = Flow()
+    flow._reset_progress(20)
+
+    # Page 1 includes 25s cold model load -> tracked separately in warmup_sec.
+    now[0] = 25.0
+    flow._update_progress(0.0, 0.0, 1, 20)
+    assert flow.warmup_sec == pytest.approx(25.0)
+    assert flow.total_elapsed_sec == pytest.approx(25.0)
+    assert flow.avg_sec_per_page == pytest.approx(25.0)
+
+    # Pages 2..6 take 5.0s each -> ETA immediately drops to steady-state 5.0s/page.
+    for done in range(2, 7):
+        now[0] += 5.0
+        flow._update_progress(0.0, 0.0, done, 20)
+    assert flow.warmup_sec == pytest.approx(25.0)
+    assert flow.total_elapsed_sec == pytest.approx(50.0)
+    assert flow.avg_sec_per_page == pytest.approx(5.0)
+    assert flow.eta_seconds == pytest.approx(5.0 * 14)
+
+    # Pages 7..16 take 2.0s each (10 pages) -> rolling window completely replaces older 5.0s intervals.
+    for done in range(7, 17):
+        now[0] += 2.0
+        flow._update_progress(0.0, 0.0, done, 20)
+    assert flow.warmup_sec == pytest.approx(25.0)
+    assert flow.total_elapsed_sec == pytest.approx(70.0)
+    assert flow.avg_sec_per_page == pytest.approx(2.0)
+    assert flow.eta_seconds == pytest.approx(2.0 * 4)

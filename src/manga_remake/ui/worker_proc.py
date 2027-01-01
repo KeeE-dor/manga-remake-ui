@@ -348,7 +348,9 @@ class _WorkerServer:
             work = self._ensure_work(req["cfg"], req["models"])
             work.runner.progress = self._progress_cb(req_id)
             pairs, candidates = work.match(
-                req["raw"], req["top"], req["strategy"], req["split"], req["manual"], token, req["outputs"]
+                req["raw"], req["top"], req["strategy"], req["split"], req["manual"], token, req["outputs"],
+                excluded_raw=req.get("excluded_raw", ()),
+                feature_folder=req.get("feature_folder"),
             )
             return {"pairs": pairs, "candidates": candidates}
         if cmd in ("render", "render_inputs"):
@@ -628,10 +630,14 @@ class RemoteWorkspace:
         except Exception:
             return {}
 
-    def match(self, raw, top, strategy, split=False, manual=None, token=None, outputs=()):
+    def match(self, raw, top, strategy, split=False, manual=None, token=None, outputs=(), *,
+              excluded_raw=(), preview=None, feature_folder=None):
         if strategy != "model" or self._use_inproc_fallback():
             # Keep model-free matching local and share the application's configured steps.
-            return self._fallback_work().match(raw, top, strategy, split, manual, token, outputs)
+            return self._fallback_work().match(
+                raw, top, strategy, split, manual, token, outputs, excluded_raw=excluded_raw,
+                preview=preview, feature_folder=feature_folder,
+            )
         data = self._client.request(
             {
                 "cmd": "match",
@@ -643,6 +649,8 @@ class RemoteWorkspace:
                 "split": split,
                 "manual": manual,
                 "outputs": outputs,
+                "excluded_raw": excluded_raw,
+                "feature_folder": feature_folder,
             },
             token=token,
             progress=self.runner.progress,

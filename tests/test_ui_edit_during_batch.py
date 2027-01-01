@@ -44,7 +44,7 @@ def book3(tmp_path: Path):
     _wait(lambda: not win.tasks.current and not win.files.pending)
     assert not win.last
     yield win
-    win.stash()
+    win.clear_preview()
     _wait(lambda: not win.saves.pending)
     win.close()
     for pool in (win.model.pool, win.tasks.pool, win.files.pool, win.saves.pool):
@@ -228,3 +228,53 @@ def test_batch_finish_preserves_dirty_editor_doc_and_preset_switch_open(book3: W
     finally:
         release.set()
         _wait(lambda: not win.tasks.current)
+
+
+@pytest.mark.parametrize("stop", [True, False])
+def test_browse_previous_project_during_overwrite(book3, tmp_path, stop):
+    win = book3
+    work = win.tasks.work
+    pair = win.pairs.rows[2]
+    work.runner.config = win.values()[0]
+    work.render = lambda page, token: _fake_outcome(page, mask_val=128)
+    job, = batch.preflight(work, [pair], tmp_path / "out")
+    assert batch.execute(work, [job])["ok"]
+    field = win.controls.fields["mask", "mask_coverage"]
+    field.setCurrentIndex(1 - field.currentIndex())
+    win.controls.fields["output", "overwrite_existing_remake"].setChecked(True)
+    entered, release = Event(), Event()
+
+    def render(page, token, inputs):
+        if page == pair:
+            entered.set()
+            assert release.wait(8)
+        return _fake_outcome(page)
+
+    work.render_inputs = render
+    win.export(True)
+    try:
+        _wait(entered.is_set)
+        win._select_source_row(2)
+        win.preview(browse=True)
+        _wait(lambda: not win.files.pending)
+        assert win.canvas.doc is not None and win.canvas.doc.mask[0, 0] == 128
+        if stop:
+            win.tasks.cancel()
+    finally:
+        release.set()
+        _wait(lambda: not win.tasks.current and not win.files.pending)
+    assert win.canvas.doc.mask[0, 0] == (128 if stop else 0)
+    win.clear_preview()
+    win.pages.discard(pair.raw.page_id)
+    win.preview(browse=True)
+    _wait(lambda: not win.tasks.current and not win.files.pending)
+    assert not win.editor_queue_model.load_failed(pair)
+    assert win.canvas.doc.mask[0, 0] == (128 if stop else 0)
+    if stop:
+        win.clear_preview()
+        win.pages.discard(pair.raw.page_id)
+        with job.paths["project"].open("ab") as stream:
+            stream.write(b"changed")
+        win.preview(browse=True)
+        _wait(lambda: not win.tasks.current and not win.files.pending)
+        assert win.canvas.doc is None and win.editor_queue_model.load_failed(pair)

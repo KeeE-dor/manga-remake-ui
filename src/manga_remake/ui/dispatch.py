@@ -57,6 +57,10 @@ class FileJobs(QObject):
             stop.set()
             future.cancel()
 
+    def claim(self, key):
+        """Transfer a speculative read to the foreground without cancelling it."""
+        return self.pending.pop(key, None)
+
     def submit(self, key, read, done):
         self.cancel(key)
         stop = Event()
@@ -67,7 +71,7 @@ class FileJobs(QObject):
     @pyqtSlot()
     def receive(self):
         for key, (future, stop, done) in list(self.pending.items()):
-            if stop.is_set() or not future.done():
+            if stop.is_set() or not future.done() or self.pending.get(key, (None,))[0] is not future:
                 continue
             del self.pending[key]
             try:
@@ -96,3 +100,29 @@ def scan_projects(root, pages, stop):
                 ids.add(page.page_id)
     log("info", "project_index_ready", pages=len(pages), saved=len(ids))
     return ids
+
+def startup_check(models):
+    """Check installation metadata without importing inference runtimes or reading weights."""
+    import os
+    from importlib.util import find_spec
+    from pathlib import Path
+    from ..domain.errors import EngineError
+    from ..inference.manifest import verify_all_models
+
+    packages = ("numpy", "PIL", "cv2", "onnxruntime", "torch", "torchvision",
+                "safetensors", "rfdetr")
+    try:
+        missing = [name for name in packages if find_spec(name) is None]
+        # Match layout.runtime.create_roma_instance without changing the GUI's sys.path.
+        override = os.environ.get("MANGA_VISION_DIR", "").strip()
+        vision = Path(override) if override else Path(__file__).resolve().parents[1] / "vendor_vision"
+        if not (vision / "roma/src/romav2/__init__.py").is_file() and find_spec("romav2") is None:
+            missing.append("romav2")
+        report = verify_all_models(models, verify_hash=False)
+        invalid = report["failed_models"]
+    except (EngineError, OSError, ImportError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        log("warning", "startup_check_failed", reason=type(exc).__name__)
+        return (), (), str(exc) or type(exc).__name__
+    log("warning" if missing or invalid else "info", "startup_check_finished",
+        missing_packages=missing, failed_models=invalid)
+    return missing, invalid, ""

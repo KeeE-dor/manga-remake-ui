@@ -106,8 +106,13 @@ class _CachedSession:
     warnings: tuple[str, ...]
 
 
-def _default_session_factory(model_path: Path, providers: list[str]) -> Any:
+def _default_session_factory(model_path: Path, providers: list[str], *, background=False) -> Any:
     import onnxruntime as ort
+
+    if providers == ["CPUExecutionProvider"]:
+        from .cpu_policy import session_options
+        options = session_options(ort, background=background)
+        return ort.InferenceSession(str(model_path), sess_options=options, providers=providers)
 
     # Load the existing PyTorch CUDA DLLs before ORT resolves its CUDA provider.
     import sys

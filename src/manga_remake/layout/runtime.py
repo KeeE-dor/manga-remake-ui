@@ -203,15 +203,28 @@ def _load_koharu_weights(net, weights):
         raise RuntimeError(f'incompatible koharu weights: missing={blocking[:5]} unexpected={list(unexpected)[:5]}')
 
 
+def _canvas_size(w, h, percent):
+    longest = max(w, h)
+    target = SIDE if percent is None else min(SIDE, max(1, (longest * percent + 50) // 100))
+    # Pad to the backbone grid. Padding never enlarges the page itself.
+    side = max(384, ((target + 47) // 48) * 48)
+    scale = target / longest
+    return max(1, round(w * scale)), max(1, round(h * scale)), side
+
+
 class Detector:
     """RF-DETR 分割检测器封装，支持按需在 GPU/CPU 间迁移以配合 RoMa 共享显存。"""
-    def __init__(self, weights, *, device=None, allow_cpu_fallback=True):
+    percent = None
+
+    def __init__(self, weights, *, device=None, allow_cpu_fallback=True, percent=None):
         t0 = time.perf_counter()
         verify_file_integrity(weights, WEIGHT_SIZE, WEIGHT_SHA)
 
         self._allow_cpu_fallback = bool(allow_cpu_fallback)
         self.device = _resolve_device(device, allow_cpu_fallback=self._allow_cpu_fallback)
         self._on_device = self.device
+        if self.device == "cpu":
+            self.percent = percent
         cfg = RFDETRSeg2XLargeConfig(
             resolution=SIDE, positional_encoding_size=160, num_classes=4, pretrain_weights=None
         )
@@ -223,7 +236,7 @@ class Detector:
             'detector_loaded',
             device=self.device,
             elapsed_ms=round((time.perf_counter() - t0) * 1000),
-            weights=str(weights),
+            weights=str(weights), percent=self.percent,
         )
 
     def move_to(self, target):
@@ -236,10 +249,9 @@ class Detector:
 
     def _prepare_canvas(self, rgb):
         h, w = rgb.shape[:2]
-        scale = SIDE / max(w, h)
-        canvas = np.full((SIDE, SIDE, 3), 255, np.uint8)
-        rw, rh = max(1, round(w * scale)), max(1, round(h * scale))
-        canvas[:rh, :rw] = cv2.resize(rgb, (rw, rh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+        rw, rh, side = _canvas_size(w, h, self.percent)
+        canvas = np.full((side, side, 3), 255, np.uint8)
+        canvas[:rh, :rw] = cv2.resize(rgb, (rw, rh), interpolation=cv2.INTER_AREA if max(rw, rh) < max(w, h) else cv2.INTER_LINEAR)
         return canvas, h, w
 
     def _extract_kept_masks(self, pred_logits, pred_masks):
@@ -274,7 +286,10 @@ class Detector:
             kept_masks = self._extract_kept_masks(out['pred_logits'][0], out['pred_masks'][0])
         finally:
             del out
-        return _postprocess_kept_masks(kept_masks, h, w)
+        if self.percent is None:
+            return _postprocess_kept_masks(kept_masks, h, w)
+        rw, rh, side = _canvas_size(w, h, self.percent)
+        return _postprocess_kept_masks(kept_masks, h, w, max(rw, rh) / side)
 
 
 # 进程级 RoMa 单例与其当前所在设备，避免每页重复从磁盘加载约 1.1 GB 权重

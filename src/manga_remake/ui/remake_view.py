@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -42,8 +43,9 @@ from .table import (
     Role,
 )
 from .theme import DARK_PALETTE, Palette
-from .transport import TransportButton
-from .widgets import AnimatedComboBox, StatusPill, StepperControl
+from .transport import LoadingSpinner
+from .transport import ToolbarButton, TransportButton, tool_svg
+from .widgets import AnimatedComboBox, StepperControl
 
 Translator = Callable[[str, str], str]
 
@@ -56,12 +58,13 @@ _SORT_OPTIONS = (
     ("anomaly", ("异常优先", "Anomalies First")),
     ("score", ("相似度", "Similarity")),
     ("locked", ("锁定优先", "Locked First")),
+    ("unmatched", ("未匹配优先", "Unmatched First")),
 )
 
 _STRATEGY_OPTIONS = (
-    ("model", ("算法匹配", "AI Match")),
-    ("name", ("名字匹配", "By Name")),
-    ("order", ("页数匹配", "By Order")),
+    ("model", ("按算法", "By AI")),
+    ("name", ("按名字", "By Name")),
+    ("order", ("按页数", "By Order")),
 )
 
 _RECALC_OPTIONS = (
@@ -69,6 +72,11 @@ _RECALC_OPTIONS = (
     ("mask.coverage", ("重生成蒙版", "Remask")),
     ("blend.soft_alpha", ("重新合成", "Reblend")),
 )
+
+
+def _toolbar_height(widget: QWidget) -> int:
+    # Qt enforces fixed heights in setGeometry even when sizeHint is smaller.
+    return max(widget.minimumHeight(), min(widget.sizeHint().height(), widget.maximumHeight()))
 
 
 def _flow_widgets(
@@ -89,38 +97,40 @@ def _flow_widgets(
                 w_widget.setGeometry(x0, start_y, 0, 0)
             continue
         sz = w_widget.sizeHint()
-        w = min(sz.width(), max(1, x_end - x0))
+        height = _toolbar_height(w_widget)
+        w = min(sz.width(), w_widget.maximumWidth(), max(1, x_end - x0))
         if x > x0 and x + w > x_end:
             x, y, line_h = x0, y + line_h + row_gap, 0
         if apply:
-            w_widget.setGeometry(x, y, w, sz.height())
+            w_widget.setGeometry(x, y, w, height)
         x += w + gap
-        line_h = max(line_h, sz.height())
+        line_h = max(line_h, height)
     return y + line_h
 
 
 class _MatchSelector(AnimatedComboBox):
-    """Keep the combo's popup and selection, but give its label a separate action."""
+    """Leading half of the matching control."""
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.start = QPushButton(self)
-        self.start.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.start.setObjectName('matchStart')
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.currentTextChanged.connect(self.start.setAccessibleName)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.start.setGeometry(0, 0, max(0, self.width() - 32), self.height())
 
     def apply_palette(self, palette):
-        self.start.setStyleSheet(
-            'QPushButton#matchStart { background: transparent; padding: 0; border: none;'
-            f' border-right: 1px solid {palette.checkbox_border}; border-radius: 0; }}'
-            'QPushButton#matchStart:hover { background: rgba(128,128,128,0.12); }'
-            'QPushButton#matchStart:pressed { background: rgba(128,128,128,0.24); }'
-            f'QPushButton#matchStart:focus {{ border-bottom: 1px solid {palette.accent}; }}'
+        self.setStyleSheet(
+            f"QComboBox {{ background: {palette.bg_card}; color: {palette.text_main}; "
+            f"border: 1px solid {palette.border}; border-right: none; border-radius: 0; "
+            "border-top-left-radius: 8px; border-bottom-left-radius: 8px; padding: 0 26px 0 12px; outline: none; }"
+            f"QComboBox:hover, QComboBox:on {{ background: {palette.bg_hover}; }}"
+            f"QComboBox:disabled {{ color: {palette.text_subtle}; }}"
+            "QComboBox::drop-down { border: none; background: transparent; width: 22px; "
+            "subcontrol-origin: padding; subcontrol-position: center right; }"
+            "QComboBox::down-arrow { image: none; border: none; }"
+            f"QComboBox QAbstractItemView {{ background-color: {palette.bg_card}; color: {palette.text_main}; "
+            f"border: 1px solid {palette.border}; border-radius: 8px; padding: 4px; outline: 0; "
+            f"selection-background-color: {palette.selected_bg}; selection-color: {palette.accent_text_fg}; }}"
+            "QComboBox QAbstractItemView::item { padding: 6px 10px; border-radius: 5px; }"
+            f"QComboBox QAbstractItemView::item:hover {{ background-color: {palette.bg_hover}; }}"
         )
 
 
@@ -160,22 +170,26 @@ class _ResponsiveHeader(QWidget):
         if self.minimumHeight() != h or self.maximumHeight() != h:
             self.setFixedHeight(h)
 
+    def _item_width(self, widget: QWidget) -> int:
+        return max(widget.minimumWidth(), min(widget.sizeHint().width(), widget.maximumWidth()))
+
     def _row_width(self, widgets: list[QWidget]) -> int:
         if not widgets:
             return 0
-        return sum(w.sizeHint().width() for w in widgets) + _HEADER_GAP * (len(widgets) - 1)
+        return sum(self._item_width(w) for w in widgets) + _HEADER_GAP * (len(widgets) - 1)
 
     def _place_row(self, widgets: list[QWidget], x: int, y: int, row_h: int) -> None:
         cursor = x
         for widget in widgets:
-            sz = widget.sizeHint()
-            widget.setGeometry(cursor, y + (row_h - sz.height()) // 2, sz.width(), sz.height())
-            cursor += sz.width() + _HEADER_GAP
+            w = self._item_width(widget)
+            height = _toolbar_height(widget)
+            widget.setGeometry(cursor, y + (row_h - height) // 2, w, height)
+            cursor += w + _HEADER_GAP
 
     def _compute_height(self, width: int, *, apply: bool) -> int:
         left_w = self._row_width(self._left)
         right_w = self._row_width(self._right)
-        row_h = max((w.sizeHint().height() for w in self._left + self._right), default=32)
+        row_h = max((_toolbar_height(w) for w in self._left + self._right), default=32)
         if width >= _HEADER_BREAKPOINT and width >= left_w + right_w + 16:
             if apply:
                 self._place_row(self._left, 0, 0, row_h)
@@ -232,8 +246,8 @@ class _SubToolbar(QFrame):
         avail_w = max(1, x_end - x0)
         vis = [w for w in self._widgets if not w.isHidden()]
         fixed = [w for w in vis if w is not self._stretch]
-        fixed_w = sum(w.sizeHint().width() for w in fixed) + 6 * max(0, len(fixed) - 1)
-        if fixed_w <= avail_w:
+        fixed_w = sum(w.maximumWidth() if w is self._tail else w.sizeHint().width() for w in fixed) + 6 * max(0, len(fixed) - 1)
+        if fixed_w + (6 if self._stretch in vis else 0) <= avail_w:
             row_h = max(32, max((w.sizeHint().height() for w in vis), default=32))
             if apply:
                 self._place_single_row(vis, x0, x_end, y0, row_h, avail_w - fixed_w)
@@ -253,7 +267,7 @@ class _SubToolbar(QFrame):
                 text = widget.toolTip()
                 widget.setText(widget.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, w))
             elif widget is self._tail:
-                w = sz.width()
+                w = widget.maximumWidth()
                 cursor = max(cursor, x_end - w)
             else:
                 w = sz.width()
@@ -281,6 +295,28 @@ class MatchTableView(QTableView):
         self.setItemDelegate(self.delegate)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
+        self.setVerticalScrollMode(self.ScrollMode.ScrollPerPixel)
+        def interrupt():
+            anim = getattr(self, "_transition_scroll", None)
+            if anim:
+                anim.stop()
+                anim.deleteLater()
+                self._transition_scroll = None
+        self.verticalScrollBar().sliderPressed.connect(interrupt)
+        # Reserve the column header in the scrollbar layout, including hit testing.
+        self._scroll_header = QFrame()
+        self._scroll_header.setObjectName("matchScrollHeader")
+        self._scroll_header.setFixedHeight(0)
+        self.addScrollBarWidget(self._scroll_header, Qt.AlignmentFlag.AlignTop)
+        self._style_scroll_header()
+        from .motion import ScrollFade
+        self._scroll_fade = ScrollFade(self)
+        from PyQt6.QtCore import QVariantAnimation
+        self._row_fade = QVariantAnimation(self)
+        self._row_fade.setDuration(135)
+        self._row_fade.setStartValue(0.0)
+        self._row_fade.setEndValue(1.0)
+        self._row_fade.valueChanged.connect(self._fade_actions)
         self.setShowGrid(False)
         self.setAlternatingRowColors(False)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -295,25 +331,53 @@ class MatchTableView(QTableView):
         vh.setDefaultSectionSize(MatchRowDelegate.ROW_STD)
 
     def setModel(self, model) -> None:  # noqa: N802
+        old = self.model()
+        if old is not None:
+            old.modelReset.disconnect(self._on_selection_changed)
+            old.layoutChanged.disconnect(self._clear_hover)
+            old.modelReset.disconnect(self._clear_hover)
+            old.rowsRemoved.disconnect(self._clear_hover)
+            self.selectionModel().selectionChanged.disconnect(self._on_selection_changed)
         super().setModel(model)
+        if model is None:
+            return
+        model.layoutChanged.connect(self._clear_hover)
+        model.modelReset.connect(self._clear_hover)
+        model.rowsRemoved.connect(self._clear_hover)
         self._configure_columns()
         sm = self.selectionModel()
         if sm is not None:
             sm.selectionChanged.connect(self._on_selection_changed)
+            model.modelReset.connect(self._on_selection_changed)
             self._on_selection_changed()
+
+    def updateGeometries(self) -> None:  # noqa: N802
+        super().updateGeometries()
+        corner = getattr(self, "_scroll_header", None)
+        if corner is not None:
+            height = max(0, self.viewport().geometry().top() - self.frameWidth())
+            if corner.minimumHeight() != height:
+                corner.setFixedHeight(height)
+
+    def _style_scroll_header(self):
+        self._scroll_header.setStyleSheet(
+            f"QFrame#matchScrollHeader {{ background: {self._palette.bg_panel}; "
+            f"border: none; border-bottom: 1px solid {self._palette.border}; }}"
+        )
 
     def _configure_columns(self) -> None:
         model = self.model()
         if model is None or model.columnCount() < 5:
             return
         head = self.horizontalHeader()
-        head.setMinimumSectionSize(56)
+        head.setMinimumSectionSize(44)
+        head.show()
         head.setStretchLastSection(False)
-        fixed_widths = {0: 64, 2: 136, 4: 112}
+        fixed_widths = {0: 64, 2: 108, 4: 76}
         for col in range(5):
             if col in fixed_widths:
                 head.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
-                head.resizeSection(col, fixed_widths[col])
+                head.resizeSection(col, 44 if col == 0 else fixed_widths[col])
             else:
                 head.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
 
@@ -329,11 +393,6 @@ class MatchTableView(QTableView):
     def _on_selection_changed(self, *_args) -> None:
         sm = self.selectionModel()
         selected = sm.selectedRows() if sm is not None else []
-        if len(selected) > 1:
-            self.delegate.checked_rows = {self._source_row(idx) for idx in selected}
-        else:
-            self.delegate.checked_rows.clear()
-        self.viewport().update()
         self.selectionCountChanged.emit(len(selected))
 
     def _repaint_view_row(self, row: int) -> None:
@@ -344,11 +403,33 @@ class MatchTableView(QTableView):
         right_rect = self.visualRect(model.index(row, max(0, model.columnCount() - 1)))
         self.viewport().update(left_rect.united(right_rect))
 
+    def _fade_actions(self, value):
+        self.delegate.action_alpha = float(value)
+        row = self.delegate.hovered_row
+        if row >= 0 and self.model() is not None:
+            self._update_hover_band(row)
+
+    def _update_hover_band(self, row):
+        if self.model() is not None and 0 <= row < self.model().rowCount():
+            vp = self.viewport()
+            vp.update(0, self.rowViewportPosition(row), vp.width(), self.rowHeight(row))
+
     def _set_hover_state(self, row: int, action: str | None, pointer: bool) -> None:
         prev_row = self.delegate.hovered_row
         changed = (prev_row, self.delegate.hovered_action) != (row, action)
         self.delegate.hovered_row = row
         self.delegate.hovered_action = action
+        if prev_row != row:
+            self._update_hover_band(prev_row)
+            self._update_hover_band(row)
+            self._row_fade.stop()
+            self.delegate.action_alpha = 0.0
+            if row >= 0:
+                from .widgets import _should_animate
+                if _should_animate(self):
+                    self._row_fade.start()
+                else:
+                    self.delegate.action_alpha = 1.
         self.viewport().setCursor(
             Qt.CursorShape.PointingHandCursor if pointer else Qt.CursorShape.ArrowCursor
         )
@@ -362,6 +443,14 @@ class MatchTableView(QTableView):
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint()
         idx = self.indexAt(pos)
+        reason = self.delegate.failure_at(idx, self.visualRect(idx), pos)
+        if reason:
+            self._set_hover_state(idx.row(), "retry_one", True)
+            pair = idx.data(ROLE_PAIR)
+            hit = self.delegate._failure_hits[pair.raw.page_id][1]
+            self._schedule_failure(pair, reason, self.visualRect(idx).topLeft() + hit.topLeft())
+            return
+        self._hide_failure()
         if idx.isValid() and idx.column() == 4:
             pair = idx.data(ROLE_PAIR)
             action = (
@@ -373,16 +462,94 @@ class MatchTableView(QTableView):
             return
         if idx.isValid() and idx.column() == 0:
             over_chk = MatchRowDelegate.hit_test_checkbox(self.visualRect(idx), pos)
-            self._set_hover_state(idx.row() if over_chk else -1, None, over_chk)
+            self._set_hover_state(idx.row(), None, over_chk)
             return
-        self._set_hover_state(-1, None, False)
+        self._set_hover_state(idx.row(), None, False)
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         self._set_hover_state(-1, None, False)
+        self._hide_failure()
         super().leaveEvent(event)
 
-    def mousePressEvent(self, event) -> None:  # noqa: N802
+    def _clear_hover(self, *_):
+        self._hide_failure()
+        if hasattr(self, "_row_fade"):
+            self._set_hover_state(-1, None, False)
+
+    def hideEvent(self, event):
+        self._clear_hover()
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+            self._clear_hover()
+        super().changeEvent(event)
+
+    def scrollContentsBy(self, dx, dy):
+        from .motion import scroll_regions
+        scroll_regions(self, dx, dy)
+        super().scrollContentsBy(dx, dy)
+        if hasattr(self, "delegate"):
+            self._clear_hover()
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Type.ToolTip and getattr(self, "_tip_key", None):
+            return True
+        return super().viewportEvent(event)
+
+    def _hide_failure(self):
+        self._tip_key = None
+        if hasattr(self, "_tip_timer"):
+            self._tip_timer.stop()
+            self._tip_label.hide()
+
+    def _schedule_failure(self, pair, reason, anchor):
+        from PyQt6.QtCore import QTimer
+        from PyQt6.QtWidgets import QGraphicsOpacityEffect
+        from .motion import tween
+        key = (pair, reason, anchor)
+        if getattr(self, "_tip_key", None) == key:
+            return
+        self._hide_failure()
+        self._tip_key = key
+        if not hasattr(self, "_tip_timer"):
+            timer = self._tip_timer = QTimer(self)
+            timer.setSingleShot(True)
+            label = self._tip_label = QLabel(self, Qt.WindowType.ToolTip)
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            label.setMaximumWidth(360)
+            label.setStyleSheet("background:#29292e;color:#fff;padding:8px;border-radius:6px")
+            effect = QGraphicsOpacityEffect(label)
+            label.setGraphicsEffect(effect)
+            def show():
+                if not self._tip_key or not self.isVisible():
+                    return
+                item, message, point = self._tip_key
+                entry = self.delegate._failure_hits.get(item.raw.page_id)
+                if not entry or entry[0] != item:
+                    return
+                label.setText(str(message) + self._tr("\n点击单独重试", "\nClick to retry this page"))
+                label.adjustSize()
+                pos = self.viewport().mapToGlobal(point)
+                screen = self.screen()
+                if screen is None:
+                    return
+                area = screen.availableGeometry()
+                label.move(max(area.left(), min(area.right()-label.width(), pos.x()-label.width()//2)),
+                           max(area.top(), pos.y()-label.height()-5))
+                effect.setOpacity(0)
+                label.show()
+                tween(label, "tip", 0, 1, 150, effect.setOpacity)
+            timer.timeout.connect(show)
+            self.verticalScrollBar().valueChanged.connect(self._hide_failure)
+            self.horizontalScrollBar().valueChanged.connect(self._hide_failure)
+        self._tip_timer.start(1000)
+
+    def mousePressEvent(self, event) -> None:
+        self._hide_failure()  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.position().toPoint()
             idx = self.indexAt(pos)
@@ -391,7 +558,40 @@ class MatchTableView(QTableView):
                 return
         super().mousePressEvent(event)
 
+    def action_tooltip(self, pos):
+        idx = self.indexAt(pos)
+        if idx.isValid() and idx.column() == 4:
+            pair = idx.data(ROLE_PAIR)
+            if pair is None:
+                return None
+            actions = self.delegate.action_buttons(pair, self._tr)
+            for _, label, box in self.delegate.action_button_rects(self.visualRect(idx), actions):
+                if box.contains(pos):
+                    return label, box
+        return None
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            delta = event.angleDelta().y() or event.pixelDelta().y()
+            if delta:
+                self.zoomRequested.emit(round(delta / 10) or (1 if delta > 0 else -1))
+            event.accept()
+            return
+        from .motion import scroll
+        if not scroll(self, event):
+            super().wheelEvent(event)
+
+    zoomRequested = pyqtSignal(int)
+
     def _handle_cell_press(self, idx, pos: QPoint) -> bool:
+        if self.delegate.failure_at(idx, self.visualRect(idx), pos):
+            self.rowActionTriggered.emit(self._source_row(idx), "retry_one")
+            return True
+        if idx.data(ROLE_PAIR) is None:
+            return True
+        if idx.column() == 3 and idx.data(ROLE_PAIR).top is None:
+            self.rowActionTriggered.emit(self._source_row(idx), "pair")
+            return True
         sm = self.selectionModel()
         if idx.column() == 0 and MatchRowDelegate.hit_test_checkbox(self.visualRect(idx), pos):
             if sm is not None:
@@ -407,14 +607,14 @@ class MatchTableView(QTableView):
             )
             source_row = self._source_row(idx)
             if action is not None and source_row >= 0:
-                if sm is not None:
-                    sm.setCurrentIndex(idx, QItemSelectionModel.SelectionFlag.NoUpdate)
                 self.rowActionTriggered.emit(source_row, action)
-                return True
+            # Gaps between tools are not row-selection targets either.
+            return True
         return False
 
     def set_large_thumbs(self, large: bool) -> None:
         self.delegate.set_large_thumbs(large)
+        self.delegate.thumb_height = self.delegate.THUMB_LARGE if large else self.delegate.THUMB_STD
         row_h = MatchRowDelegate.ROW_LARGE if large else MatchRowDelegate.ROW_STD
         self.verticalHeader().setDefaultSectionSize(row_h)
         self.doItemsLayout()
@@ -423,6 +623,7 @@ class MatchTableView(QTableView):
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
         self.delegate.apply_palette(palette)
+        self._style_scroll_header()
         self.viewport().update()
 
     def retranslate(self, tr: Translator) -> None:
@@ -430,10 +631,79 @@ class MatchTableView(QTableView):
         self.viewport().update()
 
 
+class _DrawerGrip(QWidget):
+    def __init__(self, drawer):
+        super().__init__(drawer)
+        self.setCursor(Qt.CursorShape.SizeHorCursor)
+        self.setFixedWidth(9)
+        self.origin = None
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.origin = event.globalPosition().x(), self.parentWidget().width()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self.origin is not None:
+            x, width = self.origin
+            self.parentWidget().widthRequested.emit(round(width + x - event.globalPosition().x()))
+
+    def mouseReleaseEvent(self, event):
+        self.origin = None
+
+
+class _VisibilityButton(QPushButton):
+    def paintEvent(self, event):
+        from PyQt6.QtGui import QPainter, QPen, QColor, QPainterPath
+        from PyQt6.QtCore import QRectF
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        if self.underMouse() or self.hasFocus():
+            painter.setBrush(QColor(144, 144, 144, 45))
+            painter.drawRoundedRect(self.rect(), 6, 6)
+        painter.translate(self.width()/2, self.height()/2)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(self.parentWidget()._palette.text_main), 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        eye = QPainterPath()
+        eye.moveTo(-10, 0)
+        eye.cubicTo(-5, -9, 5, -9, 10, 0)
+        eye.cubicTo(5, 9, -5, 9, -10, 0)
+        painter.drawPath(eye)
+        painter.drawEllipse(QRectF(-3,-3,6,6))
+        if self.isChecked():
+            painter.drawLine(-9,-9,9,9)
+        painter.end()
+
+
+class _ConfirmCheck(QPushButton):
+    def paintEvent(self, event):
+        from PyQt6.QtGui import QPainter, QPen, QColor
+        from PyQt6.QtCore import QPointF
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = QColor(self.parentWidget()._palette.text_main)
+        painter.setPen(QPen(color, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.translate(self.width()/2, self.height()/2 + int(self.isDown()))
+        if self.underMouse() or self.hasFocus():
+            painter.scale(1.12, 1.12)
+        painter.drawLine(QPointF(-8, 0), QPointF(-3, 5))
+        painter.drawLine(QPointF(-3, 5), QPointF(8, -6))
+        painter.end()
+
+
+class _CandidateList(QListView):
+    def scrollContentsBy(self, dx, dy):
+        from .motion import scroll_regions
+        scroll_regions(self, dx, dy)
+        super().scrollContentsBy(dx, dy)
+
+
 class CandidateDrawer(QFrame):
     """320px inline manual pairing drawer with occupied-target conflict resolution."""
 
     conflictResolved = pyqtSignal(object, str)
+    widthRequested = pyqtSignal(int)
     replaceRequested = pyqtSignal(object, str)
     closed = pyqtSignal()
 
@@ -455,8 +725,8 @@ class CandidateDrawer(QFrame):
         self.setFixedWidth(320)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(8)
         root.addLayout(self._build_header())
 
         self._subtitle = QLabel(self)
@@ -468,7 +738,12 @@ class CandidateDrawer(QFrame):
         self._build_conflict_banner()
         root.addWidget(self._conflict_banner)
 
-        self.listing = QListView(self)
+        self.listing = _CandidateList(self)
+        self.listing.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.listing.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.listing.setMouseTracking(True)
+        from .motion import ScrollFade
+        self._candidate_scroll_fade = ScrollFade(self.listing)
         self._card_delegate = CandidateCardDelegate(self._palette, self.listing)
         self.listing.setItemDelegate(self._card_delegate)
         self.listing.setSpacing(4)
@@ -478,13 +753,24 @@ class CandidateDrawer(QFrame):
         self.listing.doubleClicked.connect(self._on_confirm_clicked)
         root.addWidget(self.listing, 1)
 
-        self._replace_btn = QPushButton(self._tr("换配并锁定", "Replace and pin"), self)
-        self._replace_btn.setProperty("variant", "primary")
+        self._replace_btn = _ConfirmCheck(self)
+        self._replace_btn.setAccessibleName(self._tr("确定", "Confirm"))
+        self._replace_btn.setToolTip(self._tr("确定", "Confirm"))
         self._replace_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._replace_btn.clicked.connect(self._on_confirm_clicked)
-        root.addWidget(self._replace_btn)
+        self._replace_btn.setFixedSize(34, 34)
+        self._replace_btn.setStyleSheet("background: transparent; border: none; padding: 0;")
+        root.addWidget(self._replace_btn, 0, Qt.AlignmentFlag.AlignRight)
+        self.grip = _DrawerGrip(self)
+        self.listing.setResizeMode(QListView.ResizeMode.Adjust)
 
         self.apply_palette(self._palette)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "grip"):
+            self.grip.setGeometry(0, 0, 9, self.height())
+            self._refresh_subtitle()
 
     def _build_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
@@ -500,8 +786,21 @@ class CandidateDrawer(QFrame):
         self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._close_btn.clicked.connect(self._on_close_clicked)
         header.addWidget(self._title, 1)
+        self.visibility_btn = _VisibilityButton(self)
+        self.visibility_btn.setFixedSize(30, 30)
+        self.visibility_btn.setCheckable(True)
+        self.visibility_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.visibility_btn.toggled.connect(self._visibility_hint)
+        self._visibility_hint()
+        header.addWidget(self.visibility_btn)
         header.addWidget(self._close_btn)
         return header
+
+    def _visibility_hint(self):
+        hint = (self._tr("显示已占用顶图", "Show occupied images") if self.visibility_btn.isChecked()
+                else self._tr("隐藏已占用顶图", "Hide occupied images"))
+        self.visibility_btn.setToolTip(hint)
+        self.visibility_btn.setAccessibleName(hint)
 
     def _build_conflict_banner(self) -> None:
         self._conflict_banner = QFrame(self)
@@ -517,12 +816,13 @@ class CandidateDrawer(QFrame):
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 0, 0, 0)
         btn_row.setSpacing(6)
-        self._reuse_btn = self._make_conflict_btn(self._tr("同时配对", "Reuse"), "reuse", primary=True)
+        self._reuse_btn = self._make_conflict_btn(self._tr("复用", "Reuse"), "reuse")
         self._swap_btn = self._make_conflict_btn(self._tr("交换", "Swap"), "swap")
         self._transfer_btn = self._make_conflict_btn(self._tr("转移", "Transfer"), "transfer")
         self._cancel_conflict_btn = self._make_conflict_btn(self._tr("取消", "Cancel"), "cancel")
         for btn in (self._reuse_btn, self._swap_btn, self._transfer_btn, self._cancel_conflict_btn):
-            btn_row.addWidget(btn)
+            btn.setFixedHeight(28)
+            btn_row.addWidget(btn, 1)
         box.addLayout(btn_row)
         self._conflict_banner.hide()
 
@@ -574,7 +874,7 @@ class CandidateDrawer(QFrame):
             f"底图 #{self._row_idx + 1} · {self._raw_name}",
             f"Base #{self._row_idx + 1} · {self._raw_name}",
         )
-        elided = self._subtitle.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, 286)
+        elided = self._subtitle.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, max(1, self.width() - 34))
         self._subtitle.setText(elided)
         self._subtitle.setToolTip(text)
         self._subtitle.show()
@@ -583,8 +883,8 @@ class CandidateDrawer(QFrame):
         tags = "、".join(f"#{o + 1}" for o in self._conflict_occupants) if self._conflict_occupants else "#?"
         self._conflict_label.setText(
             self._tr(
-                f"已配给 {tags}，可选择复用、交换或转移",
-                f"Assigned to {tags}: reuse, swap, or transfer",
+                f"已配给 {tags}",
+                f"Assigned to {tags}",
             )
         )
         self._swap_btn.setVisible(len(self._conflict_occupants) == 1)
@@ -596,37 +896,68 @@ class CandidateDrawer(QFrame):
         self._refresh_subtitle()
 
     def show_conflict(self, target_id, occupants) -> None:
+        was_visible = self._conflict_banner.isVisible()
         self._conflict_target = target_id
         self._conflict_occupants = list(occupants or ())
         self._refresh_conflict_text()
-        self._conflict_banner.show()
+        if was_visible:
+            return
+        banner = self._conflict_banner
+        effect = QGraphicsOpacityEffect(banner)
+        effect.setOpacity(0.0)
+        banner.setGraphicsEffect(effect)
+        banner.show()
+        from .motion import tween
+        tween(
+            banner,
+            "fade",
+            0.0,
+            1.0,
+            120,
+            effect.setOpacity,
+            lambda: banner.setGraphicsEffect(None),
+        )
 
     def clear_conflict(self) -> None:
         self._conflict_target = None
         self._conflict_occupants = []
+        anim = getattr(self._conflict_banner, "_transition_fade", None)
+        if anim is not None:
+            anim.stop()
+            anim.deleteLater()
+            self._conflict_banner._transition_fade = None
+        self._conflict_banner.setGraphicsEffect(None)
         self._conflict_banner.hide()
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
         self.setStyleSheet(
             f"CandidateDrawer#panel {{ background-color: {palette.bg_panel}; "
-            f"border: 1px solid {palette.border}; border-radius: 14px; }}"
+            f"border: 1px solid {palette.border}; border-radius: 10px; }}"
         )
         self._title.setStyleSheet(f"color: {palette.text_main}; background: transparent;")
         self._subtitle.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
         self._conflict_banner.setStyleSheet(
-            f"QFrame#conflictBanner {{ background-color: {palette.heat_mid_bg}; "
-            f"border: 1px solid {palette.heat_mid_text}; border-radius: 8px; }}"
+            f"QFrame#conflictBanner {{ background: {palette.bg_chrome}; border: none; border-radius: 8px; }}"
+            f"QFrame#conflictBanner QPushButton {{ background: {palette.bg_input}; color: {palette.text_main}; "
+            "border: none; border-radius: 6px; padding: 0 2px; font-size: 12px; }"
+            f"QFrame#conflictBanner QPushButton:hover {{ background: {palette.selected_bg}; color: {palette.accent_text_fg}; }}"
+            f"QFrame#conflictBanner QPushButton:pressed {{ background: {palette.primary}; color: {palette.accent_text}; }}"
         )
-        self._conflict_label.setStyleSheet(f"color: {palette.heat_mid_text}; background: transparent;")
+        self._conflict_label.setStyleSheet(f"color: {palette.text_muted}; background: transparent; font-size: 12px;")
+        self._cancel_conflict_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {palette.text_muted}; }}"
+            f"QPushButton:hover {{ background: {palette.bg_hover}; color: {palette.text_main}; }}"
+        )
         self._card_delegate.apply_palette(palette)
         self.listing.viewport().update()
 
     def retranslate(self, tr: Translator) -> None:
         self._tr = tr
         self._title.setText(tr("手动配对", "Manual Pairing"))
-        self._replace_btn.setText(tr("换配并锁定", "Replace and pin"))
-        self._reuse_btn.setText(tr("同时配对", "Reuse"))
+        self._replace_btn.setAccessibleName(tr("确定", "Confirm"))
+        self._replace_btn.setToolTip(tr("确定", "Confirm"))
+        self._reuse_btn.setText(tr("复用", "Reuse"))
         self._swap_btn.setText(tr("交换", "Swap"))
         self._transfer_btn.setText(tr("转移", "Transfer"))
         self._cancel_conflict_btn.setText(tr("取消", "Cancel"))
@@ -659,9 +990,12 @@ class RemakeView(QWidget):
         self._large_thumbs = False
         self._selection_count = 0
         self._stats = (0, 0, 0, 0)
+        self._batch_count = None
+        self._score_wait = False
+        self._selection_kept = 0
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
+        root.setContentsMargins(16, 12, 16, 12)
         root.setSpacing(12)
 
         self._build_compat_combos()
@@ -685,49 +1019,98 @@ class RemakeView(QWidget):
 
         self._page_title = QLabel(self._tr("重嵌", "Remake"), header)
         self._page_title.setObjectName("pageTitle")
-        self.threshold_stepper = StepperControl(
-            self._palette,
-            float_mode=True,
-            prefix=self._tr("匹配阈值", "Threshold"),
-            parent=header,
-        )
-        self.threshold_stepper.setRange(0.10, 0.99)
-        self.threshold_stepper.setSingleStep(0.05)
-        self.threshold_stepper.setDecimals(2)
-        self.threshold_stepper.setValue(0.75)
-        self.threshold_stepper.valueChanged.connect(self._on_threshold_changed)
-        header.add_left(self._page_title)
-        header.add_left(self.threshold_stepper)
+        self._page_title.hide()
 
         self.strategy = _MatchSelector(header)
         for key, labels in _STRATEGY_OPTIONS:
             self.strategy.addItem(self._tr(*labels), key)
-        self.match_btn = self.strategy.start
+        self.match_btn = QPushButton(self._tr("匹配", "Match"), header)
+        self.match_btn.setObjectName("matchActionBtn")
+        self.match_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.match_btn.setFixedHeight(32)
         self.match_btn.clicked.connect(lambda: self.matchRequested.emit(self.strategy.currentData()))
-        self.rename_btn = QPushButton(self._tr("重命名", "Rename"), header)
-        self.rename_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        match_group = QWidget(header)
+        match_group.setFixedHeight(32)
+        match_row = QHBoxLayout(match_group)
+        match_row.setContentsMargins(0, 0, 0, 0)
+        match_row.setSpacing(0)
+        match_row.addWidget(self.strategy)
+        match_row.addWidget(self.match_btn)
+
+        self.threshold_stepper = StepperControl(
+            self._palette,
+            float_mode=True,
+            prefix=self._tr("阈值", "Threshold"),
+            parent=header,
+        )
+        self.threshold_stepper.setRange(0., 1.)
+        self.threshold_stepper.setFixedHeight(32)
+        self.threshold_stepper.layout().setContentsMargins(8, 0, 8, 0)
+        self.threshold_stepper.layout().setSpacing(5)
+        self.threshold_stepper.setSingleStep(0.05)
+        self.threshold_stepper.setDecimals(2)
+        self.threshold_stepper.setValue(0.75)
+        self.threshold_stepper._spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.threshold_stepper._spin.setFixedWidth(48)
+        self.threshold_stepper.valueChanged.connect(self._on_threshold_changed)
+        step = self.threshold_stepper
+        step._inc_btn.hide()
+        step._dec_btn.hide()
+        step.setCursor(Qt.CursorShape.PointingHandCursor)
+        step._spin.setReadOnly(True)
+        step._spin.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._threshold_field = step._spin.lineEdit()
+        self._threshold_field.setReadOnly(True)
+        self._threshold_field.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._threshold_field.setCursor(Qt.CursorShape.PointingHandCursor)
+        step.installEventFilter(self)
+        step._prefix.installEventFilter(self)
+        self._threshold_field.installEventFilter(self)
+
+        for control in (match_group, self.threshold_stepper):
+            header.add_left(control)
+
+        self.rename_btn = ToolbarButton(header)
+        self.rename_btn.setFixedSize(32, 32)
         self.rename_btn.clicked.connect(self.renameRequested.emit)
-        group = QWidget(header)
+        group = self._batch_actions = QFrame(header)
+        group.setObjectName("batchActions")
         row = QHBoxLayout(group)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
-        self.batch_btn = TransportButton("play", self._palette, group)
-        self.stop_btn = TransportButton("stop", self._palette, group)
+        row.setSpacing(0)
+        self.batch_btn = TransportButton("play", self._palette, group, primary=True,
+                                         label=self._tr("开始重嵌", "Start"), grouped=True)
+        self._batch_divider = QFrame(group)
+        self._batch_divider.setFixedSize(1, 14)
+        self.stop_btn = TransportButton("stop", self._palette, group, grouped=True)
         row.addWidget(self.batch_btn)
+        row.addWidget(self._batch_divider, 0, Qt.AlignmentFlag.AlignVCenter)
         row.addWidget(self.stop_btn)
+        self._batch_divider.hide()
         self.stop_btn.hide()
+        self.strategy.setFixedHeight(32)
         self._task_state = (None, False, False)
         self._action_hints()
-        for control in (self.strategy, self.rename_btn, group):
+        for control in (self.rename_btn, group):
             header.add_right(control)
         return header
 
     def _action_hints(self):
-        name, paused, _ = self._task_state
-        action = self._tr("开始重嵌", "Start remake")
+        name, paused, stopping = self._task_state
+        action = self._tr("重嵌所有匹配度达到阈值的配对", "Remake all pairs at or above threshold")
+        btn_label = self._tr("开始重嵌", "Start")
+        if self._score_wait:
+            action = self._tr("等待匹配度，点击取消", "Waiting for scores, click to cancel")
+            btn_label = self._tr("等待中", "Waiting")
         if name in ("export", "preflight"):
             action = self._tr("继续", "Resume") if paused else self._tr("暂停", "Pause")
-        for button, hint in ((self.batch_btn, action), (self.stop_btn, self._tr("停止", "Stop")),
+            btn_label = ""
+        self.batch_btn.set_label(btn_label)
+        stop_hint = self._tr("停止", "Stop")
+        if stopping:
+            action = stop_hint = self._tr("正在停止…", "Stopping…")
+        for button, hint in ((self.batch_btn, action), (self.stop_btn, stop_hint),
                              (self.rename_btn, self._tr("按底图文件名重命名顶图", "Rename top files to match base files"))):
             button.setToolTip(hint)
             button.setAccessibleName(hint)
@@ -744,21 +1127,30 @@ class RemakeView(QWidget):
             self._content_stack.setCurrentWidget(self.match_progress)
         elif name != 'match' and self._task_state[0] == 'match':
             self._content_stack.setCurrentIndex(1 if self._stats[0] else 0)
+            self._early_spinner.hide()
+        if name is not None:
+            self.candidate.hide()
         self._task_state = state
+        self._refresh_tools()
+        self._refresh_stats_text()
+        self._sub_toolbar.relayout()
         active = name in ("export", "preflight")
         self.strategy.setEnabled(name is None)
+        self.match_btn.setEnabled(name is None)
         self.rename_btn.setEnabled(name is None)
-        self.stop_btn.setVisible(active)
+        self._batch_divider.setVisible(active)
+        self.stop_btn.reveal(active)
         self.stop_btn.setEnabled(active and not stopping)
         self.batch_btn.set_kind("pause" if active and not paused else "play")
         self.batch_btn.setEnabled(name is None or (name == "export" and not stopping))
         self._action_hints()
+        self._batch_actions.layout().invalidate()
         self._header.relayout()
 
     def _build_workspace(self) -> QHBoxLayout:
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(16)
+        body.setSpacing(12)
 
         self._main_panel = QFrame(self)
         self._main_panel.setObjectName("panel")
@@ -771,20 +1163,75 @@ class RemakeView(QWidget):
         self._content_stack.addWidget(self._build_table_page())
         self.match_progress = MatchProgress(self._tr, self._palette, self._content_stack)
         self._content_stack.addWidget(self.match_progress)
+        self._early_page = QWidget(self._content_stack)
+        early_layout = QVBoxLayout(self._early_page)
+        early_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        early_layout.setSpacing(10)
+        self._early_spinner = LoadingSpinner(self._palette, parent=self._early_page)
+        self._early_spinner.hide()
+        early_layout.addWidget(self._early_spinner, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._early_title = QLabel(self._early_page)
+        self._early_title.setObjectName("muted")
+        self._early_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        early_layout.addWidget(self._early_title)
+        self._content_stack.addWidget(self._early_page)
         panel_layout.addWidget(self._content_stack, 1)
 
         self.candidate = CandidateDrawer(self._tr, self._palette, self)
+        self._drawer_width = 320
+        self.candidate.widthRequested.connect(self._resize_candidate)
         self.candidate.hide()
         self.candidate.replaceRequested.connect(self.candidateReplaceRequested.emit)
         self.candidate.conflictResolved.connect(self._on_conflict_resolved)
 
+        # The table consumes the available width up to its density limit.
+        # Equal spacers centre the table and open drawer as a single unit.
+        body.addStretch(0)
         body.addWidget(self._main_panel, 1)
         body.addWidget(self.candidate)
+        body.addStretch(0)
+        self._fit_match_panel()
         self.candidate.installEventFilter(self)
+        from .motion import ButtonFeedback
+        self._feedback = [ButtonFeedback(button) for button in (
+            self.sort_dir_btn, self.thumb_size_btn,
+            self.rename_btn, self.candidate._replace_btn, self.candidate.visibility_btn
+        ) if button.graphicsEffect() is None and hasattr(button, "pressed")]
         return body
 
     def eventFilter(self, obj, event):
+        if obj in (
+            getattr(self, "_threshold_field", None),
+            getattr(self, "threshold_stepper", None),
+            getattr(getattr(self, "threshold_stepper", None), "_prefix", None),
+        ) and event.type() == QEvent.Type.MouseButtonPress:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._show_threshold_slider()
+                return True
+        if obj is getattr(self, "find", None):
+            if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.FocusIn):
+                self._expand_find(True)
+            elif event.type() == QEvent.Type.FocusOut and not self.find.text():
+                self._expand_find(False)
+        if obj is getattr(self, "_threshold_popup", None) and event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
+            from time import monotonic
+            self._threshold_popup_open = event.type() == QEvent.Type.Show
+            if not self._threshold_popup_open:
+                self._threshold_popup_closed_at = monotonic()
+            self._style_threshold_stepper()
+        if obj is getattr(self, "_size_popup", None) and event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
+            from time import monotonic
+            self._size_popup_open = event.type() == QEvent.Type.Show
+            if not self._size_popup_open:
+                self._size_popup_closed_at = monotonic()
+            self._refresh_tools()
         if obj is self.candidate and event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
+            if event.type() == QEvent.Type.Hide and self.candidate.isHidden():
+                self.table.delegate.pairing_row = -1
+                self.table.viewport().update()
+                choices = self.candidate.listing.model()
+                if hasattr(choices, "cancel_scores"):
+                    choices.cancel_scores()
             self._layout_drawer()
         return super().eventFilter(obj, event)
 
@@ -792,10 +1239,70 @@ class RemakeView(QWidget):
         super().resizeEvent(event)
         self._layout_drawer()
 
+    def _fit_match_panel(self):
+        height = getattr(self.table.delegate, "thumb_height", 280 if self._large_thumbs else 160)
+        width = round(960 + (height - 160) * (3 if height < 160 else 7 / 3))
+        self._main_panel.setMaximumWidth(max(width, self._main_panel.minimumSizeHint().width()))
+
+    def _style_threshold_stepper(self):
+        p = self._palette
+        active = getattr(self, "_threshold_popup_open", False)
+        border = p.accent if active else p.border
+        self.threshold_stepper.setStyleSheet(
+            f"QFrame#stepperControl {{ background-color: {p.bg_card}; border: 1px solid {border}; border-radius: 8px; }}"
+            f"QFrame#stepperControl:hover {{ background-color: {p.bg_hover}; }}"
+        )
+        self.threshold_stepper._prefix.setStyleSheet(f"color: {p.text_muted}; background: transparent;")
+        self.threshold_stepper._spin.setStyleSheet(
+            f"background: transparent; border: none; padding: 0px; "
+            f"color: {p.text_main}; font-family: 'Consolas', 'Menlo', monospace;"
+        )
+
+    def _show_threshold_slider(self):
+        from time import monotonic
+        from PyQt6.QtCore import QPoint
+        from PyQt6.QtWidgets import QSlider
+        if monotonic() - getattr(self, "_threshold_popup_closed_at", 0.0) < 0.22:
+            return
+        spin = self.threshold_stepper._spin
+        popup = self._threshold_popup = QFrame(self, Qt.WindowType.Popup)
+        popup.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        popup.setObjectName("thresholdPopup")
+        popup.installEventFilter(self)
+        layout = QHBoxLayout(popup)
+        layout.setContentsMargins(14, 10, 14, 10)
+        slider = QSlider(Qt.Orientation.Horizontal, popup)
+        slider.setFixedWidth(210)
+        slider.setRange(round(spin.minimum()*100), round(spin.maximum()*100))
+        slider.setValue(round(spin.value()*100))
+        layout.addWidget(slider)
+        slider.valueChanged.connect(lambda n: spin.setValue(n / 100))
+        p = self._palette
+        popup.setStyleSheet(
+            f"QFrame#thresholdPopup {{ background:{p.bg_panel}; border:1px solid {p.border}; }}"
+            f"QSlider::groove:horizontal {{ height:4px; background:{p.checkbox_border}; border-radius:2px; }}"
+            f"QSlider::sub-page:horizontal {{ background:{p.accent}; border-radius:2px; }}"
+            f"QSlider::handle:horizontal {{ width:14px; margin:-5px 0; border-radius:7px; background:{p.accent}; }}"
+        )
+        self._place_slider(popup, self.threshold_stepper)
+        slider.setFocus()
+
+    def _resize_candidate(self, width):
+        self._drawer_width = max(320, min(width, self.width() - 530))
+        self._layout_drawer()
+
     def _layout_drawer(self):
         compact = self.width() < 850 and not self.candidate.isHidden()
         self._main_panel.setVisible(not compact)
-        self.candidate.setFixedWidth(max(320, self.width() - 32) if compact else 320)
+        self.candidate.grip.setVisible(not compact)
+        self.candidate.setFixedWidth(max(320, self.width() - 32) if compact else
+                                     max(320, min(self._drawer_width, self.width() - 530)))
+
+    def show_pairing_preview(self, rows):
+        self._early_title.setText(self._tr(f"已初步匹配 {len(rows)} 页，正在校验文件…",
+                                           f"Matched {len(rows)} pages, verifying files…"))
+        self._early_spinner.show()
+        self._content_stack.setCurrentWidget(self._early_page)
 
     def _empty_hint(self) -> str:
         return self._tr(
@@ -826,17 +1333,17 @@ class RemakeView(QWidget):
             self.sort_combo.addItem(self._tr(cn, en), mode)
         self.sort_combo.currentIndexChanged.connect(self._apply_sort)
 
-        self.sort_dir_btn = QPushButton(self._tr("正序 ↑", "Asc ↑"), self._sub_toolbar)
-        self.sort_dir_btn.setProperty("variant", "compact")
-        self.sort_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sort_dir_btn = ToolbarButton(self._sub_toolbar)
         self.sort_dir_btn.clicked.connect(self._toggle_sort_dir)
-
-        self.thumb_size_btn = QPushButton(self._tr("标准图", "Standard"), self._sub_toolbar)
-        self.thumb_size_btn.setProperty("variant", "compact")
-        self.thumb_size_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.thumb_size_btn.clicked.connect(lambda: self.set_large_thumbs(not self._large_thumbs))
+        self.thumb_size_btn = ToolbarButton(self._sub_toolbar)
+        self.thumb_size_btn.clicked.connect(self._show_thumb_slider)
 
         self.bulk_bar = self._build_bulk_bar()
+        def divider():
+            line = QLabel(" ", self._sub_toolbar)
+            line.setFixedSize(1, 18)
+            line.setStyleSheet("background:rgba(150,150,150,95); border:none;")
+            return line
         self.stats_label = QLabel(self._sub_toolbar)
         self.stats_label.setObjectName("subtle")
         self.stats_label.setMinimumWidth(0)
@@ -845,15 +1352,43 @@ class RemakeView(QWidget):
         self.find = QLineEdit(self._sub_toolbar)
         self.find.setMaximumWidth(170)
         self.find.setClearButtonEnabled(True)
-        self.find.setPlaceholderText(self._tr("筛选文件名或状态...", "Filter filename or state..."))
+        self.search_action = self.find.addAction(self._search_icon(), QLineEdit.ActionPosition.LeadingPosition)
+        self.find.setAccessibleName(self._tr("搜索文件名或状态", "Search filename or state"))
         self.find.textChanged.connect(self._apply_filter_text)
 
         for widget in (self.sort_combo, self.sort_dir_btn, self.thumb_size_btn, self.bulk_bar):
+            if widget is self.bulk_bar:
+                self._sub_toolbar.add_widget(divider())
             self._sub_toolbar.add_widget(widget)
-        self._sub_toolbar.add_widget(self.stats_label, stretch=True)
+        self._sub_toolbar.add_widget(divider())
+        self.stats_label.hide()
+        self._count_buttons = {}
+        for mode in ("matched", "unmatched", "selected"):
+            btn = QPushButton(self._sub_toolbar)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setCheckable(True)
+            btn.setStyleSheet("QPushButton {background: transparent; border:none; padding:4px;}"
+                              "QPushButton:hover, QPushButton:checked {background:rgba(120,163,225,55);}")
+            btn.clicked.connect(lambda checked, key=mode: self._filter_count(key if checked else None))
+            self._count_buttons[mode] = btn
+            self._sub_toolbar.add_widget(btn)
+        self._sub_toolbar.add_widget(QLabel(self._sub_toolbar), stretch=True)
+        from PyQt6.QtCore import QVariantAnimation, QEasingCurve
+        self._find_anim = QVariantAnimation(self)
+        self._find_anim.setDuration(160)
+        self._find_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._find_anim.valueChanged.connect(self._find_width)
+        self.find.setMinimumWidth(0)
+        self.find.setMaximumWidth(36)
+        self.find.installEventFilter(self)
+        self.find.textChanged.connect(lambda value: self._expand_find(bool(value) or self.find.hasFocus()))
+        self._bulk_badge = QLabel(self._sub_toolbar)
+        self._bulk_badge.setMinimumHeight(30)
+        self._sub_toolbar.add_widget(self._bulk_badge)
         self._sub_toolbar.add_widget(self.find, tail=True)
 
         self.table = MatchTableView(self._tr, self._palette, page)
+        self.table.zoomRequested.connect(self._wheel_zoom)
         self.table.rowActionTriggered.connect(self.rowActionRequested.emit)
         self.table.selectionCountChanged.connect(self.set_selection_count)
 
@@ -861,36 +1396,127 @@ class RemakeView(QWidget):
         layout.addWidget(self.table, 1)
         return page
 
+    def _search_icon(self):
+        from PyQt6.QtGui import QIcon, QPainter, QPixmap
+
+        pixmap = QPixmap(48, 48)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        tool_svg("search", self._palette).render(painter)
+        painter.end()
+        return QIcon(pixmap)
+
+    def _find_width(self, width):
+        self.find.setMaximumWidth(int(width))
+        self._sub_toolbar.relayout()
+
+    def _expand_find(self, opened):
+        target = 170 if opened else 36
+        if self._find_anim.endValue() == target:
+            return
+        self._find_anim.stop()
+        self._find_anim.setStartValue(self.find.maximumWidth())
+        self._find_anim.setEndValue(target)
+        self._find_anim.start()
+
+    def reset_filter(self):
+        self.candidate.hide()
+        self.find.clear()
+        self._filter_count(None)
+
+    def _filter_count(self, mode):
+        self.candidate.hide()
+        proxy = self.table.model()
+        if proxy is None:
+            return
+        pages = []
+        if mode == "selected":
+            pages = [pair.raw.page_id for idx in self.table.selectionModel().selectedRows()
+                     if (pair := idx.data(ROLE_PAIR)) is not None]
+        if mode == "selected" and not pages:
+            mode = None
+        for key, btn in self._count_buttons.items():
+            btn.setChecked(key == mode)
+        proxy.filter_counts(mode, pages)
+
+    def _update_counts(self):
+        if not hasattr(self, "_count_buttons"):
+            return
+        for name in ("_bulk_badge", "selection_label", "selected_label"):
+            badge = getattr(self, name, None)
+            if isinstance(badge, QLabel):
+                badge.hide()
+        total, matched = self._stats[:2]
+        for key, title, n in (
+            ("matched", self._tr("已配对", "Paired"), matched),
+            ("unmatched", self._tr("未配对", "Unpaired"), total - matched),
+            ("selected", self._tr("已选", "Selected"), self._selection_count),
+        ):
+            self._count_buttons[key].setText(f"{title} {n}")
+        self._sub_toolbar.relayout()
+
     def _build_bulk_bar(self) -> QWidget:
         bar = QWidget(self._sub_toolbar)
         row = QHBoxLayout(bar)
         row.setContentsMargins(4, 0, 4, 0)
         row.setSpacing(4)
 
-        self._bulk_badge = StatusPill("", "accent", self._palette, bar)
-        row.addWidget(self._bulk_badge)
-
-        specs = (
-            ("lock", ("锁定", "Lock"), False),
-            ("unlock", ("解锁", "Unlock"), False),
-            ("unpair", ("解除配对", "Unpair"), False),
-            ("export", ("重嵌选中", "Remake selected"), True),
-            ("exclude", ("排除", "Exclude"), False),
-            ("clear", ("清空", "Clear"), False),
-        )
-        self._bulk_buttons: list[tuple[str, tuple[str, str], QPushButton]] = []
-        for action, labels, primary in specs:
-            btn = QPushButton(self._tr(*labels), bar)
-            btn.setProperty("variant", "primary" if primary else "compact")
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._bulk_buttons = {}
+        for action in ("lock", "unpair", "trash", "clear", "selected"):
+            btn = ToolbarButton(bar)
             btn.clicked.connect(lambda _checked=False, a=action: self._on_bulk_clicked(a))
             row.addWidget(btn)
-            self._bulk_buttons.append((action, labels, btn))
-        bar.hide()
+            self._bulk_buttons[action] = btn
         return bar
+
+    def _refresh_tools(self):
+        tr, p = self._tr, self._palette
+        self.rename_btn.configure(
+            "rename",
+            tr("按底图文件名重命名顶图", "Rename top files to match base files"),
+            p,
+        )
+        self.sort_dir_btn.configure(
+            "chevron-down" if self._sort_desc else "chevron-up",
+            tr("倒序，切换为正序", "Descending, switch to ascending") if self._sort_desc
+            else tr("正序，切换为倒序", "Ascending, switch to descending"), p,
+        )
+        self.thumb_size_btn.configure(
+            "maximize-2",
+            tr("恢复标准图", "Standard thumbnails") if self._large_thumbs
+            else tr("放大缩略图", "Enlarge thumbnails"), p, getattr(self, "_size_popup_open", False),
+        )
+        sm = self.table.selectionModel()
+        pairs = [idx.data(ROLE_PAIR) for idx in sm.selectedRows()] if sm else []
+        self._selection_kept = sum(pair.top is not None and not pair.decision.excluded for pair in pairs)
+        locked = bool(pairs) and all(pair.decision.locked for pair in pairs)
+        self._lock_action = "unlock" if locked else "lock"
+        buttons = self._bulk_buttons
+        buttons["lock"].configure("lock", tr("解锁", "Unlock") if locked else tr("锁定", "Lock"),
+                                  p, neutral=True)
+        buttons["selected"].configure("play", tr("重嵌选中，不限匹配度", "Remake selected regardless of score"), p)
+        buttons["unpair"].configure("link-off", tr("解除配对", "Unpair"), p)
+        buttons["trash"].configure("trash", tr(
+            "移出匹配，重启前忽略所选底图，不删除文件",
+            "Ignore selected base pages until restart. Files are kept.",
+        ), p)
+        buttons["clear"].configure("list-x", tr("清空选择", "Clear selection"), p)
+        for action, btn in buttons.items():
+            available = self._selection_kept if action == "selected" else len(pairs)
+            btn.setEnabled(bool(available) and (action == "clear" or self._task_state[0] is None))
+
+    def _sync_threshold_width(self) -> None:
+        decimals = self.threshold_stepper._spin.decimals()
+        self.threshold_stepper._spin.setFixedWidth(64 if decimals > 2 else 48)
 
     def _on_threshold_changed(self, value: object) -> None:
         val = float(value)
+        from PyQt6.QtCore import QSignalBlocker
+        with QSignalBlocker(self.threshold_stepper):
+            self.threshold_stepper.setDecimals(2 if round(val, 2) == val else 4)
+        self._sync_threshold_width()
+        self._header.relayout()
+        self.candidate.listing.viewport().update()
         self.table.delegate.threshold = val
         self.table.viewport().update()
         self.thresholdChanged.emit(val)
@@ -901,14 +1527,15 @@ class RemakeView(QWidget):
 
     def _on_bulk_clicked(self, action: str) -> None:
         if action == "clear":
+            if getattr(self.table.model(), "count_mode", None) == "selected":
+                self._filter_count(None)
             self.table.clearSelection()
-        self.bulkActionRequested.emit(action)
+        else:
+            self.bulkActionRequested.emit(self._lock_action if action == "lock" else action)
 
     def _toggle_sort_dir(self) -> None:
         self._sort_desc = not self._sort_desc
-        self.sort_dir_btn.setText(
-            self._tr("倒序 ↓", "Desc ↓") if self._sort_desc else self._tr("正序 ↑", "Asc ↑")
-        )
+        self._refresh_tools()
         self._apply_sort()
 
     def _apply_sort(self) -> None:
@@ -918,22 +1545,42 @@ class RemakeView(QWidget):
             model.set_sort_mode(mode, self._sort_desc)
 
     def _apply_filter_text(self, text: str) -> None:
+        self.candidate.hide()
         model = self.table.model()
         if isinstance(model, QSortFilterProxyModel):
             model.setFilterFixedString(text)
 
-    def _refresh_stats_text(self) -> None:
-        total, matched, kept, rejected = self._stats
-        self.stats_label.setText(
-            self._tr(
-                f"已配对 {matched}/{total} · 将处理 {kept} · 已排除 {rejected}",
-                f"Paired {matched}/{total} · Process {kept} · Excluded {rejected}",
-            )
-        )
+    def set_score_wait(self, waiting):
+        self._score_wait = waiting
+        self.batch_btn.set_kind("stop" if waiting else "play")
+        self._action_hints()
+        self._header.relayout()
+        self._refresh_stats_text()
+        self._sub_toolbar.relayout()
 
-        self.stats_label.setToolTip(self.stats_label.text())
+    def set_batch_count(self, count):
+        self._batch_count = count
+
+    def _refresh_stats_text(self) -> None:
+        self._update_counts()
+        total, matched, _, _ = self._stats
+        scope = self._tr(f"已选配对 {self._selection_kept}", f"Selected pairs {self._selection_kept}")
+        if not self._selection_count:
+            scope = self._tr(f"未配对 {total - matched}", f"Unpaired {total - matched}")
+        if self._score_wait:
+            scope = self._tr("等待匹配度…", "Waiting for scores…")
+        elif self._task_state[0] in ("preflight", "export") and self._batch_count is not None:
+            n = self._batch_count
+            if n < total:
+                scope = self._tr(f"部分重嵌 {n}/{total}", f"Partial remake {n}/{total}")
+            else:
+                scope = self._tr(f"全部重嵌 {total}", f"Remake all {total}")
+        text = self._tr(f"已配对 {matched}/{total}", f"Paired {matched}/{total}") + " · " + scope
+        self.stats_label.setText(text)
+        self.stats_label.setToolTip(text)
 
     def _refresh_bulk_badge(self) -> None:
+        self._bulk_badge.hide()
         self._bulk_badge.setText(
             self._tr(f"已选 {self._selection_count}", f"{self._selection_count} selected")
         )
@@ -954,41 +1601,164 @@ class RemakeView(QWidget):
         self._refresh_stats_text()
         self._sub_toolbar.relayout()
 
+    def _reset_empty_selection_filter(self):
+        if not self._selection_count and getattr(self.table.model(), "count_mode", None) == "selected":
+            self._filter_count(None)
+
     def set_selection_count(self, count: int) -> None:
         self._selection_count = max(0, int(count))
+        if getattr(self.table.model(), "count_mode", None) == "selected" and not count:
+            from PyQt6.QtCore import QTimer
+            QTimer.singleShot(0, self._reset_empty_selection_filter)
+        self._update_counts()
         self._refresh_bulk_badge()
-        self.bulk_bar.setVisible(self._selection_count > 1)
+        self._refresh_tools()
+        self._refresh_stats_text()
+        self._action_hints()
         self._sub_toolbar.relayout()
+
+    def _show_thumb_slider(self):
+        from time import monotonic
+        from PyQt6.QtCore import QPoint, QTimer
+        from PyQt6.QtWidgets import QSlider
+        btn = self.thumb_size_btn
+        if monotonic() - getattr(self, "_size_popup_closed_at", 0.0) < 0.22:
+            return
+        if not hasattr(self, "_size_popup"):
+            popup = self._size_popup = QFrame(self, Qt.WindowType.Popup)
+            popup.setObjectName("sizePopup")
+            popup.installEventFilter(self)
+            layout = QHBoxLayout(popup)
+            layout.setContentsMargins(14, 8, 12, 8)
+            slider = self._size_slider = QSlider(Qt.Orientation.Horizontal, popup)
+            slider.setAccessibleName(self._tr("图片大小", "Image size"))
+            slider.setRange(122, 360)
+            slider.setFixedWidth(210)
+            slider.setPageStep(10)
+            slider.setValue(160)
+            label = self._size_label = QLabel("160 px", popup)
+            label.setMinimumWidth(58)
+            layout.addWidget(slider)
+            layout.addWidget(label)
+            timer = QTimer(popup)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda: self._resize_thumbs(slider.value()))
+            def changed(value):
+                label.setText(f"{value} px")
+                if not timer.isActive():
+                    timer.start(16)
+            slider.valueChanged.connect(changed)
+        popup = self._size_popup
+        self._sync_size_slider(self.table.verticalHeader().defaultSectionSize() - 54)
+        p = self._palette
+        popup.setStyleSheet(
+            f"QFrame#sizePopup {{ background:{p.bg_panel}; border:1px solid {p.border}; }}"
+            f"QSlider::groove:horizontal {{ height:4px; background:{p.checkbox_border}; border-radius:2px; }}"
+            f"QSlider::sub-page:horizontal {{ background:{p.accent}; border-radius:2px; }}"
+            f"QSlider::handle:horizontal {{ width:14px; margin:-5px 0; border-radius:7px; background:{p.accent}; }}"
+        )
+        self._place_slider(popup, btn)
+        self._size_slider.setFocus()
+
+    @staticmethod
+    def _place_slider(popup, btn):
+        popup.adjustSize()
+        pos = btn.mapToGlobal(QPoint(0, btn.height()+5))
+        screen = btn.screen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            pos.setX(max(area.left(), min(pos.x(), area.right()-popup.width())))
+            if pos.y()+popup.height() > area.bottom():
+                pos.setY(max(area.top(), btn.mapToGlobal(QPoint()).y()-popup.height()-5))
+        popup.move(pos)
+        popup.show()
+
+    def _sync_size_slider(self, height):
+        from PyQt6.QtCore import QSignalBlocker
+        with QSignalBlocker(self._size_slider):
+            self._size_slider.setValue(height)
+        self._size_label.setText(f"{height} px")
+
+    def _wheel_zoom(self, delta):
+        height = self.table.verticalHeader().defaultSectionSize() - 54
+        self._resize_thumbs(max(122, min(360, height + delta)))
+
+    def restore_thumb_size(self):
+        from PyQt6.QtCore import QSettings, QTimer
+        self._zoom_settings = QSettings("MangaRemake", "MatchingView")
+        self._zoom_save = QTimer(self)
+        self._zoom_save.setSingleShot(True)
+        self._zoom_save.timeout.connect(self._save_zoom)
+        value = self._zoom_settings.value("thumbnailHeight", 160, type=int)
+        self._resize_thumbs(max(122, min(360, value)))
+
+    def _save_zoom(self):
+        self._zoom_settings.setValue("thumbnailHeight", self.table.delegate.thumb_height)
+
+    def _resize_thumbs(self, height):
+        table = self.table
+        if hasattr(self, "_size_slider") and self._size_slider.value() != height:
+            self._sync_size_slider(height)
+        if hasattr(self, "_zoom_save"):
+            self._zoom_save.start(250)
+        row = table.rowAt(0)
+        offset = -table.rowViewportPosition(row) / max(1, table.rowHeight(row)) if row >= 0 else 0
+        table.delegate.thumb_height = height
+        large = height > 160
+        if large != self._large_thumbs:
+            self._large_thumbs = large
+            self._refresh_tools()
+        table.verticalHeader().setDefaultSectionSize(height + 54)
+        self._fit_match_panel()
+        if row >= 0 and table.verticalScrollMode() == table.ScrollMode.ScrollPerPixel:
+            table.verticalScrollBar().setValue(round((row + offset) * (height + 54)))
+        table.viewport().update()
 
     def set_large_thumbs(self, large: bool) -> None:
         self._large_thumbs = bool(large)
-        self.thumb_size_btn.setText(
-            self._tr("大图", "Large") if self._large_thumbs else self._tr("标准图", "Standard")
-        )
+        self._refresh_tools()
         self.table.set_large_thumbs(self._large_thumbs)
+        self._fit_match_panel()
         self._sub_toolbar.relayout()
 
     def set_threshold_silent(self, val: float) -> None:
         # Preserve existing settings that use the full domain range or four decimals.
         clamped = float(val)
         self.threshold_stepper.blockSignals(True)
-        self.threshold_stepper.setRange(min(0.10, clamped), max(0.99, clamped))
+        self.threshold_stepper.setRange(0., 1.)
         self.threshold_stepper.setDecimals(4 if round(clamped, 2) != clamped else 2)
         self.threshold_stepper.setValue(clamped)
+        self._sync_threshold_width()
         self._header.relayout()
         self.threshold_stepper.blockSignals(False)
+        self.candidate.listing.viewport().update()
         self.table.delegate.threshold = clamped
         self.table.viewport().update()
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
+        self._batch_actions.setStyleSheet(
+            f"QFrame#batchActions {{ background: {palette.bg_hover}; border: none; border-radius: 8px; }}"
+        )
+        divider = "rgba(255,255,255,38)" if palette.dark else "rgba(0,0,0,32)"
+        self._batch_divider.setStyleSheet(f"background: {divider}; border: none;")
         self.batch_btn.apply_palette(palette)
+        self.search_action.setIcon(self._search_icon())
         self.strategy.apply_palette(palette)
+        self.match_btn.setStyleSheet(
+            f"QPushButton#matchActionBtn {{ background-color: {palette.selected_bg}; color: {palette.accent_text_fg}; "
+            f"border: 1px solid {palette.border}; border-radius: 0; border-top-right-radius: 8px; "
+            "border-bottom-right-radius: 8px; padding: 0 14px; font-weight: 500; }"
+            f"QPushButton#matchActionBtn:hover {{ border-color: {palette.accent}; }}"
+            f"QPushButton#matchActionBtn:pressed {{ background-color: {palette.primary}; color: {palette.accent_text}; }}"
+            f"QPushButton#matchActionBtn:disabled {{ color: {palette.text_subtle}; "
+            f"background-color: {palette.bg_card}; border-color: {palette.border}; }}"
+        )
         self.match_progress.apply_palette(palette)
         self.stop_btn.apply_palette(palette)
         self._main_panel.setStyleSheet(
             f"QFrame#panel {{ background-color: {palette.bg_panel}; "
-            f"border: 1px solid {palette.border}; border-radius: 14px; }}"
+            f"border: 1px solid {palette.border}; border-radius: 10px; }}"
         )
         self._sub_toolbar.setStyleSheet(
             f"QFrame#subToolbar {{ background-color: {palette.bg_panel}; "
@@ -997,9 +1767,13 @@ class RemakeView(QWidget):
         )
         self._page_title.setStyleSheet(f"color: {palette.text_main}; background: transparent;")
         self._empty_desc.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
+        self._early_title.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
+        self._early_spinner.apply_palette(palette)
         self.stats_label.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
         self.threshold_stepper.apply_palette(palette)
-        self._bulk_badge.apply_palette(palette)
+        self._style_threshold_stepper()
+        self._bulk_badge.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
+        self._refresh_tools()
         self.table.apply_palette(palette)
         self.candidate.apply_palette(palette)
         self._header.relayout()
@@ -1008,8 +1782,8 @@ class RemakeView(QWidget):
     def retranslate(self, tr: Translator) -> None:
         self._tr = tr
         self._page_title.setText(tr("重嵌", "Remake"))
-        self.threshold_stepper._prefix.setText(tr("匹配阈值", "Threshold"))
-        self.rename_btn.setText(tr("重命名", "Rename"))
+        self.match_btn.setText(tr("匹配", "Match"))
+        self.threshold_stepper._prefix.setText(tr("阈值", "Threshold"))
         self._action_hints()
         self._empty_desc.setText(self._empty_hint())
         self.match_progress.retranslate(tr)
@@ -1019,11 +1793,8 @@ class RemakeView(QWidget):
             self.strategy.setItemText(idx, tr(cn, en))
         for idx, (_key, (cn, en)) in enumerate(_RECALC_OPTIONS):
             self.recalc.setItemText(idx, tr(cn, en))
-        self.sort_dir_btn.setText(tr("倒序 ↓", "Desc ↓") if self._sort_desc else tr("正序 ↑", "Asc ↑"))
-        self.thumb_size_btn.setText(tr("大图", "Large") if self._large_thumbs else tr("标准图", "Standard"))
-        self.find.setPlaceholderText(tr("筛选文件名或状态...", "Filter filename or state..."))
-        for _action, labels, btn in self._bulk_buttons:
-            btn.setText(tr(*labels))
+        self._refresh_tools()
+        self.find.setAccessibleName(tr("搜索文件名或状态", "Search filename or state"))
         self._refresh_stats_text()
         self._refresh_bulk_badge()
         self.table.retranslate(tr)

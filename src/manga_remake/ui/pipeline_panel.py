@@ -118,7 +118,7 @@ def _cache_badge_meta(status: str, tr: Translator) -> tuple[str, str]:
     mapping = {
         "hit": (tr("缓存命中", "Cache hit"), "high"),
         "computed": (tr("已计算", "Computed"), "accent"),
-        "bypass": (tr("直通", "Bypass"), "neutral"),
+        "bypass": (tr("已跳过", "Bypass"), "neutral"),
         "recompute": (tr("将重算", "Recompute"), "mid"),
         "idle": (tr("未运行", "Idle"), "neutral"),
     }
@@ -277,7 +277,7 @@ class _PresetNameDialog(QDialog):
         self.persist_check: QCheckBox | None = None
         if show_persist:
             self.persist_check = QCheckBox(
-                tr("同时保存到当前设置（持久化）", "Also persist into current settings"),
+                tr("同时保存为当前设置", "Also persist into current settings"),
                 self,
             )
             self.persist_check.setChecked(True)
@@ -353,7 +353,7 @@ class _StageRowWidget(QFrame):
             line.addWidget(self.toggle)
         else:
             self.lock_pill = StatusPill(self._tr("必需", "Locked"), "neutral", self._palette, self)
-            self.lock_pill.setToolTip(summary.lock_reason or self._tr("必需阶段不可禁用", "Required stage"))
+            self.lock_pill.setToolTip(summary.lock_reason or self._tr("必需步骤无法关闭", "Required stage"))
             line.addWidget(self.lock_pill)
 
         self.title_label = _ElidedLabel(self)
@@ -430,7 +430,7 @@ class _StageRowWidget(QFrame):
             if self.toggle is not None:
                 self.toggle.setChecked(summary.enabled)
             elif self.lock_pill is not None:
-                self.lock_pill.setToolTip(summary.lock_reason or self._tr("必需阶段不可禁用", "Required stage"))
+                self.lock_pill.setToolTip(summary.lock_reason or self._tr("必需步骤无法关闭", "Required stage"))
             badge_text, badge_tone = _cache_badge_meta(summary.cache_status, self._tr)
             self.cache_pill.setText(badge_text)
             self.cache_pill.set_tone(badge_tone, self._palette)
@@ -530,7 +530,7 @@ class _StageRowWidget(QFrame):
             self.lock_pill.apply_palette(palette)
         self.cache_pill.apply_palette(palette)
         self.device_pill.apply_palette(palette)
-        self.title_label.setStyleSheet(f"color: {palette.text_main}; font-weight: 600; background: transparent;")
+        self.title_label.setStyleSheet(f"color: {palette.text_main}; background: transparent;")
         self.slot_label.setStyleSheet(
             f"color: {palette.text_subtle}; font-family: {MONO_FONT}; background: transparent;"
         )
@@ -667,8 +667,8 @@ class PipelineStageList(QListWidget):
         lay = QHBoxLayout(wrap)
         lay.setContentsMargins(6, 6, 6, 2)
         lbl = QLabel(title, wrap)
-        lbl.setObjectName("sectionTitle")
-        lbl.setStyleSheet(f"color: {self._palette.text_muted}; font-weight: 600; background: transparent;")
+        lbl.setObjectName("settingsGroupTitle")
+        lbl.setStyleSheet(f"color: {self._palette.text_muted}; background: transparent;")
         lay.addWidget(lbl)
         self._group_labels.append(lbl)
         item.setSizeHint(QSize(0, max(24, wrap.sizeHint().height())))
@@ -821,7 +821,7 @@ class PipelineStageList(QListWidget):
             f"QListWidget::item:selected {{ background: transparent; }}"
         )
         for lbl in self._group_labels:
-            lbl.setStyleSheet(f"color: {palette.text_muted}; font-weight: 600; background: transparent;")
+            lbl.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
         for i in range(self.count()):
             item = self.item(i)
             widget = self.itemWidget(item) if item is not None else None
@@ -850,7 +850,7 @@ class _DependencyTab(QWidget):
         self._layout.setContentsMargins(0, 4, 4, 24)
         self._layout.setSpacing(12)
         self._empty_label = self._info_label(
-            tr("选择左侧阶段查看依赖与子操作", "Select a stage on the left to inspect"),
+            tr("选择左侧步骤，查看输入、输出和可调选项。", "Select a stage on the left to inspect"),
             muted=True,
         )
         self._layout.addWidget(self._empty_label)
@@ -869,7 +869,7 @@ class _DependencyTab(QWidget):
 
     def _add_section(self, title: str, card: QFrame) -> None:
         heading = QLabel(title, self)
-        heading.setObjectName("sectionTitle")
+        heading.setObjectName("settingsGroupTitle")
         heading.setStyleSheet(f"color: {self._palette.text_muted}; background: transparent;")
         self._section_labels.append(heading)
         self._cards.append(card)
@@ -900,7 +900,7 @@ class _DependencyTab(QWidget):
         self._clear()
         if summary is None or dep is None:
             self._empty_label = self._info_label(
-                self._tr("选择左侧阶段查看依赖与子操作", "Select a stage on the left to inspect"),
+                self._tr("选择左侧步骤，查看输入、输出和可调选项。", "Select a stage on the left to inspect"),
                 muted=True,
             )
             self._layout.addWidget(self._empty_label)
@@ -923,22 +923,22 @@ class _DependencyTab(QWidget):
     ) -> None:
         card = SettingCard(self._palette, self)
         title = f"{self._tr(summary.title_cn, summary.title_en)} ({summary.slot})"
-        card.add_row(self._tr("阶段", "Stage"), self._info_label(title, mono=True))
+        card.add_row(self._tr("步骤", "Stage"), self._info_label(title, mono=True))
         card.add_row(self._tr("坐标空间", "Coord space"), self._info_label(summary.coord_space, mono=True))
-        group_text = summary.reorder_group or self._tr("固定（不可重排）", "Fixed (non-reorderable)")
-        card.add_row(self._tr("重排分组", "Reorder group"), self._info_label(group_text, mono=True))
+        group_text = summary.reorder_group or self._tr("顺序固定", "Fixed (non-reorderable)")
+        card.add_row(self._tr("排序分组", "Reorder group"), self._info_label(group_text, mono=True))
         if summary.lock_reason:
-            card.add_row(self._tr("锁定说明", "Lock reason"), self._info_label(summary.lock_reason, muted=True))
+            card.add_row(self._tr("锁定原因", "Lock reason"), self._info_label(summary.lock_reason, muted=True))
 
         if len(legal_indices) > 1:
             names = [f"#{i} ({page_specs[i].stage_id})" for i in legal_indices if 0 <= i < len(page_specs)]
             order_text = ", ".join(names)
         elif summary.reorder_group:
-            order_text = self._tr("当前串行组内仅 1 个阶段，保持原位", "Single stage in serial group; fixed position")
+            order_text = self._tr("组内只有这一步，无需排序。", "Single stage in serial group; fixed position")
         else:
-            order_text = summary.lock_reason or self._tr("固定拓扑边界，禁止跨阶段移动", "Fixed topology boundary")
-        card.add_row(self._tr("合法重排位置", "Legal reorder positions"), self._info_label(order_text, muted=len(legal_indices) <= 1))
-        self._add_section(self._tr("阶段元信息", "Stage Metadata"), card)
+            order_text = summary.lock_reason or self._tr("此步骤的位置固定。", "Fixed topology boundary")
+        card.add_row(self._tr("可移动到", "Legal reorder positions"), self._info_label(order_text, muted=len(legal_indices) <= 1))
+        self._add_section(self._tr("步骤详情", "Stage Metadata"), card)
 
     def _build_io_section(self, dep: DependencyInfo) -> None:
         in_card = SettingCard(self._palette, self)
@@ -948,7 +948,7 @@ class _DependencyTab(QWidget):
             detail = f"{src.producer} · {src.port_type} · {src.coord_space}"
             if src.effective_bypass_source:
                 detail += self._tr(
-                    f"  [直通源: {src.effective_bypass_source}]",
+                    f"  [直接使用 {src.effective_bypass_source}]",
                     f"  [Bypass -> {src.effective_bypass_source}]",
                 )
             in_card.add_row(src.port_name, self._info_label(detail, mono=True))
@@ -958,28 +958,28 @@ class _DependencyTab(QWidget):
         if not dep.output_consumers:
             out_card.add_row(self._tr("输出", "Outputs"), self._info_label("--", muted=True))
         for out in dep.output_consumers:
-            target = ", ".join(out.consumers) if out.consumers else self._tr("终态输出", "Terminal output")
+            target = ", ".join(out.consumers) if out.consumers else self._tr("最终结果", "Terminal output")
             out_card.add_row(out.port_name, self._info_label(target, mono=True))
-        self._add_section(self._tr("输出消费方", "Output Consumers"), out_card)
+        self._add_section(self._tr("输出去向", "Output Consumers"), out_card)
 
     def _build_downstream_section(self, dep: DependencyInfo) -> None:
         card = SettingCard(self._palette, self)
-        downstream = ", ".join(dep.downstream_slots) if dep.downstream_slots else self._tr("无下游阶段", "None")
-        card.add_row(self._tr("下游阶段", "Downstream"), self._info_label(downstream, mono=True))
+        downstream = ", ".join(dep.downstream_slots) if dep.downstream_slots else self._tr("无后续步骤", "None")
+        card.add_row(self._tr("后续步骤", "Downstream"), self._info_label(downstream, mono=True))
         card.add_row(
-            self._tr("影响范围", "Affected pages"),
+            self._tr("受影响的页面", "Affected pages"),
             self._info_label(self._tr(dep.affected_summary_cn, dep.affected_summary_en)),
         )
-        self._add_section(self._tr("下游影响", "Downstream Impact"), card)
+        self._add_section(self._tr("影响范围", "Downstream Impact"), card)
 
     def _build_subops_section(self, sub_ops: Sequence[SubOperationSummary]) -> None:
         card = SettingCard(self._palette, self)
         if not sub_ops:
             card.add_row(
                 self._tr("子操作", "Sub-operations"),
-                self._info_label(self._tr("该阶段无独立子操作槽位", "No configurable sub-ops"), muted=True),
+                self._info_label(self._tr("此步骤没有可单独调整的选项。", "No configurable sub-ops"), muted=True),
             )
-            self._add_section(self._tr("子操作配置", "Sub-operations"), card)
+            self._add_section(self._tr("子操作", "Sub-operations"), card)
             return
 
         for sub in sub_ops:
@@ -1007,7 +1007,7 @@ class _DependencyTab(QWidget):
             meta = f"{rec.get('status', 'ok')} · {float(rec.get('ms', 0.0)):.1f} ms" if rec else "--"
             row.addWidget(self._info_label(meta, mono=True, muted=True))
             card.add_row(sub.op_slot, wrap)
-        self._add_section(self._tr("子操作配置", "Sub-operations"), card)
+        self._add_section(self._tr("子操作", "Sub-operations"), card)
 
     def _on_subop_changed(self, op_slot: str, combo: ChoiceBox) -> None:
         if self._syncing:
@@ -1106,7 +1106,7 @@ class _ABCompareTab(QWidget):
         box.setContentsMargins(12, 10, 12, 10)
         self.summary_label = QLabel(
             self._tr(
-                "选择两组方案并点击「开始对比」以只读方式比较当前页覆盖率、耗时与像素差异。",
+                "选择两种方案，对比当前页的覆盖范围、耗时和画面差异。原图不会被修改。",
                 "Choose A and B then click Run A/B to compare coverage, timings, and diffs read-only.",
             ),
             self.summary_card,
@@ -1116,8 +1116,8 @@ class _ABCompareTab(QWidget):
         layout.addWidget(self.summary_card)
 
     def _build_stage_table(self, layout: QVBoxLayout) -> None:
-        head = QLabel(self._tr("逐阶段对比", "Per-stage Comparison"), self)
-        head.setObjectName("sectionTitle")
+        head = QLabel(self._tr("各步骤对比", "Per-stage Comparison"), self)
+        head.setObjectName("settingsGroupTitle")
         self._section_labels.append(head)
         layout.addWidget(head)
 
@@ -1129,7 +1129,7 @@ class _ABCompareTab(QWidget):
         self.stage_table.setMinimumHeight(130)
         self.stage_table.setMaximumHeight(240)
         self.stage_table.setHorizontalHeaderLabels([
-            self._tr("阶段", "Stage"),
+            self._tr("步骤", "Stage"),
             self._tr("算法 A", "Algo A"),
             self._tr("算法 B", "Algo B"),
             self._tr("耗时 A", "Time A"),
@@ -1143,8 +1143,8 @@ class _ABCompareTab(QWidget):
         layout.addWidget(self.stage_table)
 
     def _build_preview_card(self, layout: QVBoxLayout) -> None:
-        head = QLabel(self._tr("视觉对比预览", "Visual Comparison Preview"), self)
-        head.setObjectName("sectionTitle")
+        head = QLabel(self._tr("对比预览", "Visual Comparison Preview"), self)
+        head.setObjectName("settingsGroupTitle")
         self._section_labels.append(head)
         layout.addWidget(head)
 
@@ -1197,8 +1197,8 @@ class _ABCompareTab(QWidget):
         self.combo_b.clear()
 
         self.combo_a.addItem(self._tr("当前页面结果", "Current page outcome"), "__current_outcome__")
-        self.combo_a.addItem(self._tr("当前流水线配置", "Current pipeline config"), "__current_cfg__")
-        self.combo_b.addItem(self._tr("当前流水线配置", "Current pipeline config"), "__current_cfg__")
+        self.combo_a.addItem(self._tr("当前设置", "Current pipeline config"), "__current_cfg__")
+        self.combo_b.addItem(self._tr("当前设置", "Current pipeline config"), "__current_cfg__")
         for entry in presets:
             tag = self._tr("内置", "Built-in") if entry.source == "builtin" else self._tr("用户", "User")
             label = f"{entry.name} [{tag}]"
@@ -1236,7 +1236,7 @@ class _ABCompareTab(QWidget):
             self._tr(
                 f"A ({comp.label_a}): 覆盖 {comp.mask_px_a:,} px ({comp.coverage_pct_a:.2f}%) · 耗时 {comp.elapsed_ms_a:.1f} ms · 缓存命中 {comp.cache_hits_a}\n"
                 f"B ({comp.label_b}): 覆盖 {comp.mask_px_b:,} px ({comp.coverage_pct_b:.2f}%) · 耗时 {comp.elapsed_ms_b:.1f} ms · 缓存命中 {comp.cache_hits_b}\n"
-                f"蒙版差异: {comp.mask_diff_px:,} px（仅 A: {comp.only_a_px:,} / 仅 B: {comp.only_b_px:,}） · 成图差异: {comp.result_diff_px:,} px · 首个分歧阶段: {first_diff}",
+                f"蒙版差异: {comp.mask_diff_px:,} px（仅 A: {comp.only_a_px:,} / 仅 B: {comp.only_b_px:,}） · 成图差异: {comp.result_diff_px:,} px · 最早出现差异的步骤 {first_diff}",
                 f"A ({comp.label_a}): {comp.mask_px_a:,} px ({comp.coverage_pct_a:.2f}%) · {comp.elapsed_ms_a:.1f} ms · {comp.cache_hits_a} hit(s)\n"
                 f"B ({comp.label_b}): {comp.mask_px_b:,} px ({comp.coverage_pct_b:.2f}%) · {comp.elapsed_ms_b:.1f} ms · {comp.cache_hits_b} hit(s)\n"
                 f"Mask diff: {comp.mask_diff_px:,} px (A only: {comp.only_a_px:,} / B only: {comp.only_b_px:,}) · Result diff: {comp.result_diff_px:,} px · First diff: {first_diff}",
@@ -1273,7 +1273,7 @@ class _ABCompareTab(QWidget):
         self.preview_label.setText(self._tr("暂无对比预览", "No comparison preview"))
         self.summary_label.setText(
             self._tr(
-                "选择两组方案并点击「开始对比」以只读方式比较当前页覆盖率、耗时与像素差异。",
+                "选择两种方案，对比当前页的覆盖范围、耗时和画面差异。原图不会被修改。",
                 "Choose A and B then click Run A/B to compare coverage, timings, and diffs read-only.",
             )
         )
@@ -1305,11 +1305,11 @@ class _ABCompareTab(QWidget):
         la, lb = self._outcome_a.layers, self._outcome_b.layers
         if la is None or lb is None:
             self.preview_label.setPixmap(QPixmap())
-            self.preview_label.setText(self._tr("至少一侧未生成图像图层，无法渲染对比预览。", "Missing image layers on one side."))
+            self.preview_label.setText(self._tr("有方案未生成图层，暂时无法预览。", "Missing image layers on one side."))
             return
         if la.base.shape != lb.base.shape:
             self.preview_label.setPixmap(QPixmap())
-            self.preview_label.setText(self._tr("A/B 图像尺寸不一致，无法叠加对比。", "A/B image dimensions differ."))
+            self.preview_label.setText(self._tr("两张图片尺寸不同，无法叠加。", "A/B image dimensions differ."))
             return
 
         overlay = self.overlay_toggle.isChecked()
@@ -1435,7 +1435,7 @@ class _DiagnosticsTab(QWidget):
         top.addStretch(1)
         box.addLayout(top)
 
-        self.reason_label = QLabel(self._tr("运行页面或选择已有结果后显示诊断结论。", "Run or select a page to inspect diagnostics."), self.cause_card)
+        self.reason_label = QLabel(self._tr("试运行当前页，或选择已处理的页面查看诊断结果。", "Run or select a page to inspect diagnostics."), self.cause_card)
         self.reason_label.setWordWrap(True)
         box.addWidget(self.reason_label)
 
@@ -1446,19 +1446,19 @@ class _DiagnosticsTab(QWidget):
         layout.addWidget(self.cause_card)
 
     def _build_evidence_card(self, layout: QVBoxLayout) -> None:
-        head = QLabel(self._tr("证据明细", "Diagnostic Evidence"), self)
-        head.setObjectName("sectionTitle")
+        head = QLabel(self._tr("处理详情", "Diagnostic Evidence"), self)
+        head.setObjectName("settingsGroupTitle")
         self._section_labels.append(head)
         layout.addWidget(head)
 
         self.evidence_card = SettingCard(self._palette, self)
         self._ev_labels: dict[str, QLabel] = {}
         rows = (
-            ("route", self._tr("实际路线", "Actual route")),
-            ("objs", self._tr("底图 / 顶图检测数量", "Base / Top detections")),
-            ("prior", self._tr("所用先验", "Prior signal")),
-            ("valid", self._tr("对齐有效区", "Aligned valid bounds")),
-            ("output", self._tr("输出覆盖像素", "Output coverage")),
+            ("route", self._tr("处理方式", "Actual route")),
+            ("objs", self._tr("检测数量（底图 / 顶图）", "Base / Top detections")),
+            ("prior", self._tr("参考信息", "Prior signal")),
+            ("valid", self._tr("有效对齐区域", "Aligned valid bounds")),
+            ("output", self._tr("覆盖像素数", "Output coverage")),
         )
         for key, title in rows:
             lbl = QLabel("--", self.evidence_card)
@@ -1470,16 +1470,16 @@ class _DiagnosticsTab(QWidget):
 
     def _build_actions(self, layout: QVBoxLayout) -> None:
         self.action_bar = _FlowWrapBar(6, 6, self)
-        self.btn_open_pairing = QPushButton(self._tr("打开手动配对", "Manual Pairing"), self.action_bar)
+        self.btn_open_pairing = QPushButton(self._tr("手动配对", "Manual Pairing"), self.action_bar)
         self.btn_open_pairing.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_pairing.clicked.connect(self.openPairingRequested.emit)
 
-        self.btn_open_editor = QPushButton(self._tr("前往编辑器复核", "Open in Editor"), self.action_bar)
+        self.btn_open_editor = QPushButton(self._tr("在编辑器中检查", "Open in Editor"), self.action_bar)
         self.btn_open_editor.setProperty("variant", "primary")
         self.btn_open_editor.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_editor.clicked.connect(self.openEditorRequested.emit)
 
-        self.btn_rerun_page = QPushButton(self._tr("重新试运行", "Re-run Page"), self.action_bar)
+        self.btn_rerun_page = QPushButton(self._tr("再次试运行", "Re-run Page"), self.action_bar)
         self.btn_rerun_page.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_rerun_page.clicked.connect(self.dryRunRequested.emit)
 
@@ -1497,7 +1497,7 @@ class _DiagnosticsTab(QWidget):
             self.status_pill.set_tone("neutral", self._palette)
             self.code_label.setText("--")
             self.reason_label.setText(
-                self._tr("运行页面或选择已有结果后显示诊断结论。", "Run or select a page to inspect diagnostics.")
+                self._tr("试运行当前页，或选择已处理的页面查看诊断结果。", "Run or select a page to inspect diagnostics.")
             )
             self.missing_label.clear()
             self.missing_label.hide()
@@ -1516,7 +1516,7 @@ class _DiagnosticsTab(QWidget):
         self.reason_label.setText(self._tr(diag.reason_cn, diag.reason_en))
 
         if diag.missing_stats:
-            missing_txt = self._tr("缺失统计字段：", "Missing stats: ") + ", ".join(diag.missing_stats)
+            missing_txt = self._tr("缺少统计数据：", "Missing stats: ") + ", ".join(diag.missing_stats)
             self.missing_label.setText(missing_txt)
             self.missing_label.show()
         else:
@@ -1544,11 +1544,11 @@ class _DiagnosticsTab(QWidget):
         if diag.reason_code == "manual_blank":
             return self._tr("手动空白工程", "Manual blank"), "neutral"
         if diag.reason_code == "undetermined":
-            return self._tr("空蒙版 · 原因未确定", "Empty · Undetermined"), "mid"
+            return self._tr("空蒙版 · 原因不明", "Empty · Undetermined"), "mid"
         if diag.is_empty_mask:
             return self._tr("空蒙版 · 需复核", "Empty · Needs review"), "mid"
         if diag.needs_review:
-            return self._tr("需人工复核", "Needs review"), "mid"
+            return self._tr("待复核", "Needs review"), "mid"
         return self._tr("正常覆盖", "Normal coverage"), "high"
 
     def set_busy(self, busy: bool) -> None:
@@ -1559,7 +1559,7 @@ class _DiagnosticsTab(QWidget):
         self.pair_pill.apply_palette(palette)
         self.status_pill.apply_palette(palette)
         self.evidence_card.apply_palette(palette)
-        self.page_label.setStyleSheet(f"color: {palette.text_main}; font-weight: 600; background: transparent;")
+        self.page_label.setStyleSheet(f"color: {palette.text_main}; background: transparent;")
         self.code_label.setStyleSheet(
             f"color: {palette.text_subtle}; font-family: {MONO_FONT}; background: transparent;"
         )
@@ -1639,8 +1639,8 @@ class PipelinePanel(QWidget):
         bar = QHBoxLayout()
         bar.setContentsMargins(0, 0, 0, 0)
         bar.setSpacing(10)
-        self.title_label = QLabel(self._tr("流水线管理", "Pipeline"), self)
-        self.title_label.setObjectName("pageTitle")
+        self.title_label = QLabel(self._tr("流水线", "Pipeline"), self)
+        self.title_label.setObjectName("settingsHeroTitle")
         self.digest_pill = StatusPill("Plan --------", "neutral", self._palette, self)
         bar.addWidget(self.title_label)
         bar.addWidget(self.digest_pill)
@@ -1684,7 +1684,7 @@ class PipelinePanel(QWidget):
         lay = QHBoxLayout(self.cost_banner)
         lay.setContentsMargins(10, 6, 10, 6)
         lay.setSpacing(8)
-        self.cost_pill = StatusPill(self._tr("成本预估", "Cost"), "neutral", self._palette, self.cost_banner)
+        self.cost_pill = StatusPill(self._tr("重算范围", "Cost"), "neutral", self._palette, self.cost_banner)
         self.cost_label = QLabel("", self.cost_banner)
         self.cost_label.setWordWrap(True)
         self.cost_label.setMinimumWidth(0)
@@ -1732,8 +1732,8 @@ class PipelinePanel(QWidget):
         l_head = QHBoxLayout()
         l_head.setContentsMargins(2, 0, 2, 0)
         l_head.setSpacing(6)
-        self.stages_heading = QLabel(self._tr("流水线阶段", "Pipeline Stages"), left_pane)
-        self.stages_heading.setObjectName("subTitle")
+        self.stages_heading = QLabel(self._tr("处理步骤", "Pipeline Stages"), left_pane)
+        self.stages_heading.setObjectName("settingsGroupTitle")
         self.btn_move_up = QPushButton(self._tr("↑ 上移", "↑ Up"), left_pane)
         self.btn_move_up.setProperty("variant", "compact")
         self.btn_move_up.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1765,7 +1765,7 @@ class PipelinePanel(QWidget):
 
         self.inspector_tabs = SubTabBar(self._palette, right_pane)
         for cn, en in (
-            ("依赖与子操作", "Dependencies & Sub-ops"),
+            ("步骤设置", "Dependencies & Sub-ops"),
             ("A/B 对比", "A/B Compare"),
             ("页面诊断", "Page Diagnostics"),
         ):
@@ -1983,11 +1983,11 @@ class PipelinePanel(QWidget):
     def _refresh_cost_banner(self, recompute: RecomputePlan | None) -> None:
         if recompute is None:
             bypass_n = sum(1 for s in self._summaries if not s.enabled)
-            self.cost_pill.setText(self._tr("当前计划", "Active Plan"))
+            self.cost_pill.setText(self._tr("当前流程", "Active Plan"))
             self.cost_pill.set_tone("neutral", self._palette)
             self.cost_label.setText(
                 self._tr(
-                    f"共 {len(self._summaries)} 个阶段（直通 {bypass_n} 个）。修改阶段或参数后将自动预估重算成本。",
+                    f"共 {len(self._summaries)} 步，跳过 {bypass_n} 步。更改设置后可查看哪些步骤需要重算。",
                     f"{len(self._summaries)} stage(s) ({bypass_n} bypassed). Edit stages to preview recompute cost.",
                 )
             )
@@ -1997,17 +1997,17 @@ class PipelinePanel(QWidget):
             self.cost_pill.set_tone("high", self._palette)
             self.cost_label.setText(
                 self._tr(
-                    f"仅导出参数变更：前序 {len(recompute.reused_stages)} 个阶段全部复用缓存，仅重跑 export。",
+                    f"只需重新导出，沿用前 {len(recompute.reused_stages)} 步的结果。",
                     f"Export-only change: {len(recompute.reused_stages)} upstream stage(s) reused; re-running export only.",
                 )
             )
             return
         if not recompute.recompute_stages:
-            self.cost_pill.setText(self._tr("全部复用", "All cached"))
+            self.cost_pill.setText(self._tr("无需重算", "All cached"))
             self.cost_pill.set_tone("high", self._palette)
             self.cost_label.setText(
                 self._tr(
-                    f"与基线一致：复用 {len(recompute.reused_stages)} 阶段，直通 {len(recompute.bypassed_stages)} 阶段。",
+                    f"沿用 {len(recompute.reused_stages)} 步的结果，跳过 {len(recompute.bypassed_stages)} 步。",
                     f"Unchanged vs baseline: {len(recompute.reused_stages)} reused, {len(recompute.bypassed_stages)} bypassed.",
                 )
             )
@@ -2016,10 +2016,10 @@ class PipelinePanel(QWidget):
         self.cost_pill.setText(self._tr("需重算", "Recompute"))
         self.cost_pill.set_tone("mid", self._palette)
         rec_names = ", ".join(recompute.recompute_stages)
-        match_note = self._tr(" · 含匹配变更需重新配对", " · Matching affected") if recompute.match_affected else ""
+        match_note = self._tr(" · 需要重新配对", " · Matching affected") if recompute.match_affected else ""
         self.cost_label.setText(
             self._tr(
-                f"将重算 {len(recompute.recompute_stages)} 阶段 ({rec_names}) · 复用 {len(recompute.reused_stages)} · 直通 {len(recompute.bypassed_stages)}{match_note}",
+                f"重算 {len(recompute.recompute_stages)} 步（{rec_names}） · 沿用 {len(recompute.reused_stages)} 步 · 跳过 {len(recompute.bypassed_stages)} 步{match_note}",
                 f"Recompute {len(recompute.recompute_stages)} ({rec_names}) · Reused {len(recompute.reused_stages)} · Bypassed {len(recompute.bypassed_stages)}{match_note}",
             )
         )
@@ -2113,7 +2113,7 @@ class PipelinePanel(QWidget):
         if not summary.optional or summary.required_locked:
             if not enabled:
                 msg = summary.lock_reason or self._tr(
-                    f"必需阶段 '{slot}' 不可禁用", f"Required stage '{slot}' cannot be disabled"
+                    f"“{slot}”是必需步骤，无法关闭", f"Required stage '{slot}' cannot be disabled"
                 )
                 self.show_conflict(msg)
                 log("warning", "pipeline_stage_toggle_blocked", slot=slot)
@@ -2175,7 +2175,7 @@ class PipelinePanel(QWidget):
         if src_idx is None:
             summary = self._summary_by_slot.get(slot)
             reason = (summary.lock_reason if summary and summary.lock_reason else self._tr(
-                f"阶段 '{slot}' 不可调整顺序", f"Stage '{slot}' cannot be reordered"
+                f"“{slot}”的位置固定", f"Stage '{slot}' cannot be reordered"
             ))
             self.show_conflict(reason)
             return
@@ -2190,7 +2190,7 @@ class PipelinePanel(QWidget):
         src_idx = next((i for i, s in enumerate(self._active_specs) if s.stage_id == slot), None)
         if src_idx is None:
             msg = (summary.lock_reason if summary and summary.lock_reason else self._tr(
-                f"阶段 '{slot}' 不属于可重排页内流水线", f"Stage '{slot}' is outside page pipeline"
+                f"无法调整“{slot}”的顺序", f"Stage '{slot}' is outside page pipeline"
             ))
             self.show_conflict(msg)
             return False
@@ -2370,7 +2370,7 @@ class PipelinePanel(QWidget):
             f"border: 1px solid {palette.heat_low_text}; border-radius: 10px; }}"
         )
         self.conflict_label.setStyleSheet(
-            f"color: {palette.heat_low_text}; font-weight: 600; background: transparent;"
+            f"color: {palette.heat_low_text}; background: transparent;"
         )
         self.splitter.setStyleSheet(
             f"QSplitter::handle {{ background-color: {palette.border}; border-radius: 2px; }}"

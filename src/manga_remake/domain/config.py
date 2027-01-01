@@ -319,6 +319,7 @@ class AlignConfig:
     align_resample_filter: AlignResampleFilter = AlignResampleFilter.LANCZOS4
     top_tone_match: TopToneMatchMode = TopToneMatchMode.OFF
     top_sharpen: TopSharpenLevel = TopSharpenLevel.OFF
+    local_alignment: bool = True
 
 
 @dataclass(frozen=True)
@@ -334,6 +335,7 @@ class MaskConfig:
     mask_coverage: MaskCoverageMode = MaskCoverageMode.TEXT_ONLY
     coverage_impl: str = ""
     coverage_version: str = ""
+    small_text_enhancement: bool = True
 
 
 @dataclass(frozen=True)
@@ -349,10 +351,19 @@ class OutputConfig:
     overwrite_existing_remake: bool = False
 
 
+KOHARU_PERCENTAGES = range(25, 101, 5)
+
+
 @dataclass(frozen=True)
 class ResourceConfig:
     use_gpu_directml: bool = True
     allow_cpu_fallback: bool = True
+    koharu_light: bool = False
+    koharu_percent: int = 50
+
+    @property
+    def effective_koharu_percent(self):
+        return self.koharu_percent if self.koharu_light and not self.use_gpu_directml else None
 
 
 @dataclass(frozen=True)
@@ -399,6 +410,8 @@ class ConfigV2:
                 f"align.align_review_mae_threshold must be finite and >= 0, got {a.align_review_mae_threshold}",
             )
         mk = self.mask
+        if self.resource.koharu_percent not in KOHARU_PERCENTAGES:
+            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "CPU layout percentage must be 25–100 in steps of 5")
         if mk.tile_size < 64:
             raise EngineError(
                 PipelineStage.CONFIG,
@@ -526,6 +539,7 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
             "align.algorithm_id",
             warnings,
         ),
+        local_alignment=bool(al.get("local_alignment", True)),
         align_review_mae_threshold=float(al.get("align_review_mae_threshold", 28.0)),
         roma_warp_mode=_parse_wire_enum(al.get("roma_warp_mode", RomaWarpMode.AUTO), RomaWarpMode, "align.roma_warp_mode"),
         roma_nonrigid_strength=_parse_wire_enum(al.get("roma_nonrigid_strength", NonRigidStrength.BALANCED), NonRigidStrength, "align.roma_nonrigid_strength"),
@@ -543,11 +557,11 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
             "mask.model_id",
             warnings,
         ),
+        small_text_enhancement=bool(mk.get("small_text_enhancement", True)),
         tiled_inference=bool(mk.get("tiled_inference", False)),
         tile_size=int(mk.get("tile_size", 1024)),
         tile_overlap=int(mk.get("tile_overlap", 128)),
         roma_refine=bool(mk.get("roma_refine", True)),
-        koharu_layout=bool(mk.get("koharu_layout", True)),
         manual_mode=bool(mk.get("manual_mode", False)),
         mask_expand=_parse_wire_enum(mk.get("mask_expand", MaskExpandLevel.STANDARD), MaskExpandLevel, "mask.mask_expand"),
         mask_coverage=_parse_wire_enum(mk.get("mask_coverage", MaskCoverageMode.TEXT_ONLY), MaskCoverageMode, "mask.mask_coverage"),
@@ -578,6 +592,8 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
     resource = ResourceConfig(
         use_gpu_directml=bool(rs.get("use_gpu_directml", True)),
         allow_cpu_fallback=bool(rs.get("allow_cpu_fallback", True)),
+        koharu_light=bool(rs.get("koharu_light", False)),
+        koharu_percent=int(rs.get("koharu_percent", 50)),
     )
     return ConfigV2(
         version=CONFIG_V2_VERSION,
@@ -661,7 +677,6 @@ def _build_from_v1(raw: dict[str, Any], warnings: list[str]) -> ConfigV2:
             tile_size=int(raw.get("tile_size", 1024)),
             tile_overlap=int(raw.get("tile_overlap", 128)),
             roma_refine=bool(raw.get("roma_refine", True)),
-            koharu_layout=bool(raw.get("koharu_layout", True)),
             manual_mode=bool(raw.get("manual_mode", False)),
             mask_expand=_parse_wire_enum(raw.get("mask_expand", MaskExpandLevel.STANDARD), MaskExpandLevel, "mask_expand"),
             mask_coverage=_parse_wire_enum(raw.get("mask_coverage", MaskCoverageMode.TEXT_ONLY), MaskCoverageMode, "mask_coverage"),

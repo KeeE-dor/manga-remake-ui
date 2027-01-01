@@ -5,7 +5,6 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
-from ..engines.blend import blend_soft_alpha
 from ..storage.files import opaque_mask
 
 TILE = 256
@@ -43,6 +42,7 @@ class Document:
         self.budget = budget
         self.before = {}
         self.history_bytes = 0
+        self._stroke_buf = np.zeros((TILE, TILE), dtype=np.uint8)
 
     @property
     def dirty(self):
@@ -73,16 +73,21 @@ class Document:
         return True
 
     def _paint_hard_tile(self, x, y, a, b, radius, value):
-        # Preserve OpenCV's original tile clipping and endpoint rasterization.
-        stroke = np.zeros_like(self.mask[self.region(x, y)])
-        cv2.line(stroke, (a[0]-x, a[1]-y), (b[0]-x, b[1]-y), 1, 2*radius)
-        dx, dy, w, h = cv2.boundingRect(stroke)
-        if not w or not h:
+        tile_full = self.mask[self.region(x, y)]
+        th, tw = tile_full.shape
+        lx0 = max(0, min(a[0], b[0]) - x - radius - 1)
+        ly0 = max(0, min(a[1], b[1]) - y - radius - 1)
+        lx1 = min(tw, max(a[0], b[0]) - x + radius + 2)
+        ly1 = min(th, max(a[1], b[1]) - y + radius + 2)
+        if lx0 >= lx1 or ly0 >= ly1:
             return False
-        roi = np.s_[y+dy:y+dy+h, x+dx:x+dx+w]
+        stroke = self._stroke_buf[:ly1 - ly0, :lx1 - lx0]
+        stroke.fill(0)
+        cv2.line(stroke, (a[0] - x - lx0, a[1] - y - ly0), (b[0] - x - lx0, b[1] - y - ly0), 1, 2 * radius)
+        roi = np.s_[y + ly0:y + ly1, x + lx0:x + lx1]
         tile = self.mask[roi]
         target = self.auto[roi] if value is None else value
-        changed = (tile != target) & (stroke[dy:dy+h, dx:dx+w] != 0)
+        changed = (tile != target) & (stroke != 0)
         if not np.any(changed):
             return False
         self._remember(x, y)
@@ -108,9 +113,33 @@ class Document:
         return dirty
 
     def blend(self, roi):
-        self.composite[roi] = blend_soft_alpha(self.layers.base[roi],self.layers.top[roi],self.mask[roi])
+        base = self.layers.base[roi]
+        top = self.layers.top[roi]
+        mask = self.mask[roi]
+        out = self.composite[roi]
+        opaque = mask == 255
+        if not ((mask != 0) & ~opaque).any():
+            np.copyto(out, base)
+            np.copyto(out, top, where=opaque[..., None])
+            return
+        alpha = mask[..., None].astype(np.uint16)
+        out[:] = (base * (255 - alpha) + top * alpha + 127) // 255
 
-    def finish(self):
+    def clear_mask(self):
+        self.finish()
+        h, w = self.mask.shape
+        for y in range(0, h, TILE):
+            for x in range(0, w, TILE):
+                if self.mask[self.region(x, y)].any():
+                    self._remember(x, y)
+        dirty = tuple(self.before)
+        if dirty:
+            self.mask.fill(0)
+            np.copyto(self.composite, self.layers.base)
+            self.finish(keep_latest=True)
+        return dirty
+
+    def finish(self, *, keep_latest=False):
         if not self.before:
             return
         self.version += 1
@@ -118,7 +147,8 @@ class Document:
         self.undo.append(self.before)
         self.before = {}
         self.history_bytes = sum(t.nbytes for step in self.undo for t in step.values())
-        while self.history_bytes > self.budget:
+        # A whole-page clear must remain reversible even on oversized pages.
+        while self.history_bytes > self.budget and (not keep_latest or len(self.undo) > 1):
             self.history_bytes -= sum(t.nbytes for t in self.undo.pop(0).values())
 
     def change(self, redo=False):

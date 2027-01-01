@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QPainter
 from PyQt6.QtWidgets import (
     QFrame,
@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .theme import DARK_PALETTE, Palette
+from .transport import TransportButton
 from .widgets import StatusPill
 
 Translator = Callable[[str, str], str]
@@ -60,7 +61,7 @@ class _ElidedLabel(QLabel):
 
 
 class StatusBarWidget(QFrame):
-    """36px bottom chrome bar: empty when idle, progress + pace + controls while running."""
+    """36px bottom chrome bar: always visible, progress + pace + controls while running."""
 
     retryRequested = pyqtSignal()
     pauseRequested = pyqtSignal()
@@ -76,6 +77,7 @@ class StatusBarWidget(QFrame):
         super().__init__(parent)
         self._tr: Translator = tr or (lambda cn, _en: cn)
         self._palette = palette or DARK_PALETTE
+        self._environment = None
         self._running = False
         self._remaking = False
         self._paused = False
@@ -111,28 +113,30 @@ class StatusBarWidget(QFrame):
         self.progress.setFixedHeight(8)
         self.progress.setTextVisible(False)
         self.progress.hide()
-        layout.addWidget(self.progress, 1)
+        self.progress.setFixedWidth(140)
+        layout.addWidget(self.progress)
 
-        self._spacer = QWidget(self)
-        self._spacer.setFixedHeight(1)
-        self._spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self._spacer.hide()
-        layout.addWidget(self._spacer, 1)
-
-        self.pace_label = QLabel(self)
+        self.pace_label = _ElidedLabel(self)
         self.pace_label.setObjectName("remakePace")
         self.pace_label.hide()
-        layout.addWidget(self.pace_label)
+        layout.addWidget(self.pace_label, 1)
+        self.editor_info = QLabel()
+        self.editor_info.setObjectName("muted")
+        self.editor_info.hide()
+        layout.addWidget(self.editor_info)
+        layout.addStretch(0)
 
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(6)
 
-        self.pause_btn = self._make_btn(self._tr("暂停", "Pause"), self.pauseRequested)
+        self.pause_btn = TransportButton("pause", self._palette, self)
+        self.pause_btn.clicked.connect(self.pauseRequested.emit)
         self.pause_btn.hide()
 
-        self.stop = self._make_btn(self._tr("停止", "Cancel"), self.stopRequested)
-        self.stop.setProperty("variant", "danger")
+        self.stop = TransportButton("stop", self._palette, self)
+        self.stop.clicked.connect(self.stopRequested.emit)
+        self._sync_actions()
         self.stop.setEnabled(False)
         self.stop.hide()
 
@@ -140,6 +144,19 @@ class StatusBarWidget(QFrame):
         actions.addWidget(self.stop)
         layout.addLayout(actions)
 
+        self.dismiss = QPushButton("×", self)
+        self.dismiss.setAccessibleName(self._tr("关闭", "Dismiss"))
+        self.dismiss.setFixedSize(24, 24)
+        self._failure_summary = None
+        self._result_timer = QTimer(self)
+        self._result_timer.setSingleShot(True)
+        self._result_timer.timeout.connect(self.dismiss_result)
+        self.dismiss.clicked.connect(self.dismiss_result)
+        self.dismiss.hide()
+        layout.addWidget(self.details_btn)
+        layout.addWidget(self.retry_btn)
+        layout.addWidget(self.dismiss)
+        self._stopping = False
         self.apply_palette(self._palette)
 
     def _make_btn(self, label: str, signal: pyqtSignal) -> QPushButton:
@@ -172,6 +189,9 @@ class StatusBarWidget(QFrame):
             )
         else:
             core = tr("准备重嵌…", "Preparing…")
+        page = getattr(self, "current_page", None)
+        if page is not None:
+            core += tr(f" · 当前第 {page} 页", f" · Page {page}")
         return f"{tr('已暂停 · ', 'Paused · ')}{core}" if self._paused else core
 
     def set_running(
@@ -188,41 +208,189 @@ class StatusBarWidget(QFrame):
         eta_sec: float | None = None,
     ) -> None:
         del pace
+        self._result_timer.stop()
+        self.details_btn.hide()
+        self.dismiss.hide()
+        self.editor_metrics(self.editor_info.text())
+        self.pace_label.setToolTip("")
+        self.retry_btn.hide()
+        if not active or not self._running:
+            self._stopping = False
+            self.pause_btn.setEnabled(True)
+        was_paused = self._paused
+        if active and self._stopping:
+            return
         self._running = bool(active)
+        if not active:
+            self.current_page = None
+        from .motion import tween
         self._remaking = bool(active and remaking)
         self._paused = bool(active and paused)
         self._pausable = bool(active and pausable)
         self._done = max(0, int(done))
         self._total = max(0, int(total))
         self._avg_sec = avg_sec
-        self._eta_sec = eta_sec
+        if not (self._paused and was_paused):
+            self._eta_sec = eta_sec
+        if active:
+            self._tint("#efb452" if self._paused else self._palette.accent)
 
         self.stop.setEnabled(self._running)
-        self.stop.setVisible(self._running)
+        self.stop.reveal(self._running)
         self.pause_btn.setVisible(self._remaking and self._pausable)
-        self.pause_btn.setText(self._tr("继续", "Resume") if self._paused else self._tr("暂停", "Pause"))
-        self._spacer.setVisible(self._running and not self._remaking)
+        self._sync_actions()
 
         if self._remaking:
+            style = f"color: {self._palette.text_main}; background: transparent;"
+            if self.pace_label.styleSheet() != style:
+                self.pace_label.setStyleSheet(style)
             if self._total > 0:
-                self.progress.setRange(0, self._total)
-                self.progress.setValue(max(0, min(self._done, self._total)))
+                from .widgets import _should_animate
+                units = 100 if _should_animate(self) else 1
+                self.progress.setRange(0, self._total * units)
+                goal = max(0, min(self._done, self._total))
+                if getattr(self, "_goal", None) != (goal, self._total, units):
+                    self._goal = (goal, self._total, units)
+                    tween(self, "progress", max(0, self.progress.value()), goal * units, 200,
+                          lambda v: self.progress.setValue(round(v)))
             else:
                 self.progress.setRange(0, 0)
             self.progress.show()
             self.pace_label.setText(self._format_pace())
             self.pace_label.show()
         else:
+            tween(self, "progress", 0, 0, 0, lambda _: None)
             self.progress.hide()
-            self.pace_label.hide()
-            self.pace_label.clear()
+            self._goal = None
+            self.progress.reset()
+            self._show_idle_or_busy()
+
+    def editor_metrics(self, text=""):
+        self.editor_info.setText(text)
+        self.editor_info.setVisible(bool(text) and self.width() >= 850 and self.dismiss.isHidden())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "dismiss"):
+            self.editor_metrics(self.editor_info.text())
+
+    def set_environment(self, result):
+        self._environment = result
+        if not self._running and self.dismiss.isHidden() and self.details_btn.isHidden():
+            self._show_idle_or_busy()
+
+    def _show_idle_or_busy(self):
+        tr = self._tr
+        issues = []
+        if self._running:
+            text = tr("处理中…", "Working…")
+        elif self._environment is None:
+            text = tr("正在检查运行环境…", "Checking environment…")
+        else:
+            missing, invalid, error = self._environment
+            if error:
+                issues.append(tr("环境检查失败", "Environment check failed") + " · " + error)
+            if missing:
+                issues.append(tr("缺少依赖", "Missing packages") + " · " + ", ".join(missing))
+            if invalid:
+                issues.append(tr("模型缺失或大小异常", "Missing or wrong-size models") + " · " + ", ".join(invalid))
+            text = "　".join(issues) or tr("就绪", "Ready")
+        color = self._palette.heat_mid_text if issues else self._palette.text_muted
+        self.pace_label.setStyleSheet(f"color: {color}; background: transparent;")
+        self.pace_label.setText(text)
+        self.pace_label.setToolTip(text if issues else "")
+        self.pace_label.show()
+
+    def show_message(self, message, error=False):
+        if self._running and not error:
+            return
+        if self._result_timer.isActive():
+            self.dismiss_result()
+        color = self._palette.heat_mid_text if error else self._palette.text_muted
+        self.pace_label.setStyleSheet(f"color: {color}; background: transparent;")
+        self.pace_label.setText(message.replace("\n", " "))
+        self.pace_label.setToolTip(message)
+        self.pace_label.show()
+        self.details_btn.setVisible(error or len(message) > 60)
 
     def set_retry_count(self, count: int) -> None:
         self._retry_count = max(0, int(count))
         self.retry_btn.setText(
             self._tr(f"仅重试失败页 ({self._retry_count})", f"Retry failed ({self._retry_count})")
         )
-        self.retry_btn.hide()
+        if self._failure_summary and self._failure_summary[4]:
+            self.retry_btn.setText(self._tr("重试并另存新版本", "Retry as new versions"))
+        self.retry_btn.setVisible(self._retry_count > 0 and self._failure_summary is not None and not self.dismiss.isHidden())
+
+    def stopping(self):
+        if self._stopping:
+            return
+        from .motion import tween
+        self._stopping = True
+        self.stop.setEnabled(False)
+        self.pause_btn.setEnabled(False)
+        self.pace_label.setText(self._tr("正在停止…", "Stopping…"))
+        self.pace_label.show()
+        tween(self, "progress", 0, 0, 0, lambda _: None)
+        if self.progress.maximum() == 0:
+            self.progress.setRange(0, 1)
+            self.progress.setValue(0)
+        self._tint("transparent", 150)
+
+    def dismiss_result(self):
+        self._failure_summary = None
+        self.set_running(False)
+
+    def restore_result(self):
+        if self._failure_summary and not self._running:
+            self.result_banner(*self._failure_summary)
+
+    def result_banner(self, ok, bad, elapsed, cancelled, conflicts=0, skipped=0, pending=0):
+        warn = bad or conflicts or skipped or pending
+        self._failure_summary = (ok, bad, elapsed, cancelled, conflicts, skipped, pending) if warn else None
+        self.set_running(True)
+        self._running = False
+        self.stop.hide()
+        color = "#a2a2ab" if cancelled else "#efb452" if warn else "#52cf94"
+        self._tint(color)
+        if not cancelled:
+            self.progress.setRange(0, 1)
+            self.progress.setValue(1)
+            self.progress.show()
+        title = self._tr("已取消", "Cancelled") if cancelled else self._tr("重嵌完成", "Finished")
+        note = ""
+        if conflicts:
+            note += self._tr(f" · {conflicts} 张输出冲突，已保留原文件", f" · {conflicts} output conflicts, originals kept")
+        if pending:
+            note += self._tr(f" · 另有 {pending} 张待重试", f" · {pending} other pages awaiting retry")
+        if skipped:
+            note += self._tr(f" · {skipped} 张跳过", f" · {skipped} skipped")
+        m, s = divmod(round(elapsed), 60)
+        self.pace_label.setText(self._tr(
+            f"{title}　{ok} 张成功 · {bad} 张失败{note} · 耗时 {m} 分 {s} 秒",
+            f"{title}   {ok} succeeded · {bad} failed{note} · {m}m {s}s"))
+        self.pace_label.setStyleSheet(f"color: {color}; background: transparent;")
+        self.pace_label.show()
+        self.pace_label.setToolTip(self.pace_label.text())
+        self.details_btn.setVisible(bool(warn))
+        self.dismiss.show()
+        self.editor_info.hide()
+        self.set_retry_count(self._retry_count)
+        if not warn:
+            self._result_timer.start(1200)
+
+    def _tint(self, target, ms=180):
+        from PyQt6.QtGui import QColor
+        from .motion import tween
+        if getattr(self, "_target", None) == target:
+            return
+        self._target = target
+        start = getattr(self, "_ink", QColor(self._palette.accent))
+        end = QColor(target)
+        def paint(t):
+            self._ink = QColor(*(round(a+(b-a)*t) for a,b in zip(start.getRgb(), end.getRgb())))
+            self.progress.setStyleSheet(self._track.replace("INK", self._ink.name(QColor.NameFormat.HexArgb)))
+        tween(self, "ink", 0, 1, ms, paint)
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
@@ -231,32 +399,34 @@ class StatusBarWidget(QFrame):
             f"border-top: 1px solid {palette.border}; }}"
         )
         self.badge.apply_palette(palette)
-        self._spacer.setStyleSheet("background: transparent;")
         self.pace_label.setStyleSheet(
             f"QLabel#remakePace {{ color: {palette.text_main}; font-size: 12px; background: transparent; }}"
         )
-        self.progress.setStyleSheet(
+        self._track = (
             f"QProgressBar#remakeProgress {{ background-color: {palette.bg_panel}; "
             f"border: 1px solid {palette.border}; border-radius: 4px; "
             f"min-height: 8px; max-height: 8px; }}"
-            f"QProgressBar#remakeProgress::chunk {{ background-color: {palette.accent}; border-radius: 3px; }}"
+            f"QProgressBar#remakeProgress::chunk {{ background-color: INK; border-radius: 3px; }}"
         )
-        self.pause_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {palette.bg_hover}; color: {palette.text_main}; "
-            f"border: 1px solid {palette.border}; border-radius: 6px; padding: 2px 10px; }}"
-            f"QPushButton:hover {{ background-color: {palette.bg_panel}; }}"
-        )
-        self.stop.setStyleSheet(
-            f"QPushButton {{ background-color: {palette.danger}; color: {palette.danger_text}; "
-            f"border: 1px solid {palette.danger}; border-radius: 6px; padding: 2px 10px; font-weight: 600; }}"
-            f"QPushButton:hover {{ background-color: {palette.danger_hover}; border-color: {palette.danger_hover}; }}"
-            f"QPushButton:disabled {{ background-color: transparent; color: {palette.text_subtle}; "
-            f"border: 1px solid {palette.border}; font-weight: 400; }}"
-        )
+        self._target = None
+        self._tint("#efb452" if self._paused else palette.accent, 0)
+        self.pause_btn.apply_palette(palette)
+        self.stop.apply_palette(palette)
+        if not self._running and self.dismiss.isHidden():
+            self._show_idle_or_busy()
+
+    def _sync_actions(self):
+        self.pause_btn.set_kind("play" if self._paused else "pause")
+        action = self._tr("继续", "Resume") if self._paused else self._tr("暂停", "Pause")
+        for button, label in ((self.pause_btn, action), (self.stop, self._tr("停止", "Stop"))):
+            if button.toolTip() != label:
+                button.setToolTip(label)
+                button.setAccessibleName(label)
 
     def retranslate(self, tr: Translator) -> None:
         self._tr = tr
-        self.pause_btn.setText(tr("继续", "Resume") if self._paused else tr("暂停", "Pause"))
-        self.stop.setText(tr("停止", "Cancel"))
+        self._sync_actions()
         if self._remaking:
             self.pace_label.setText(self._format_pace())
+        elif self.dismiss.isHidden() and not self._stopping:
+            self._show_idle_or_busy()

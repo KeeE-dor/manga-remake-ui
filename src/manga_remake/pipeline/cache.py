@@ -40,10 +40,13 @@ def align_params_fingerprint(config: ConfigV2) -> str:
     return _stable_hash(
         {
             "algorithm_id": a.algorithm_id,
+            "local_alignment": a.local_alignment,
+            "small_text_enhancement": config.mask.small_text_enhancement,
             "mask_mode": config.mask.model_id,
             "manual": config.mask.manual_mode,
             "roma": config.mask.roma_refine,
             "koharu": config.mask.koharu_layout,
+            "koharu_cpu": config.resource.effective_koharu_percent,
             "ctd": (config.mask.tiled_inference, config.mask.tile_size, config.mask.tile_overlap),
             "align_review_mae_threshold": a.align_review_mae_threshold,
             "roma_warp_mode": int(a.roma_warp_mode),
@@ -61,11 +64,13 @@ def mask_params_fingerprint(config: ConfigV2) -> str:
     return _stable_hash(
         {
             "model_id": mk.model_id,
+            "small_text_enhancement": mk.small_text_enhancement,
             "tiled_inference": mk.tiled_inference,
             "tile_size": mk.tile_size,
             "tile_overlap": mk.tile_overlap,
             "roma_refine": mk.roma_refine,
             "koharu_layout": mk.koharu_layout,
+            "koharu_cpu": config.resource.effective_koharu_percent,
             "manual_mode": mk.manual_mode,
             "mask_expand": int(mk.mask_expand),
             "mask_coverage": int(mk.mask_coverage),
@@ -198,7 +203,8 @@ class NoopCache:
 
 
 # Preserve expensive registration and both detections before coverage or cheap copies.
-_PRIORITY = {"align.geometry": 2, "mask.detect_top": 2, "mask.coverage": 1}
+_PRIORITY = {"align.geometry": 3, "mask.detect_top": 3, "mask.coverage": 1,
+             "ctd.base": 2, "ctd.top": 2, "layout.base": 2}
 
 
 class BoundedMemoryCache:

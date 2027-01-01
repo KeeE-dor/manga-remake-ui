@@ -8,6 +8,7 @@ from PyQt6.QtCore import (
     QAbstractTableModel,
     QModelIndex,
     QSortFilterProxyModel,
+    QTimer,
     pyqtSignal,
     Qt,
 )
@@ -15,6 +16,7 @@ from PyQt6.QtGui import QImage, QPixmap
 
 from .cache import Thumbnails
 from .dispatch import Wakeup, scan_projects
+from .pair_scores import PairScores
 from .thumbnails import Requests, thumbnail_rgb
 from ..storage.files import log
 
@@ -32,7 +34,7 @@ ROLE_CAND_PIXMAP = Role.UserRole + 13
 
 ROLE_QUEUE_STATUS = Role.UserRole + 20
 
-SORT_MODES = ("page", "anomaly", "score", "locked")
+SORT_MODES = ("page", "anomaly", "score", "locked", "unmatched")
 
 
 def qimage(rgb):
@@ -58,26 +60,18 @@ def _page_label(page):
 
 
 def _table_display(owner, row, col, pair):
-    d = pair.decision
     if col == 0:
         return f"{row + 1:02d}"
     if col == 1:
         return _page_label(pair.raw)
-    if col == 2:
-        if d.score is not None:
-            return f"{d.score * 100:.1f}%"
-        return owner.state_text("excluded" if d.excluded else d.status.value)
     if col == 3:
         return _page_label(pair.top) if pair.top else owner.trx("未匹配", "Unmatched")
     return ""
 
 
 def _table_sort(row, col, pair):
-    d = pair.decision
     if col == 1:
         return pair.raw.relative_path
-    if col == 2:
-        return d.score if d.score is not None else -1.0
     if col == 3:
         return pair.top.relative_path if pair.top else ""
     return row
@@ -109,17 +103,58 @@ class Table(QAbstractTableModel):
         self.cache_bytes = 0
         self.pool = ThreadPoolExecutor(self.workers, "thumb")
         self.wakeup = Wakeup(self.receive)
+        self.pair_scores = PairScores(self._scores_changed, self.disk.path.parent)
+        self._scroll_timers = {}
+        self._score_range = None
+        self._score_flush = QTimer(self)
+        self._score_flush.setSingleShot(True)
+        self._score_flush.setInterval(80)
+        self._score_flush.timeout.connect(self._flush_scores)
         self.closed = False
+        self.suspended = False
 
     def close(self):
         self.closed = True
+        for timer in self._scroll_timers.values():
+            timer.stop()
+        self._score_flush.stop()
+        self.pair_scores.close()
         self.requests = Requests()
         self.wakeup.close()
         self.pending.clear()
         self.pool.shutdown(wait=False, cancel_futures=True)
 
-    def reset_pages(self, keep_cache=False):
+    def _scores_changed(self, first, last):
+        if self._score_range is not None:
+            lo, hi = self._score_range
+            first, last = min(lo, first), max(hi, last)
+        self._score_range = first, last
+        # Only coalesce repaints. Further slider events must not extend the deadline.
+        if any(timer.isActive() for timer in self._scroll_timers.values()):
+            if not self._score_flush.isActive():
+                self._score_flush.start()
+        else:
+            self._flush_scores()
+
+    def _flush_scores(self):
+        self._score_flush.stop()
+        if self._score_range is None:
+            return
+        first, last = self._score_range
+        self._score_range = None
+        if not self.closed and last < self.rowCount():
+            # The score preset compares column 0 using its sibling in column 2.
+            column = 0 if self.owner.proxy.sort_mode() == "score" else 2
+            self.dataChanged.emit(self.index(first, column), self.index(last, 2),
+                                  [Role.DisplayRole, ROLE_SORT, Role.ToolTipRole])
+
+    def reset_pages(self, keep_cache=False, *, thumbnails_only=False):
+        self._score_flush.stop()
+        self._score_range = None
         self.beginResetModel()
+        if not self.suspended and not thumbnails_only:
+            self.pair_scores.reset(self.owner.pairs, self.owner._current_cfg_safe(),
+                                   self.owner.tasks.models, not keep_cache)
         self.requests = Requests()
         if not keep_cache:
             self.epoch += 1
@@ -130,7 +165,25 @@ class Table(QAbstractTableModel):
             self.cache_bytes = 0
         self.endResetModel()
 
+    def suspend_readers(self):
+        self.suspended = True
+        old = self.pool
+        self.pool = ThreadPoolExecutor(self.workers, "thumb")
+        self.pending.clear()
+        self.requests = Requests()
+        old.shutdown(wait=False, cancel_futures=True)
+        return old, self.pair_scores.clear()
+
+    def resume_readers(self):
+        self.suspended = False
+        self.requests = Requests()
+        self.owner._restart_scores()
+        for view in (self.owner.table, self.owner.listing, self.owner.editor_queue_view):
+            view.viewport().update()
+
     def _pump(self):
+        if self.suspended:
+            return
         while not self.closed and len(self.pending) < self.workers:
             request = self.requests.take()
             if request is None:
@@ -169,9 +222,11 @@ class Table(QAbstractTableModel):
         return 5
 
     def headerData(self, section, orientation, role):
+        if section == 4 and orientation == Qt.Orientation.Horizontal and role == Role.DisplayRole:
+            return ""
         if role == Role.DisplayRole and orientation == Qt.Orientation.Horizontal:
             headers = self.owner.trx(
-                ("#", "底图", "相似度", "顶图", "操作"),
+                ("#", "底图", "匹配度", "顶图", "操作"),
                 ("#", "Base", "Score", "Translation", "Actions"),
             )
             return headers[section] if 0 <= section < len(headers) else None
@@ -182,6 +237,14 @@ class Table(QAbstractTableModel):
             return None
         row, col = index.row(), index.column()
         pair = self.owner.pairs.rows[row]
+        if col == 2:
+            score = self.pair_scores.scores.get(row)
+            if role == ROLE_SORT:
+                return score if score is not None else -1.0
+            if role == Role.DisplayRole:
+                return f"{score * 100:.1f}%" if score is not None else ""
+            if role == Role.ToolTipRole and row in self.pair_scores.failed:
+                return self.owner.trx("匹配度计算失败，请查看日志", "Scoring failed. Check the log.")
         if role == ROLE_PAIR:
             return pair
         if role == ROLE_ROW_INDEX:
@@ -210,7 +273,26 @@ class Table(QAbstractTableModel):
             self._pump()
         return None
 
+    def watch_scroll(self, view):
+        """Defer cache misses until a drag pauses or the slider is released."""
+        timer = QTimer(view)
+        timer.setSingleShot(True)
+        timer.setInterval(75)
+        self._scroll_timers[view] = timer
+
+        def settle():
+            timer.stop()
+            view.viewport().update()
+
+        timer.timeout.connect(settle)
+        for bar in (view.verticalScrollBar(), view.horizontalScrollBar()):
+            bar.sliderMoved.connect(lambda _pos: timer.start())
+            bar.sliderReleased.connect(settle)
+
     def cell_thumbnail(self, page, view, index):
+        timer = self._scroll_timers.get(view)
+        if timer is not None and timer.isActive():
+            return self.cache.get((self.epoch, page.page_id, page.content_fingerprint, self.size))
         pixmap = self.thumbnail(page)
         if pixmap is None:
             key = (self.epoch, page.page_id, page.content_fingerprint, self.size)
@@ -253,7 +335,22 @@ class MatchSortProxy(QSortFilterProxyModel):
             self._sort_desc = order == Qt.SortOrder.DescendingOrder
         super().sort(column, order)
 
+    def filter_counts(self, mode, selected=()):
+        self.count_mode = mode
+        self.count_pages = frozenset(selected)
+        self.invalidateFilter()
+
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
+        mode = getattr(self, "count_mode", None)
+        if mode:
+            pair = self.sourceModel().index(source_row, 0, source_parent).data(ROLE_PAIR)
+            if pair is None:
+                return False
+            if mode == "selected":
+                if pair.raw.page_id not in self.count_pages:
+                    return False
+            elif (pair.top is not None and not pair.decision.excluded) != (mode == "matched"):
+                return False
         regex = self.filterRegularExpression()
         if not regex.pattern():
             return True
@@ -280,13 +377,17 @@ class MatchSortProxy(QSortFilterProxyModel):
             return lv < rv
         lp, rp = left.data(ROLE_PAIR), right.data(ROLE_PAIR)
         li, ri = left.data(ROLE_ROW_INDEX), right.data(ROLE_ROW_INDEX)
+        if self._sort_mode == "unmatched":
+            if (lp.top is None) != (rp.top is None):
+                return (lp.top is None) != self._sort_desc
+            return li < ri
         if self._sort_mode == "anomaly":
             owner = getattr(self.sourceModel(), "owner", None)
             return (_anomaly_rank(lp, owner, li), li) < (_anomaly_rank(rp, owner, ri), ri)
         if self._sort_mode == "locked":
             return (0 if lp.decision.locked else 1, li) < (0 if rp.decision.locked else 1, ri)
-        ls = lp.decision.score if lp.decision.score is not None else -1.0
-        rs = rp.decision.score if rp.decision.score is not None else -1.0
+        ls = left.siblingAtColumn(2).data(ROLE_SORT)
+        rs = right.siblingAtColumn(2).data(ROLE_SORT)
         return (ls, li) < (rs, ri)
 
 
@@ -300,11 +401,58 @@ class Candidates(QAbstractListModel):
         self.current_row = -1
 
     def select_page(self, i):
+        self.cancel_scores()
         self.beginResetModel()
         self.current_row = i
         rows = self.owner.pairs.rows
         self.items = self.owner.pairs.candidates(i) if 0 <= i < len(rows) else []
+        if self.items and self.owner.candidate.visibility_btn.isChecked():
+            occupied = {pair.top.page_id for pair in rows if pair.top is not None}
+            if rows[i].top is not None:
+                occupied.discard(rows[i].top.page_id)
+            self.items = [(page, score) for page, score in self.items if page.page_id not in occupied]
+        self._original_pages = [page for page, _ in self.items]
+        if self.items:
+            self.owner.model.pair_scores.score_candidates(rows[i].raw, self.items, self._set_score)
+        self.items.sort(key=self._score_order)
+        self.pending_scores = {page.page_id for page, value in self.items if value is None}
+        self._positions = {page.page_id: n for n, (page, _) in enumerate(self.items)}
         self.endResetModel()
+
+    def cancel_scores(self):
+        if hasattr(self, "_sort_timer"):
+            self._sort_timer.stop()
+        self.owner.model.pair_scores.cancel_candidates()
+
+    @staticmethod
+    def _score_order(item):
+        return (item[1] is None, -(item[1] or 0))
+
+    def _sort_scores(self):
+        ordered = sorted(self.items, key=self._score_order)
+        if all(a is b for a, b in zip(self.items, ordered)):
+            return
+        self.layoutAboutToBeChanged.emit()
+        indices = self.persistentIndexList()
+        ids = [self.items[idx.row()][0].page_id for idx in indices]
+        self.items = ordered
+        self._positions = {page.page_id: n for n, (page, _) in enumerate(ordered)}
+        self.changePersistentIndexList(indices, [self.index(self._positions[pid], 0) for pid in ids])
+        self.layoutChanged.emit()
+
+    def _set_score(self, row, score):
+        from PyQt6.QtCore import QTimer
+        row = self._positions[self._original_pages[row].page_id]
+        self.pending_scores.discard(self.items[row][0].page_id)
+        if not hasattr(self, "_sort_timer"):
+            self._sort_timer = QTimer(self)
+            self._sort_timer.setSingleShot(True)
+            self._sort_timer.timeout.connect(self._sort_scores)
+        if not self._sort_timer.isActive():
+            self._sort_timer.start(150)
+        self.items[row] = (self.items[row][0], score)
+        idx = self.index(row, 0)
+        self.dataChanged.emit(idx, idx, [ROLE_CAND_SCORE, Role.DisplayRole])
 
     def rowCount(self, parent=None):
         return len(self.items)
@@ -339,7 +487,7 @@ class Candidates(QAbstractListModel):
 
 
 class EditorQueueModel(QAbstractListModel):
-    """Virtual page queue model for the editor's right-hand 256px sidebar."""
+    """Source-indexed editor queue. Filtering never changes the book."""
 
     def __init__(self, owner):
         super().__init__(owner)
@@ -347,6 +495,11 @@ class EditorQueueModel(QAbstractListModel):
         self._descending = False
         self._order = range(0)
         self._saved_ids: set = set()
+        self._load_failures = {}
+        self.filter_mode = None
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.timeout.connect(self._refilter)
         self.by_id = {}
 
     def _tr(self, cn: str, en: str) -> str:
@@ -356,24 +509,67 @@ class EditorQueueModel(QAbstractListModel):
     def refresh(self) -> None:
         self.beginResetModel()
         pages = self.owner.pairs.pages
+        self.filter_mode = None
         self.by_id = {page.page_id: i for i, page in enumerate(pages)}
         self._set_order()
         self.endResetModel()
         self.reindex()
 
-    def _set_order(self):
+    def _ordered_rows(self):
         order = range(len(self.owner.pairs.pages))
-        self._order = order[::-1] if self._descending else order
+        if self._descending:
+            order = order[::-1]
+        if not self.filter_mode:
+            return order
+        return tuple(i for i in order if self._kind(self.owner.pairs.rows[i]) == self.filter_mode)
+
+    def _set_order(self):
+        self._order = self._ordered_rows()
+
+    def set_filter(self, mode):
+        self.filter_mode = mode
+        self._refilter(force=True)
+
+    def invalidate_status(self):
+        if self.filter_mode and not self._filter_timer.isActive():
+            self._filter_timer.start(60)
+
+    def _refilter(self, force=False):
+        order = self._ordered_rows()
+        if force or order != self._order:
+            self.beginResetModel()
+            self._order = order
+            self.endResetModel()
+            self.owner._sync_ed_queue(self.owner.canvas.doc)
 
     def _install_saved(self, saved):
         self._saved_ids = saved
+        self.invalidate_status()
         if self._order:
             self.dataChanged.emit(self.index(0), self.index(len(self._order) - 1), [ROLE_QUEUE_STATUS])
 
+    def load_failed(self, pair):
+        return self._load_failures.get(pair.raw.page_id) == pair
+
+    def mark_unavailable(self, pair, *, failed):
+        page_id = pair.raw.page_id
+        if failed:
+            self._load_failures[page_id] = pair
+        else:
+            self._load_failures.pop(page_id, None)
+            self._saved_ids.discard(page_id)
+            self.owner.saved_pages.discard(page_id)
+        self._notify_status(page_id)
+
     def mark_saved(self, page_id) -> None:
-        if page_id in self._saved_ids:
+        previous = self._load_failures.pop(page_id, None)
+        if page_id in self._saved_ids and previous is None:
             return
         self._saved_ids.add(page_id)
+        self._notify_status(page_id)
+
+    def _notify_status(self, page_id):
+        self.invalidate_status()
         src_idx = self.by_id.get(page_id)
         if src_idx is None:
             return
@@ -385,6 +581,7 @@ class EditorQueueModel(QAbstractListModel):
     def reindex(self):
         files = self.owner.files
         files.cancel("project_index")
+        self._load_failures.clear()
         self._install_saved(set())
         output = self.owner.paths[2].text().strip()
         pages = tuple(self.owner.pairs.pages)
@@ -412,23 +609,48 @@ class EditorQueueModel(QAbstractListModel):
     def rowCount(self, parent=None):
         return len(self._order)
 
-    def _queue_status(self, pair) -> tuple[str, str]:
-        page_id = pair.raw.page_id
-        saves = getattr(self.owner, "saves", None)
-        if saves is not None and any(it.raw.page_id == page_id for it in saves.failed.values()):
-            return (self._tr("保存失败", "Save failed"), "low")
-        canvas = getattr(self.owner, "canvas", None)
-        doc = getattr(canvas, "doc", None) if canvas is not None else None
-        if doc is not None and doc.raw.page_id == page_id and doc.dirty:
-            return (self._tr("未保存", "Unsaved"), "mid")
-        identity = getattr(self.owner, "identity", None)
-        if identity == page_id or (doc is not None and doc.raw.page_id == page_id):
-            return (self._tr("当前", "Current"), "accent")
-        if page_id in self._saved_ids or page_id in self.owner.saved_pages:
-            return (self._tr("已保存", "Saved"), "high")
+    def _kind(self, pair):
+        pid = pair.raw.page_id
+        owner = self.owner
+        saves = getattr(owner, "saves", None)
+        if saves and any(item.raw.page_id == pid for item in saves.failed.values()):
+            return "failed"
+        doc = getattr(getattr(owner, "canvas", None), "doc", None)
+        if doc and doc.raw.page_id == pid and doc.dirty:
+            return "dirty"
+        result = getattr(owner, "_row_results", {}).get(pid)
+        if result and result[0] == pair and result[1] == "failed":
+            return "failed"
         if pair.decision.excluded:
-            return (self._tr("已排除", "Excluded"), "low")
-        return (self._tr("待重嵌", "Pending"), "neutral")
+            return "excluded"
+        if self.load_failed(pair):
+            return "failed"
+        if pid in self._saved_ids or pid in owner.saved_pages:
+            return "saved"
+        return "pending"
+
+    def _queue_status(self, pair):
+        pid = pair.raw.page_id
+        kind = self._kind(pair)
+        if kind == "failed":
+            return self._tr("失败", "Failed"), "low"
+        if kind == "dirty":
+            return self._tr("未保存", "Unsaved"), "mid"
+        entry = self.owner._row_results.get(pid)
+        active = entry and entry[0] == pair and entry[1] in ("running", "saving", "retrying")
+        if self.owner.identity == pid and self.owner.canvas.doc is None and (
+            self.owner._batch_load_pending or (self.owner.tasks.current and self.owner.tasks.current[0] == "preview")
+        ):
+            return self._tr("加载中", "Loading"), "loading"
+        if active:
+            if self.owner.flow.paused.is_set():
+                return self._tr("暂停", "Paused"), "mid"
+            return self._tr("处理中", "Processing"), "loading"
+        if kind == "saved":
+            return self._tr("已保存", "Saved"), "high"
+        if kind == "excluded":
+            return self._tr("已排除", "Excluded"), "neutral"
+        return self._tr("待重嵌", "Pending"), "pending"
 
     def data(self, index, role=Role.DisplayRole):
         if not index.isValid() or not (0 <= index.row() < len(self._order)):
@@ -448,7 +670,13 @@ class EditorQueueModel(QAbstractListModel):
         if role == ROLE_QUEUE_STATUS:
             return self._queue_status(pair)
         if role == Role.DisplayRole:
-            return f"#{src_idx + 1} {pair.raw.display_name}"
+            return pair.raw.display_name
         if role == Role.ToolTipRole:
-            return pair.raw.relative_path
+            entry = self.owner._row_results.get(pair.raw.page_id)
+            if entry and entry[0] == pair and entry[1] == "failed":
+                return str(entry[2])
+            for item in self.owner.saves.failed.values():
+                if item.raw.page_id == pair.raw.page_id:
+                    return self._tr("保存失败，可在更多菜单重试", "Save failed. Retry from More.")
+            return f"{pair.raw.relative_path} · {self._queue_status(pair)[0]}"
         return None

@@ -15,7 +15,7 @@ from PyQt6.QtCore import (
     QVariantAnimation,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
@@ -41,6 +41,7 @@ from .anim import (
     driver_for,
 )
 from .rail_icons import draw_rail_item
+from .transport import icon_color, tool_svg
 from .theme import DARK_PALETTE, MONO_FONT, Palette
 
 
@@ -113,12 +114,13 @@ class ToggleSwitch(QCheckBox):
             painter.setBrush(QColor(p.accent))
             painter.setPen(Qt.PenStyle.NoPen)
         else:
-            painter.setBrush(QColor(p.checkbox_border))
-            painter.setPen(QPen(QColor(p.checkbox_border), 1.0))
+            off_track = QColor("#393637" if p.dark else p.checkbox_border)
+            painter.setBrush(off_track)
+            painter.setPen(QPen(off_track, 1.0))
         painter.drawRoundedRect(track_rect, 11.0, 11.0)
         thumb_x = 2.0 + self._pos * 18.0
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#ffffff"))
+        painter.setBrush(QColor(p.accent_text if self.isChecked() else "#ffffff"))
         painter.drawEllipse(QRectF(thumb_x, 2.0, 18.0, 18.0))
 
 
@@ -144,10 +146,12 @@ class StepperControl(QFrame):
         layout.setSpacing(6)
         self._prefix = QLabel(prefix)
         self._prefix.setVisible(bool(prefix))
-        self._dec_btn = QPushButton("−")
+        self._dec_btn = QPushButton()
+        self._dec_btn.setAccessibleName("减少 / Decrease")
         self._dec_btn.setFixedSize(24, 22)
         self._dec_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._inc_btn = QPushButton("+")
+        self._inc_btn = QPushButton()
+        self._inc_btn.setAccessibleName("增加 / Increase")
         self._inc_btn.setFixedSize(24, 22)
         self._inc_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._spin = self._make_spinbox(float_mode)
@@ -213,18 +217,25 @@ class StepperControl(QFrame):
             f"QFrame#stepperControl {{ background-color: {palette.bg_panel}; "
             f"border: 1px solid {palette.border}; border-radius: 8px; }}"
         )
-        self._prefix.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
+        self._prefix.setStyleSheet(f"color: {palette.text_main}; background: transparent;")
+        for button, name in ((self._dec_btn, "minus"), (self._inc_btn, "plus")):
+            pixmap = QPixmap(48, 48)
+            pixmap.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pixmap)
+            tool_svg(name, palette).render(painter)
+            painter.end()
+            button.setIcon(QIcon(pixmap))
+            button.setIconSize(QSize(16, 16))
         btn_qss = (
-            f"QPushButton {{ background-color: {palette.bg_hover}; color: {palette.text_main}; "
-            f"border: none; border-radius: 4px; padding: 0px; }}"
-            f"QPushButton:hover {{ border: 1px solid {palette.border}; }}"
+            "QPushButton { background: transparent; border: none; border-radius: 5px; padding: 0; }"
+            f"QPushButton:hover {{ background: {palette.bg_hover}; }}"
             f"QPushButton:disabled {{ color: {palette.text_subtle}; }}"
         )
         self._dec_btn.setStyleSheet(btn_qss)
         self._inc_btn.setStyleSheet(btn_qss)
         self._spin.setStyleSheet(
             f"background: transparent; border: none; padding: 1px 4px; "
-            f"color: {palette.text_main}; font-family: {MONO_FONT}; font-weight: 600;"
+            f"color: {palette.text_main}; font-family: {MONO_FONT};"
         )
 
 
@@ -236,7 +247,11 @@ class SliderTrack(QSlider):
         self._palette = palette or DARK_PALETTE
         self.setFixedHeight(20)
         self.setMinimumWidth(96)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        event.ignore()
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
@@ -300,11 +315,14 @@ class BrushSlider(QWidget):
         unit: str = "",
         palette: Palette | None = None,
         parent: QWidget | None = None,
+        *,
+        show_steppers: bool = True,
     ):
         super().__init__(parent)
         self._palette = palette or DARK_PALETTE
         self._step = max(1, step)
         self._unit = unit
+        self._show_steppers = bool(show_steppers)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
@@ -312,19 +330,36 @@ class BrushSlider(QWidget):
         self._label.setVisible(bool(label))
         self._dec_btn = QPushButton("−")
         self._dec_btn.setFixedSize(24, 24)
+        self._dec_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._dec_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.track = SliderTrack(self._palette)
         self.track.setRange(minimum, maximum)
+        self.track.setSingleStep(self._step)
+        self.track.setPageStep(self._step)
         self._inc_btn = QPushButton("+")
         self._inc_btn.setFixedSize(24, 24)
+        self._inc_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._inc_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._readout = QLabel()
-        self._readout.setFixedWidth(40)
+        self._readout = QSpinBox()
+        self._readout.setRange(minimum, maximum)
+        self._readout.setSingleStep(self._step)
+        self._readout.setSuffix(unit)
+        self._readout.setAccessibleName(label)
+        self._readout.setKeyboardTracking(False)
+        self._readout.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self._readout.setFixedWidth(54)
+        self._readout.valueChanged.connect(self.track.setValue)
         self._readout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self._label)
-        layout.addWidget(self._dec_btn)
+        if self._show_steppers:
+            layout.addWidget(self._dec_btn)
+        else:
+            self._dec_btn.hide()
         layout.addWidget(self.track, 1)
-        layout.addWidget(self._inc_btn)
+        if self._show_steppers:
+            layout.addWidget(self._inc_btn)
+        else:
+            self._inc_btn.hide()
         layout.addWidget(self._readout)
         self._dec_btn.clicked.connect(lambda: self.setValue(self.value() - self._step))
         self._inc_btn.clicked.connect(lambda: self.setValue(self.value() + self._step))
@@ -332,14 +367,25 @@ class BrushSlider(QWidget):
         self.setValue(value)
         self.apply_palette(self._palette)
 
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if not self.isEnabled():
+            return
+        delta = event.angleDelta().y() or event.pixelDelta().y()
+        if delta:
+            self.setValue(self.value() + (self._step if delta > 0 else -self._step))
+            event.accept()
+            return
+        super().wheelEvent(event)
+
     def set_compact(self, compact: bool):
-        self._dec_btn.setVisible(not compact)
-        self._inc_btn.setVisible(not compact)
+        show_btns = self._show_steppers and not compact
+        self._dec_btn.setVisible(show_btns)
+        self._inc_btn.setVisible(show_btns)
         self.track.setMinimumWidth(28 if compact else 52)
-        self.layout().setSpacing(3 if compact else 6)
+        self.layout().setSpacing(4 if compact else 6)
 
     def _on_track_changed(self, value: int) -> None:
-        self._readout.setText(f"{value}{self._unit}")
+        self._readout.setValue(value)
         self.valueChanged.emit(value)
 
     def value(self) -> int:
@@ -348,11 +394,12 @@ class BrushSlider(QWidget):
     def setValue(self, value: int) -> None:  # noqa: N802
         clamped = max(self.track.minimum(), min(self.track.maximum(), int(value)))
         self.track.setValue(clamped)
-        self._readout.setText(f"{clamped}{self._unit}")
+        self._readout.setValue(clamped)
 
     def setRange(self, minimum: int, maximum: int) -> None:  # noqa: N802
+        self._readout.setRange(minimum, maximum)
         self.track.setRange(minimum, maximum)
-        self._readout.setText(f"{self.track.value()}{self._unit}")
+        self._readout.setValue(self.track.value())
 
     def setEnabled(self, enabled: bool) -> None:  # noqa: N802
         super().setEnabled(enabled)
@@ -362,7 +409,9 @@ class BrushSlider(QWidget):
         self._palette = palette
         self._label.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
         self._readout.setStyleSheet(
-            f"color: {palette.text_main}; font-family: {MONO_FONT}; background: transparent;"
+            f"QSpinBox {{color: {palette.text_main}; font-family: {MONO_FONT}; background: transparent;"
+            "border: 1px solid transparent; padding: 1px 3px; border-radius: 4px;}"
+            f"QSpinBox:hover, QSpinBox:focus {{border-color: {palette.accent};}}"
         )
         btn_qss = (
             f"QPushButton {{ background-color: {palette.bg_card}; color: {palette.text_main}; "
@@ -405,7 +454,7 @@ class StatusPill(QLabel):
         bg, fg, border = mapping.get(tone, mapping["neutral"])
         self.setStyleSheet(
             f"background-color: {bg}; color: {fg}; border: {border}; "
-            f"border-radius: 6px; padding: 2px 8px; font-weight: 600;"
+            f"border-radius: 6px; padding: 2px 8px;"
         )
 
     def apply_palette(self, palette: Palette) -> None:
@@ -474,7 +523,8 @@ class FolderCard(QFrame):
         label = self._prefix
         if self._path:
             label += ': ' + (Path(self._path).name or self._path)
-        draw_rail_item(painter, self.rect(), self.glyph, label, QColor(fg), self.reveal, self._gesture.phase())
+        draw_rail_item(painter, self.rect(), self.glyph, label, QColor(fg), self.reveal,
+                       self._gesture.phase(), glyph_color=QColor(icon_color(self._palette)))
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
@@ -571,7 +621,7 @@ class NavButton(QPushButton):
                 painter.drawRoundedRect(QRectF(self.rect()), 8.0, 8.0)
         else:
             if checked or self._hovered:
-                bg = QColor(p.bg_hover)
+                bg = QColor(p.selected_bg if checked else p.bg_hover)
                 if not checked:
                     bg.setAlpha(140)
                 painter.setBrush(bg)
@@ -582,16 +632,325 @@ class NavButton(QPushButton):
                 painter.setPen(Qt.PenStyle.NoPen)
                 bar_y = (self.height() - 16.0) / 2.0
                 painter.drawRoundedRect(QRectF(8.0, bar_y, 3.0, 16.0), 2.0, 2.0)
-        font = QFont(self.font())
-        font.setWeight(QFont.Weight.DemiBold if checked else QFont.Weight.Normal)
-        painter.setFont(font)
         fg = p.accent_text_fg if checked else (p.text_main if self._hovered or self.hasFocus() else p.text_muted)
         phase = self._gesture.phase() if self._gesture else 0.0
-        draw_rail_item(painter, self.rect(), self.glyph, self.text(), QColor(fg), self.reveal, phase)
+        draw_rail_item(painter, self.rect(), self.glyph, self.text(), QColor(fg), self.reveal, phase,
+                       glyph_color=QColor(icon_color(p)))
+
+
+class SegmentedControl(QFrame):
+    """Pill segmented switcher with Lucide icons and animated sliding active pill."""
+
+    currentIndexChanged = pyqtSignal(int)
+
+    def __init__(
+        self,
+        items: list[tuple[str, object, str]],
+        value: object = None,
+        palette: Palette | None = None,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self._palette = palette or DARK_PALETTE
+        self._items = list(items)
+        self._index = 0
+        self._hovered = -1
+        self._anim_pos = 0.0
+        self.setFixedHeight(42)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(160)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim)
+        idx = self.findData(value)
+        if idx >= 0:
+            self._index = idx
+            self._anim_pos = float(idx)
+
+    def _on_anim(self, val: object) -> None:
+        self._anim_pos = float(val)
+        self.update()
+
+    def currentIndex(self) -> int:  # noqa: N802
+        return self._index
+
+    def currentData(self) -> object:  # noqa: N802
+        if 0 <= self._index < len(self._items):
+            return self._items[self._index][1]
+        return None
+
+    def findData(self, value: object) -> int:  # noqa: N802
+        for idx, (_label, data, _icon) in enumerate(self._items):
+            if data == value:
+                return idx
+        return -1
+
+    def setCurrentIndex(self, index: int) -> None:  # noqa: N802
+        if not (0 <= index < len(self._items)) or index == self._index:
+            return
+        self._index = index
+        self._anim.stop()
+        if not _should_animate(self):
+            self._anim_pos = float(index)
+            self.update()
+        else:
+            self._anim.setStartValue(self._anim_pos)
+            self._anim.setEndValue(float(index))
+            self._anim.start()
+        self.currentIndexChanged.emit(index)
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        self.update()
+
+    def _segment_at(self, x: float) -> int:
+        count = len(self._items)
+        if count <= 0:
+            return -1
+        inner_w = max(1.0, self.width() - 6.0)
+        return max(0, min(count - 1, int((x - 3.0) / (inner_w / count))))
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        seg = self._segment_at(event.position().x())
+        if seg != self._hovered:
+            self._hovered = seg
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._hovered != -1:
+            self._hovered = -1
+            self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            seg = self._segment_at(event.position().x())
+            if seg >= 0:
+                self.setCurrentIndex(seg)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        count = len(self._items)
+        if count <= 0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p = self._palette
+        outer = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        shell_bg = "#070708" if p.dark else p.bg_hover
+        painter.setBrush(QColor(shell_bg))
+        painter.setPen(QPen(QColor(p.border), 1.0))
+        painter.drawRoundedRect(outer, 14.0, 14.0)
+
+        pad = 3.0
+        seg_w = (self.width() - pad * 2.0) / count
+        seg_h = self.height() - pad * 2.0
+        if 0 <= self._hovered < count and self._hovered != self._index:
+            hover_rect = QRectF(pad + self._hovered * seg_w, pad, seg_w, seg_h)
+            hover_bg = QColor("#1a181a" if p.dark else "#e6e8ec")
+            painter.setBrush(hover_bg)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(hover_rect, 11.0, 11.0)
+
+        pill_rect = QRectF(pad + self._anim_pos * seg_w, pad, seg_w, seg_h)
+        painter.setBrush(QColor(p.primary))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(pill_rect, 11.0, 11.0)
+
+        icon_sz = 15.0
+        gap = 6.0
+        metrics = painter.fontMetrics()
+        show_icons = all(metrics.horizontalAdvance(text) + icon_sz + gap + 8 <= seg_w
+                         for text, _, icon in self._items if icon)
+        for idx, (label, _data, icon_name) in enumerate(self._items):
+            active = idx == self._index
+            hovered = idx == self._hovered
+            fg = p.accent_text if active else (p.text_main if hovered else p.text_muted)
+            show_icon = show_icons and icon_name
+            if not show_icon:
+                label = metrics.elidedText(label, Qt.TextElideMode.ElideRight, max(0, int(seg_w) - 4))
+            text_w = metrics.horizontalAdvance(label)
+            total_w = (icon_sz + gap if show_icon else 0.0) + text_w
+            rect = QRectF(pad + idx * seg_w, pad, seg_w, seg_h)
+            start_x = rect.center().x() - total_w / 2.0
+            if show_icon:
+                icon_rect = QRectF(start_x, rect.center().y() - icon_sz / 2.0, icon_sz, icon_sz)
+                tool_svg(icon_name, p, color=fg).render(painter, icon_rect)
+                start_x += icon_sz + gap
+            painter.setPen(QColor(fg))
+            text_rect = QRectF(start_x, rect.top(), text_w + 2.0, rect.height())
+            painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
+
+
+class _FlatSliderTrack(QSlider):
+    """Minimal 4px flat slider track with accent fill and 14px circular thumb."""
+
+    def __init__(self, palette: Palette | None = None, parent: QWidget | None = None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self._palette = palette or DARK_PALETTE
+        self.setFixedHeight(24)
+        self.setMinimumWidth(100)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        event.ignore()
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        self.update()
+
+    def _value_from_x(self, x: float) -> int:
+        span = max(1, self.maximum() - self.minimum())
+        usable = max(1.0, self.width() - 14.0)
+        ratio = max(0.0, min(1.0, (x - 7.0) / usable))
+        return round(self.minimum() + ratio * span)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            self.setValue(self._value_from_x(event.position().x()))
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if event.buttons() & Qt.MouseButton.LeftButton and self.isEnabled():
+            self.setValue(self._value_from_x(event.position().x()))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if not self.isEnabled():
+            painter.setOpacity(0.45)
+        p = self._palette
+        span = max(1, self.maximum() - self.minimum())
+        ratio = max(0.0, min(1.0, (self.value() - self.minimum()) / span))
+        track_h = 4.0
+        track_y = (self.height() - track_h) / 2.0
+        track_bg = QColor("#2d2b2e" if p.dark else "#d8dbe0")
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(track_bg)
+        painter.drawRoundedRect(QRectF(0.0, track_y, self.width(), track_h), 2.0, 2.0)
+
+        thumb_d = 14.0
+        thumb_cx = 7.0 + ratio * max(0.0, self.width() - thumb_d)
+        if ratio > 0.0:
+            fill = QColor(p.accent)
+            fill.setAlpha(215)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(QRectF(0.0, track_y, thumb_cx, track_h), 2.0, 2.0)
+
+        thumb_y = (self.height() - thumb_d) / 2.0
+        thumb_fill = QColor("#d4d1d3" if p.dark else "#ffffff")
+        thumb_ring = QColor("#0e0d0d" if p.dark else p.border)
+        painter.setBrush(thumb_fill)
+        painter.setPen(QPen(thumb_ring, 1.0))
+        painter.drawEllipse(QRectF(thumb_cx - thumb_d / 2.0, thumb_y, thumb_d, thumb_d))
+
+
+class SettingSlider(QWidget):
+    """Full-width minimal settings slider with right-aligned mono readout."""
+
+    valueChanged = pyqtSignal(object)
+
+    def __init__(
+        self,
+        palette: Palette | None = None,
+        *,
+        float_mode: bool = False,
+        decimals: int = 2,
+        unit: str = "",
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self._palette = palette or DARK_PALETTE
+        self._float_mode = float_mode
+        self._decimals = max(0, decimals) if float_mode else 0
+        self._scale = 10 ** self._decimals if float_mode else 1
+        self._unit = unit
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+        self.track = _FlatSliderTrack(self._palette, self)
+        self._readout = QLabel(self)
+        self._readout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._readout.setMinimumWidth(46)
+        layout.addWidget(self.track, 1)
+        layout.addWidget(self._readout)
+        self.track.valueChanged.connect(self._on_track)
+        self.apply_palette(self._palette)
+
+    def _format(self, val: int | float) -> str:
+        text = f"{float(val):.{self._decimals}f}" if self._float_mode else str(int(round(val)))
+        return f"{text}{self._unit}" if self._unit else text
+
+    def _on_track(self, raw: int) -> None:
+        val: int | float = round(raw / self._scale, self._decimals) if self._float_mode else int(raw)
+        self._readout.setText(self._format(val))
+        self.valueChanged.emit(val)
+
+    def value(self) -> int | float:
+        raw = self.track.value()
+        return round(raw / self._scale, self._decimals) if self._float_mode else int(raw)
+
+    def setValue(self, value: int | float) -> None:  # noqa: N802
+        raw = round(float(value) * self._scale) if self._float_mode else int(round(value))
+        clamped = max(self.track.minimum(), min(self.track.maximum(), raw))
+        prev = self.track.blockSignals(True)
+        self.track.setValue(clamped)
+        self.track.blockSignals(prev)
+        self._readout.setText(self._format(self.value()))
+
+    def setRange(self, lo: int | float, hi: int | float) -> None:  # noqa: N802
+        if self._float_mode:
+            self.track.setRange(round(float(lo) * self._scale), round(float(hi) * self._scale))
+        else:
+            self.track.setRange(int(lo), int(hi))
+        self._readout.setText(self._format(self.value()))
+
+    def setSingleStep(self, step: int | float) -> None:  # noqa: N802
+        raw = max(1, round(float(step) * self._scale)) if self._float_mode else max(1, int(step))
+        self.track.setSingleStep(raw)
+
+    def setDecimals(self, decimals: int) -> None:  # noqa: N802
+        if not self._float_mode:
+            return
+        cur = float(self.value())
+        lo = self.track.minimum() / self._scale
+        hi = self.track.maximum() / self._scale
+        self._decimals = max(0, int(decimals))
+        self._scale = 10 ** self._decimals
+        self.setRange(lo, hi)
+        self.setValue(cur)
+
+    def setEnabled(self, enabled: bool) -> None:  # noqa: N802
+        super().setEnabled(enabled)
+        self._sync_readout_style()
+
+    def _sync_readout_style(self) -> None:
+        fg = self._palette.text_main if self.isEnabled() else self._palette.text_subtle
+        self._readout.setStyleSheet(
+            f"color: {fg}; font-family: {MONO_FONT}; background: transparent;"
+        )
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        self.track.apply_palette(palette)
+        self._sync_readout_style()
 
 
 class SettingRow(QWidget):
-    """Single horizontal settings row (18x12px padding) with optional divider."""
+    """Single horizontal settings row with optional divider and spacious split layout."""
 
     def __init__(
         self,
@@ -600,23 +959,60 @@ class SettingRow(QWidget):
         tooltip: str = "",
         palette: Palette | None = None,
         parent: QWidget | None = None,
+        *,
+        spacious: bool = False,
     ):
         super().__init__(parent)
         self._palette = palette or DARK_PALETTE
         self._has_divider = False
+        self._spacious = bool(spacious)
         self.widget = widget
+        self._desc: QLabel | None = None
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(18, 12, 18, 12)
-        layout.setSpacing(16)
-        self._title = QLabel(title)
-        self._title.setObjectName("subTitle")
-        self._title.setWordWrap(True)
-        if tooltip:
-            self._title.setToolTip(tooltip)
-        layout.addWidget(self._title)
-        if widget.sizePolicy().horizontalPolicy() != QSizePolicy.Policy.Expanding:
-            layout.addStretch(1)
-        layout.addWidget(widget)
+        if self._spacious:
+            layout.setContentsMargins(22, 14, 22, 14)
+            layout.setSpacing(28)
+            left = QWidget(self)
+            left_col = QVBoxLayout(left)
+            left_col.setContentsMargins(0, 0, 0, 0)
+            left_col.setSpacing(5)
+            self._title = QLabel(title, left)
+            self._title.setObjectName("settingRowTitle")
+            self._title.setWordWrap(True)
+            left_col.addWidget(self._title)
+            if tooltip:
+                self._desc = QLabel(tooltip, left)
+                self._desc.setObjectName("settingRowDesc")
+                self._desc.setWordWrap(True)
+                left_col.addWidget(self._desc)
+            left_col.addStretch(0)
+            layout.addWidget(left, 44, Qt.AlignmentFlag.AlignVCenter)
+
+            right = QWidget(self)
+            right_box = QHBoxLayout(right)
+            right_box.setContentsMargins(0, 0, 0, 0)
+            right_box.setSpacing(0)
+            expand = isinstance(
+                widget, (QComboBox, SegmentedControl, SettingSlider)
+            ) or widget.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Expanding
+            if expand:
+                right_box.addWidget(widget, 1)
+            else:
+                right_box.addWidget(widget, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                right_box.addStretch(1)
+            layout.addWidget(right, 56, Qt.AlignmentFlag.AlignVCenter)
+        else:
+            layout.setContentsMargins(18, 12, 18, 12)
+            layout.setSpacing(16)
+            self._title = QLabel(title)
+            self._title.setObjectName("settingLabel")
+            self._title.setWordWrap(True)
+            if tooltip:
+                self._title.setToolTip(tooltip)
+            layout.addWidget(self._title)
+            if widget.sizePolicy().horizontalPolicy() != QSizePolicy.Policy.Expanding:
+                layout.addStretch(1)
+            layout.addWidget(widget)
         self.apply_palette(self._palette)
 
     def set_divider(self, visible: bool) -> None:
@@ -625,7 +1021,8 @@ class SettingRow(QWidget):
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
-        self._title.setStyleSheet(f"color: {palette.text_main}; background: transparent;")
+        if not self._spacious:
+            self._title.setStyleSheet(f"color: {palette.text_main}; background: transparent;")
         if hasattr(self.widget, "apply_palette"):
             self.widget.apply_palette(palette)
         self.update()
@@ -635,19 +1032,29 @@ class SettingRow(QWidget):
         if not self._has_divider:
             return
         painter = QPainter(self)
-        painter.setPen(QPen(QColor(self._palette.border), 1.0))
+        color = self._palette.border_row if self._spacious else self._palette.border
+        painter.setPen(QPen(QColor(color), 1.0))
         y = self.height() - 1
-        painter.drawLine(0, y, self.width(), y)
+        inset = 24 if self._spacious else 0
+        painter.drawLine(inset, y, self.width() - inset, y)
 
 
 class SettingCard(QFrame):
-    """12px-radius grouped settings card that manages row dividers automatically."""
+    """Grouped settings card that manages row dividers automatically."""
 
-    def __init__(self, palette: Palette | None = None, parent: QWidget | None = None):
+    def __init__(
+        self,
+        palette: Palette | None = None,
+        parent: QWidget | None = None,
+        *,
+        spacious: bool = False,
+    ):
         super().__init__(parent)
         self._palette = palette or DARK_PALETTE
+        self._spacious = bool(spacious)
         self._rows: list[SettingRow] = []
         self.setObjectName("settingCard")
+        self.setProperty("spacious", "true" if self._spacious else "false")
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(0)
@@ -656,7 +1063,7 @@ class SettingCard(QFrame):
     def add_row(self, title: str, widget: QWidget, tooltip: str = "") -> SettingRow:
         if self._rows:
             self._rows[-1].set_divider(True)
-        row = SettingRow(title, widget, tooltip, self._palette, self)
+        row = SettingRow(title, widget, tooltip, self._palette, self, spacious=self._spacious)
         row.set_divider(False)
         self._rows.append(row)
         self._layout.addWidget(row)
@@ -664,9 +1071,11 @@ class SettingCard(QFrame):
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
+        radius = 16 if self._spacious else 12
+        bg = ("#0b0b0c" if palette.dark else palette.bg_card) if self._spacious else palette.bg_card
         self.setStyleSheet(
-            f"QFrame#settingCard {{ background-color: {palette.bg_card}; "
-            f"border: 1px solid {palette.border}; border-radius: 12px; }}"
+            f"QFrame#settingCard {{ background-color: {bg}; "
+            f"border: 1px solid {palette.border}; border-radius: {radius}px; }}"
         )
         for row in self._rows:
             row.apply_palette(palette)
@@ -677,16 +1086,23 @@ class SubTabBar(QWidget):
 
     currentChanged = pyqtSignal(int)
 
-    def __init__(self, palette: Palette | None = None, parent: QWidget | None = None):
+    def __init__(
+        self,
+        palette: Palette | None = None,
+        parent: QWidget | None = None,
+        *,
+        show_bottom_line: bool = True,
+    ):
         super().__init__(parent)
         self._palette = palette or DARK_PALETTE
+        self._show_bottom_line = bool(show_bottom_line)
         self._tabs: list[QPushButton] = []
         self._current = -1
         self._driver: AnimationDriver | None = None
         self._anim_pos = 0.0
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 10)
-        self._layout.setSpacing(12)
+        self._layout.setSpacing(10)
         self._layout.addStretch(1)
         self.apply_palette(self._palette)
 
@@ -711,22 +1127,27 @@ class SubTabBar(QWidget):
             return
         pos = self._driver.anim.settings_tab.pos
         if abs(pos - self._anim_pos) > 1e-4:
+            old_x = self._indicator_x()
             self._anim_pos = pos
-            self.update()
+            new_x = self._indicator_x()
+            if old_x is not None and new_x is not None:
+                left = math.floor(min(old_x, new_x)) - 1
+                right = math.ceil(max(old_x, new_x)) + 29
+                self.update(left, self.height() - 4, right - left, 4)
 
     def add_tab(self, label: str) -> int:
         idx = len(self._tabs)
         btn = QPushButton(label, self)
         btn.setCheckable(True)
-        btn.setMinimumWidth(60)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.setMinimumWidth(44)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.clicked.connect(lambda: self.set_current_index(idx))
         self._layout.insertWidget(idx, btn)
         self._tabs.append(btn)
+        self._style_tab(btn)
         if self._current < 0:
             self.set_current_index(0)
-        else:
-            self._refresh_tab_styles()
         return idx
 
     def current_index(self) -> int:
@@ -737,14 +1158,12 @@ class SubTabBar(QWidget):
             return
         if index == self._current:
             self._tabs[index].setChecked(True)
-            if self._driver is not None:
-                self._driver.set_settings_target(index)
             return
         first_init = self._current < 0
+        if not first_init:
+            self._tabs[self._current].setChecked(False)
         self._current = index
-        for idx, btn in enumerate(self._tabs):
-            btn.setChecked(idx == index)
-        self._refresh_tab_styles()
+        self._tabs[index].setChecked(True)
         if self._driver is not None:
             if first_init:
                 self._driver.anim.settings_tab.snap(float(index))
@@ -757,21 +1176,18 @@ class SubTabBar(QWidget):
         self.update()
         self.currentChanged.emit(index)
 
-    def _refresh_tab_styles(self) -> None:
+    def _style_tab(self, btn: QPushButton) -> None:
         p = self._palette
-        for idx, btn in enumerate(self._tabs):
-            active = idx == self._current
-            weight = 600 if active else 400
-            fg = p.text_main if active else p.text_muted
-            btn.setStyleSheet(
-                f"QPushButton {{ background: transparent; border: none; padding: 2px 6px; "
-                f"color: {fg}; font-weight: {weight}; }}"
-                f"QPushButton:hover {{ color: {p.text_main}; }}"
-            )
+        btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; padding: 4px 6px; "
+            f"color: {p.text_muted}; font-weight: 400; }}"
+            f"QPushButton:checked, QPushButton:hover {{ color: {p.text_main}; }}"
+        )
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
-        self._refresh_tab_styles()
+        for btn in self._tabs:
+            self._style_tab(btn)
         self.update()
 
     def _indicator_x(self) -> float | None:
@@ -790,14 +1206,15 @@ class SubTabBar(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         p = self._palette
-        y = self.height() - 1
-        painter.setPen(QPen(QColor(p.border), 1.0))
-        painter.drawLine(0, y, self.width(), y)
+        if self._show_bottom_line:
+            y = self.height() - 1
+            painter.setPen(QPen(QColor(p.border), 1.0))
+            painter.drawLine(0, y, self.width(), y)
         ind_x = self._indicator_x()
         if ind_x is not None:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(p.accent))
-            painter.drawRoundedRect(QRectF(ind_x, self.height() - 3.0, 28.0, 2.5), 1.25, 1.25)
+            painter.drawRoundedRect(QRectF(ind_x, self.height() - 2.5, 28.0, 2.5), 1.25, 1.25)
 
 
 class AnimatedComboBox(QComboBox):
@@ -965,6 +1382,8 @@ class AnimatedMenu(QMenu):
         apply_dropdown_frame(
             self, self._target_rect, self._upward, opacity, slide_px, height_ratio, progress
         )
+        if progress >= 1.0:
+            self._animating = False
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._animating = False
