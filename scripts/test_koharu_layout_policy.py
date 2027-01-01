@@ -2276,6 +2276,90 @@ class LayoutBoundaryFixTests(unittest.TestCase):
         self.assertEqual(mask_mod.MASK_THRESH['dark_ink'], 110)
         self.assertEqual(mask_mod.MASK_THRESH['strong_diff'], 95)
 
+    def test_darkened_halftone_unchanged_sfx_is_not_masked(self):
+        h, w = 220, 220
+        yy, xx = np.indices((h, w))
+        # Crisp 2px halftone checkerboard in base vs darkened/crushed halftone in top
+        base_tone = np.where(((yy // 2) + (xx // 2)) % 2 == 0, 235, 18).astype(np.uint8)
+        top_tone = np.where(((yy // 2) + (xx // 2)) % 2 == 0, 62, 22).astype(np.uint8)
+        base = np.repeat(base_tone[:, :, None], 3, axis=2)
+        top = np.repeat(top_tone[:, :, None], 3, axis=2)
+        # Identical white-outlined SFX on left (unchanged)
+        for img in (base, top):
+            kl.cv2.line(img, (48, 52), (48, 152), (250, 250, 250), 14)
+            kl.cv2.line(img, (48, 96), (86, 96), (250, 250, 250), 14)
+            kl.cv2.line(img, (48, 52), (48, 152), (14, 14, 14), 6)
+            kl.cv2.line(img, (48, 96), (86, 96), (14, 14, 14), 6)
+        # Genuine translated text on right (changed on the same darkened screentone)
+        kl.cv2.rectangle(base, (148, 55), (162, 145), (250, 250, 250), -1)
+        kl.cv2.rectangle(base, (152, 60), (158, 140), (14, 14, 14), -1)
+        kl.cv2.rectangle(top, (130, 88), (186, 110), (250, 250, 250), -1)
+        kl.cv2.rectangle(top, (135, 93), (181, 105), (14, 14, 14), -1)
+
+        prior = np.zeros((h, w), dtype=np.uint8)
+        prior[40:164, 34:100] = 255
+        prior[50:150, 126:190] = 255
+        mask, _ = kl.compose(
+            base, top, [[], [], [], []], [[], [], [], []], prior,
+            valid_bounds=np.ones((h, w), dtype=bool),
+        )
+        self.assertEqual(int(np.count_nonzero(mask[40:164, 34:100] >= 128)), 0)
+        self.assertGreater(int(np.count_nonzero(mask[88:110, 130:186] >= 128)), 400)
+
+    def test_prior_straddling_oob_edge_clips_before_contrast_check(self):
+        h, w = 220, 220
+        yy, xx = np.indices((h, w))
+        base = np.full((h, w, 3), 252, dtype=np.uint8)
+        dots = np.where((yy % 4 < 2) & (xx % 4 < 2), 235, 18).astype(np.uint8)
+        dots_dark = np.where((yy % 4 < 2) & (xx % 4 < 2), 75, 18).astype(np.uint8)
+        # Large dotted SFX straddling OOB boundary at x=50
+        base[50:170, 20:100] = dots[50:170, 20:100, None]
+        top = np.full((h, w, 3), 255, dtype=np.uint8)
+        top[50:170, 50:100] = dots_dark[50:170, 50:100, None]
+        # Genuine changed text elsewhere so compose runs normal active-cover branch
+        kl.cv2.rectangle(base, (150, 70), (164, 150), (14, 14, 14), -1)
+        kl.cv2.rectangle(top, (134, 102), (186, 118), (14, 14, 14), -1)
+        valid_bounds = np.ones((h, w), dtype=bool)
+        valid_bounds[:, :50] = False
+        prior = np.zeros((h, w), dtype=np.uint8)
+        prior[46:174, 18:104] = 255
+        prior[66:154, 130:190] = 255
+        mask, _ = kl.compose(
+            base, top, [[], [], [], []], [[], [], [], []], prior,
+            valid_bounds=valid_bounds,
+        )
+        self.assertEqual(int(np.count_nonzero(mask[:, :115] >= 128)), 0)
+        self.assertGreater(int(np.count_nonzero(mask[95:125, 130:190] >= 128)), 300)
+
+    def test_text_only_plain_bubble_skips_faint_vignette_and_1px_shifted_icon(self):
+        h, w = 260, 220
+        base = np.full((h, w, 3), 254, dtype=np.uint8)
+        top = np.full((h, w, 3), 254, dtype=np.uint8)
+        b_mask = np.zeros((h, w), dtype=bool)
+        b_mask[16:244, 16:204] = True
+        for img in (base, top):
+            kl.cv2.rectangle(img, (16, 16), (204, 244), (15, 15, 15), 3)
+        # Blown-out soft light-gray airbrush stipple vignette around the top/left interior
+        rng = np.random.default_rng(7)
+        stipple = rng.integers(196, 255, size=(42, 160), dtype=np.uint8)
+        base[24:66, 28:188, :] = stipple[:, :, None]
+        # Unchanged black outline icon shifted by 1px inside the same room
+        kl.cv2.circle(base, (58, 130), 16, (15, 15, 15), 3)
+        kl.cv2.circle(top, (59, 130), 16, (15, 15, 15), 3)
+        # Genuine changed text in center
+        kl.cv2.rectangle(base, (108, 92), (120, 168), (15, 15, 15), -1)
+        kl.cv2.rectangle(top, (96, 118), (144, 134), (15, 15, 15), -1)
+        g = np.zeros((h, w), dtype=bool)
+        g[90:170, 104:124] = True
+        mask, _ = kl.compose(
+            base, top, [[g], [], [b_mask], []], [[], [], [b_mask], []],
+            np.zeros((h, w), dtype=np.uint8), valid_bounds=np.ones((h, w), dtype=bool),
+            mask_coverage=kl.MASK_COVERAGE_TEXT_ONLY,
+        )
+        self.assertEqual(int(np.count_nonzero(mask[24:66, 28:188] >= 128)), 0)
+        self.assertEqual(int(np.count_nonzero(mask[110:150, 38:78] >= 128)), 0)
+        self.assertTrue((mask[120:132, 98:142] == 255).all())
+
 
 if __name__ == '__main__':
     unittest.main()
