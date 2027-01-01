@@ -1,16 +1,19 @@
 """变更墨迹证据构建、气泡分室判定与合成蒙版生成。
 
-位于 `scripts/layout` 算法编排层（依赖 `protocol` 与 `geometry`），由入口
-`scripts/koharu_layout.py` 在双图均完成 RF-DETR 检测与对齐后调用。
+在双图完成检测与对齐后调用。局部相似度复核与白气泡墨迹提取分别由
+mask_review 和 room_ink 负责。
 输出二值替换蒙版 `result`（255 表示取译图，0 表示保留底图）与文字覆盖掩膜 `text`。
 """
 
 from dataclasses import dataclass
+from functools import partial
 import cv2
 import numpy as np
 
 from ..pipeline.operations import Steps
 
+from .mask_review import MaskReview, contrast_unchanged, non_halftone_light, only_screen_dots
+from .room_ink import room_changed_text_cover
 from .protocol import (
     TEXT, EFFECT, BUBBLE,
     MASK_COMPACT, MASK_STANDARD, MASK_WIDE,
@@ -400,31 +403,6 @@ def _is_shifted_unchanged_art(mask_sub, bbox, base_gray, top_gray, strong_zero, 
     return _context_agrees_with_shift(bbox, dx, dy, base_gray, top_gray)
 
 
-def _is_contrast_only_unchanged(bbox, base_gray, top_gray, pad=3):
-    """检测仅亮度/对比度变化导致的伪差异（未改动线稿防误杀）：NCC 与梯度余弦同时高企。"""
-    y0, y1, x0, x1 = bbox
-    bh, bw = y1 - y0, x1 - x0
-    h, w = base_gray.shape[:2]
-    if bh < 8 or bw < 8 or bh * bw > int(h * w * 0.25):
-        return False
-    sy0, sy1 = max(0, y0 - pad), min(h, y1 + pad)
-    sx0, sx1 = max(0, x0 - pad), min(w, x1 + pad)
-    bp, tw = base_gray[y0:y1, x0:x1], top_gray[sy0:sy1, sx0:sx1]
-    if tw.shape[0] < bh or tw.shape[1] < bw or float(bp.std()) < 12.0 or float(tw.std()) < 12.0:
-        return False
-    _, ncc, _, loc = cv2.minMaxLoc(cv2.matchTemplate(tw, bp, cv2.TM_CCOEFF_NORMED))
-    if ncc < 0.78:
-        return False
-    tp = tw[loc[1]:loc[1] + bh, loc[0]:loc[0] + bw]
-    bs, ts = cv2.GaussianBlur(bp, (3, 3), 0.9), cv2.GaussianBlur(tp, (3, 3), 0.9)
-    ax, ay = cv2.Sobel(bs, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(bs, cv2.CV_32F, 0, 1, ksize=3)
-    bx, by = cv2.Sobel(ts, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(ts, cv2.CV_32F, 0, 1, ksize=3)
-    dot = float(np.sum(ax * bx + ay * by, dtype=np.float64))
-    na = float(np.sum(ax * ax + ay * ay, dtype=np.float64))
-    nb = float(np.sum(bx * bx + by * by, dtype=np.float64))
-    return (dot / (float(np.sqrt(na * nb)) + 1e-6)) >= 0.72
-
-
 def _rescue_changed_prior_subclusters(sub_comp, comp_bbox, strong, base_gray, top_gray, r):
     """大面积先验块被判为未改动或仅对比度变化时，切分内部强墨迹子簇逐个挽救真实改字区。"""
     y0, y1, x0, x1 = comp_bbox
@@ -445,7 +423,7 @@ def _rescue_changed_prior_subclusters(sub_comp, comp_bbox, strong, base_gray, to
         if s_cnt < max(16, sub_area * 0.08):
             continue
         gb = (y0 + sy, y0 + sy + sh, x0 + sx, x0 + sx + sw)
-        if _is_contrast_only_unchanged(gb, base_gray, top_gray):
+        if contrast_unchanged(gb, base_gray, top_gray):
             continue
         sl = _bbox_slices(gb, r, h, w)
         sl_bbox = (sl[0].start, sl[0].stop, sl[1].start, sl[1].stop)
@@ -469,15 +447,27 @@ def _eval_prior_component(sub_comp, comp_bbox, area, room_parents, strong, base_
     sl_bbox = (sl[0].start, sl[0].stop, sl[1].start, sl[1].stop)
     if _is_shifted_unchanged_art(near_s, sl_bbox, base_gray, top_gray, strong_cnt):
         return None
-    if _is_contrast_only_unchanged(comp_bbox, base_gray, top_gray):
+    if contrast_unchanged(comp_bbox, base_gray, top_gray):
         return _rescue_changed_prior_subclusters(sub_comp, comp_bbox, strong, base_gray, top_gray, r) if (area >= 2000 and strong_cnt >= 48) else None
     return sub_comp
 
 
-def _collect_changed_prior(prior, room_parents, active_bubble_union, strong, base_gray, top_gray, active_room_indices, r, unchanged_wall=None):
+def _screen_sliver(sub, bbox, base, top, strong, valid, r):
+    if min(sub.shape) >= 8 or valid is None:
+        return False
+    window = _bbox_slices(bbox, r, *valid.shape)
+    if valid[window].all():
+        return False
+    dots = strong[window] & _roi_to_window(sub, bbox, window)
+    return only_screen_dots(base[window], top[window], dots)
+
+
+def _collect_changed_prior(prior, room_parents, active_bubble_union, strong, base_gray, top_gray, active_room_indices, r, unchanged_wall=None, valid_top=None):
     """评估气泡外的上游先验连通域：落入房间则激活对应房间，气泡外经防误杀校验后按墙体裁剪膨胀。"""
     h, w = strong.shape[:2]
     prior_bin = (prior >= 128) & (~active_bubble_union)
+    if valid_top is not None:
+        prior_bin &= valid_top
     recovered_out = np.zeros((h, w), dtype=bool)
     if not prior_bin.any():
         return np.zeros((h, w), dtype=bool), recovered_out
@@ -488,7 +478,10 @@ def _collect_changed_prior(prior, room_parents, active_bubble_union, strong, bas
             continue
         x, y, rw, rh = (int(stats[i, k]) for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
         sub_comp = labels[y:y + rh, x:x + rw] == i
-        keep = _eval_prior_component(sub_comp, (y, y + rh, x, x + rw), area, room_parents, strong, base_gray, top_gray, active_room_indices, r)
+        bbox = (y, y + rh, x, x + rw)
+        if _screen_sliver(sub_comp, bbox, base_gray, top_gray, strong, valid_top, r):
+            continue
+        keep = _eval_prior_component(sub_comp, bbox, area, room_parents, strong, base_gray, top_gray, active_room_indices, r)
         if keep is not None:
             recovered_out[y:y + rh, x:x + rw] |= keep
     if not recovered_out.any():
@@ -496,6 +489,23 @@ def _collect_changed_prior(prior, room_parents, active_bubble_union, strong, bas
     grown = _grow_clip_wall(recovered_out, r + 1, unchanged_wall, strong) if unchanged_wall is not None else grow(recovered_out, r + 1)
     prior_pad = (grown & (~active_bubble_union)) | (grown & active_bubble_union & grow(strong, 2))
     return prior_pad, recovered_out
+
+
+def _exclude_unchanged_prior(result, base, top, strong, valid, r):
+    """空覆盖时仅剔除确认未改动的候选，证据不足的先验仍可参与重嵌。"""
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((result >= 128).astype(np.uint8))
+    removed = 0
+    for i in range(1, n):
+        x, y, w, h, area = map(int, stats[i])
+        if area < 24:
+            continue
+        bbox = (y, y+h, x, x+w)
+        sl = np.s_[y:y+h, x:x+w]
+        sub = labels[sl] == i
+        if _screen_sliver(sub, bbox, base, top, strong, valid, r) or contrast_unchanged(bbox, base, top, check_strokes=True):
+            result[sl][sub] = 0
+            removed += area
+    return removed
 
 
 def _scan_oob_side(tw, ba, pad):
@@ -623,27 +633,6 @@ def _grow_clip_wall(seed_s, rad, wall_s, strong_s):
     return seed_s | ((grown & (~seed_s)) & (~blocked))
 
 
-def _room_changed_text_cover(exp_sub, exp_bbox, base_gray, top_gray, diff, strong, r):
-    y0, y1, x0, x1 = exp_bbox
-    bg_s, tg_s = base_gray[y0:y1, x0:x1], top_gray[y0:y1, x0:x1]
-    diff_s, strong_s = diff[y0:y1, x0:x1], strong[y0:y1, x0:x1]
-    b_vals, t_vals = bg_s[exp_sub], tg_s[exp_sub]
-    if b_vals.size == 0:
-        return np.zeros_like(exp_sub)
-    b_bright, t_bright = b_vals[b_vals >= 180], t_vals[t_vals >= 180]
-    b_med = float(np.median(b_bright)) if b_bright.size >= 16 else float(np.percentile(b_vals, 85))
-    t_med = float(np.median(t_bright)) if t_bright.size >= 16 else float(np.percentile(t_vals, 85))
-    b_ink = bg_s < min(215, int(b_med) - 24)
-    t_ink = tg_s < min(215, int(t_med) - 24)
-    changed = exp_sub & ((b_ink & (~t_ink)) | (t_ink & (~b_ink)) | (b_ink & t_ink & (diff_s > 35)) | strong_s)
-    inner = exp_sub & (~grow(~exp_sub, min(6, max(4, r + 1))))
-    if inner.any():
-        k7 = np.ones((7, 7), np.uint8)
-        shifted_rim = (~inner) & (cv2.erode(bg_s, k7) < 165) & (cv2.erode(tg_s, k7) < 165)
-        changed = select_connected(changed & (~shifted_rim), inner, connectivity=8)
-    return grow(changed, max(2, r)) & exp_sub if changed.any() else changed
-
-
 def _filter_recovered_components(cand, base_gray, top_gray):
     h, w = base_gray.shape[:2]
     n_k, k_lbl, k_stats, _ = cv2.connectedComponentsWithStats(cand.astype(np.uint8), connectivity=8)
@@ -654,7 +643,11 @@ def _filter_recovered_components(cand, base_gray, top_gray):
             continue
         x, y, rw, rh = (int(k_stats[i, k]) for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
         sub = k_lbl[y:y + rh, x:x + rw] == i
-        if area >= 64 and _is_shifted_unchanged_art(sub, (y, y + rh, x, x + rw), base_gray, top_gray, area):
+        gb = (y, y + rh, x, x + rw)
+        if area >= 64 and (
+            _is_shifted_unchanged_art(sub, gb, base_gray, top_gray, area)
+            or contrast_unchanged(gb, base_gray, top_gray)
+        ):
             continue
         recovered[y:y + rh, x:x + rw] |= sub
     return recovered
@@ -670,7 +663,9 @@ def _trace_local_changed_ink(non_plain_cover, plain_cover, base_gray, top_gray, 
     b_max5, t_max5 = cv2.dilate(base_gray, k5), cv2.dilate(top_gray, k5)
     cd, cb, cl = MASK_THRESH['changed_dark'], MASK_THRESH['changed_bright'], MASK_THRESH['changed_light_bg']
     dark_changed = ((base_gray < cd) & (t_min5 > cb)) | ((top_gray < cd) & (b_min5 > cb))
-    light_changed = ((base_gray > cb) & (t_max5 < cl)) | ((top_gray > cb) & (b_max5 < cl))
+    light_b = (base_gray > cb) & (t_max5 < cl)
+    light_t = (top_gray > cb) & (b_max5 < cl)
+    light_changed = light_b | light_t
     changed_ink = (dark_changed | light_changed) & valid_top & (~plain_cover)
     if not changed_ink.any():
         return non_plain_cover, 0
@@ -680,7 +675,13 @@ def _trace_local_changed_ink(non_plain_cover, plain_cover, base_gray, top_gray, 
     dark_seed = seed & ((b_max5 < cl) | (t_max5 < cl))
     if dark_seed.any() and light_changed.any():
         d_dark = cv2.distanceTransform((~dark_seed).astype(np.uint8), cv2.DIST_L2, 3)
-        cand_light = (d_dark <= float(max(16, r * 4))) & light_changed & (~non_plain_cover) & valid_top
+        near_dark = (d_dark <= float(max(16, r * 4))) & (~non_plain_cover) & valid_top
+        cand_b, cand_t = near_dark & light_b, near_dark & light_t
+        if cand_b.any():
+            cand_b &= non_halftone_light(base_gray)
+        if cand_t.any():
+            cand_t &= non_halftone_light(top_gray)
+        cand_light = cand_b | cand_t
     else:
         cand_light = np.zeros_like(cand_dark)
     if not (cand_dark.any() or cand_light.any()):
@@ -742,7 +743,7 @@ def _apply_active_rooms(ws, rooms, room_parents, ev, prior, r, mask_coverage=MAS
                 _write_roi_or(ws.plain_cover, exp_roi[0], exp_roi[1])
                 _write_roi_or(ws.text, exp_roi[0], exp_roi[1])
             else:
-                tc = _room_changed_text_cover(exp_roi[0], exp_roi[1], ev.base_gray, ev.top_gray, ev.diff, ev.strong, r)
+                tc = room_changed_text_cover(exp_roi[0], exp_roi[1], ev.base_gray, ev.top_gray, ev.diff, ev.strong, r)
                 _write_roi_or(ws.non_plain_cover, tc, exp_roi[1])
                 _write_roi_or(ws.text, tc, exp_roi[1])
                 _write_roi_or(ws.room_text_cover, tc, exp_roi[1])
@@ -782,6 +783,19 @@ def _add_inside_glyph_cover(owner_idx, glyph_s, outline_s, sl, rooms, room_paren
         _write_roi_or(non_plain_cover, traced_roi[0], traced_roi[1])
 
 
+def _visible_glyph(sub, bbox, valid):
+    y0, y1, x0, x1 = bbox
+    window = valid[y0:y1, x0:x1]
+    if window.all():
+        return sub, bbox
+    clipped = sub & window
+    bounds = _mask_bbox(clipped)
+    if bounds is None:
+        return None
+    a, b, c, d = bounds
+    return clipped[a:b, c:d], (a+y0, b+y0, c+x0, d+x0)
+
+
 def _collect_changed_glyph_cover(raw, translated, rooms, room_parents, ev, r, ws):
     h, w = ev.base_gray.shape[:2]
     for kind, glyph in ((kind, g) for grp in (raw, translated) for kind in (TEXT, EFFECT) for g in grp[kind]):
@@ -792,6 +806,13 @@ def _collect_changed_glyph_cover(raw, translated, rooms, room_parents, ev, r, ws
         n = int(np.count_nonzero(g_sub))
         owner_idx, ov = _find_owner_room(g_sub, g_bbox, room_parents)
         inside = owner_idx is not None and ov >= 0.40 * n
+        if not inside:
+            visible = _visible_glyph(g_sub, g_bbox, ev.valid_top)
+            if visible is None:
+                continue
+            g_sub, g_bbox = visible
+            if g_sub is not g_roi[0]:
+                n = int(np.count_nonzero(g_sub))
         sl = _bbox_slices(g_bbox, r + 2, h, w)
         glyph_s = _roi_to_window(g_sub, g_bbox, sl)
         nearby_s = grow(glyph_s, r)
@@ -800,12 +821,15 @@ def _collect_changed_glyph_cover(raw, translated, rooms, room_parents, ev, r, ws
             continue
         if not inside:
             core_strong = int(np.count_nonzero(ev.strong[sl] & grow(glyph_s, 1)))
-            sl_bbox = (sl[0].start, sl[0].stop, sl[1].start, sl[1].stop)
             if core_strong < max(3, n * (0.008 if kind == TEXT else 0.03)):
                 continue
-            if _is_shifted_unchanged_art(nearby_s, sl_bbox, ev.base_gray, ev.top_gray, strong_cnt):
+            if not ev.valid_top[sl].all():
+                shift_mask, shift_box = g_sub, g_bbox
+            else:
+                shift_mask, shift_box = nearby_s, (sl[0].start, sl[0].stop, sl[1].start, sl[1].stop)
+            if _is_shifted_unchanged_art(shift_mask, shift_box, ev.base_gray, ev.top_gray, strong_cnt):
                 continue
-            if _is_contrast_only_unchanged(g_bbox, ev.base_gray, ev.top_gray):
+            if contrast_unchanged(g_bbox, ev.base_gray, ev.top_gray):
                 continue
         _write_roi_or(ws.active_glyphs, g_sub, g_bbox)
         ws.text[sl] |= nearby_s
@@ -843,19 +867,23 @@ def _finalize_non_plain_cover(ws, ev, r):
     return recovered_ink_px
 
 
-def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top, mask_coverage=MASK_COVERAGE_TEXT_ONLY, *, steps=None):
+def _collect_changed_regions(raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top, mask_coverage=MASK_COVERAGE_TEXT_ONLY, *, steps=None, review=None):
     steps = steps or Steps()
     h, w = base_gray.shape[:2]
     ev = steps.run("mask.evidence", build_ink_evidence, base_gray, top_gray, valid_top)
     ws = _new_workspace(h, w)
     _collect_changed_glyph_cover(raw, translated, rooms, room_parents, ev, r, ws)
+    # 保留独立的字形证据，不把后续 CTD 先验误当成字形。
+    if review is not None:
+        review.glyphs = ws.active_glyphs
+        review.strong = ev.strong
     active_bubble_union = _build_active_bubble_union(ws.active_room_indices, room_parents, h, w)
     prior_pad, recovered_out = _collect_changed_prior(
         prior, room_parents, active_bubble_union, ev.strong, base_gray, top_gray, ws.active_room_indices, r,
-        unchanged_wall=ev.unchanged_wall,
+        unchanged_wall=ev.unchanged_wall, valid_top=valid_top,
     )
     if recovered_out.any():
-        ws.active_glyphs |= recovered_out
+        ws.active_glyphs = ws.active_glyphs | recovered_out
     if prior_pad.any():
         ws.non_plain_cover |= prior_pad
         ws.text |= prior_pad
@@ -925,8 +953,9 @@ def compose_result(base, top, raw, translated, prior, valid_bounds=None, mask_ex
     valid_top = valid_bounds.copy() if valid_bounds is not None else ~_detect_oob_border(base_gray, top_gray)
     steps = steps or Steps()
     rooms, room_parents = steps.run("mask.rooms", _rooms, raw, translated, r, h, w)
+    review = MaskReview()
     cover, plain_cover, text, active_plain_cores, strong, glyph_shield, recovered_ink_px = steps.run(
-        "mask.regions", _collect_changed_regions, raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top,
+        "mask.regions", partial(_collect_changed_regions, review=review), raw, translated, rooms, room_parents, prior, base_gray, top_gray, r, valid_top,
         mask_coverage=mask_coverage, steps=steps,
     )
     oob_plain_px = 0
@@ -941,9 +970,14 @@ def compose_result(base, top, raw, translated, prior, valid_bounds=None, mask_ex
     stats = dict(recovered_ink_px=int(recovered_ink_px), oob_plain_px=oob_plain_px, rooms=len(rooms))
     protected_shared = steps.run("mask.protect", _protect_external_lineart, cover, active_plain_cores, base_gray, top_gray, glyph_shield=glyph_shield)
     if cover.any():
-        result = steps.run("mask.prune", _prune_zero_strong_fragments, cover & ~protected_shared, plain_cover, strong).astype(np.uint8) * 255
+        result = steps.run("mask.prune", _prune_zero_strong_fragments, cover & ~protected_shared, plain_cover, strong)
+        if "mask.prune" not in steps.bound:
+            stats["protected_island_px"] = review.protect(result, text, plain_cover, base_gray, top_gray, valid_top, r)
+        result = result.astype(np.uint8) * 255
     else:
         result = np.where(valid_top, prior, 0).astype(np.uint8)
+        if review.strong is not None and result.any():
+            stats["protected_prior_px"] = _exclude_unchanged_prior(result, base_gray, top_gray, review.strong, valid_top, r)
         result[protected_shared] = 0
     if mask_expand_px:
         result = adjust_mask_pixels(result, mask_expand_px, valid_top)
