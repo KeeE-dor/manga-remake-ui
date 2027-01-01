@@ -124,6 +124,13 @@ def _inspect(job, overwrite):
     if job.edited is None and record.get("complete") and record.get("editor_base_key") == job.key:
         # Preserve manual edits on a subsequent batch with unchanged inputs/settings.
         matches = all(k in job.previous for k in job.paths)
+        # An edited full-top export has an extra mask absent from the unedited plan.
+        files = record.get("files")
+        if ("manifest.json" in job.paths and "mask.png" not in job.paths
+                and isinstance(files, dict) and "mask.png" in files):
+            mask = job.paths["manifest.json"].with_name("mask.png")
+            matches = (matches and not mask.is_symlink() and mask.is_file()
+                       and digest(mask) == files["mask.png"])
     expected = record.get("files", {}) if matches else {}
     present = {k: v for k, v in job.previous.items() if k != "receipt"}
     if isinstance(expected, dict) and expected and all(expected.get(k) == v for k, v in present.items()):

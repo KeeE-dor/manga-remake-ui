@@ -254,3 +254,25 @@ def test_versioned_full_top_skips_existing_edited_mask(setup):
     assert job.status == "ready" and job.paths["mask.png"] != mask
     assert batch.execute(work, [job])["ok"]
     assert mask.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed", "none"])
+def test_full_top_preflight_checks_autosaved_layer_mask(setup, damage):
+    from manga_remake.domain.config import AlgorithmId
+
+    work, pairs, root = setup
+    cfg = configured(work.runner.config, "text", "layers")
+    work.runner.config = replace(cfg, mask=replace(cfg.mask, model_id=AlgorithmId.MASK_FULL_TOP,
+                                                 manual_mode=False))
+    base, = batch.preflight(work, pairs, root)
+    edits = {pairs[0].raw.page_id: replace(work.render.return_value.layers, edit_version=1)}
+    job, = batch.preflight(work, pairs, root, edits=edits)
+    job.editor_base_key = base.key
+    assert batch.execute(work, [job])["ok"]
+    mask = job.paths["mask.png"]
+    if damage == "missing":
+        mask.unlink()
+    elif damage == "changed":
+        mask.write_bytes(b"changed")
+    check, = batch.preflight(work, pairs, root)
+    assert check.status == ("reused" if damage == "none" else "conflict")
