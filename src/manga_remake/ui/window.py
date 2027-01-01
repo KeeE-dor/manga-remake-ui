@@ -2069,14 +2069,16 @@ class Window(Editor, QMainWindow):
                 continue
             if item.raw == pair.raw and item.top == pair.top:
                 if best is None or save_key[1] > best[0]:
-                    best = (save_key[1], item)
+                    best = (save_key[1], item, save_key[0])
         if best is None:
             return None
         item = best[1]
         owner = item.owner()
-        doc = owner if (owner is not None and owner.raw == pair.raw) else Document(
-            item.layers, pair.raw, pair.top, item.metadata
-        )
+        if owner is not None and owner.raw == pair.raw:
+            doc = owner
+        else:
+            doc = Document.from_unsaved_snapshot(item, best[2])
+            item.owner = ref(doc)
         return ReadyPage(key, doc, "reused", ("MRP",))
 
     def _attach_batch_page(self, page, cfg, key):

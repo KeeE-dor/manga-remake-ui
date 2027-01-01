@@ -50,6 +50,14 @@ class Document:
         self.history_bytes = 0
         self._stroke_buf = np.zeros((TILE, TILE), dtype=np.uint8)
 
+    @classmethod
+    def from_unsaved_snapshot(cls, snapshot, document_id):
+        doc = cls(snapshot.layers, snapshot.raw, snapshot.top, snapshot.metadata)
+        doc.id = document_id
+        # The snapshot has no confirmed on-disk undo state until the write succeeds.
+        doc._saved_state_id = None
+        return doc
+
     @property
     def dirty(self):
         return self._state_id != self._saved_state_id or bool(self.before)

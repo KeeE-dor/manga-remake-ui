@@ -230,3 +230,31 @@ def test_batch_running_allows_browsing_editing_and_preserves_dirty_doc(window: W
     finally:
         p2_release.set()
         wait_for(lambda: not window.tasks.current)
+
+
+def test_reopened_failed_snapshot_keeps_revision_and_dirty_state(window, tmp_path):
+    from weakref import ref
+    from manga_remake.editor import Document
+    from manga_remake.editor.saves import Save
+
+    pair = window.pairs.rows[0]
+    doc = Document(_fake_outcome(pair).layers, pair.raw, pair.top)
+    doc.paint((10, 20), (30, 20), 4, 255)
+    doc.finish()
+    dest = tmp_path / "retry.mrp"
+    key = (doc.id, doc.version, dest)
+    item = Save(ref(doc), doc.freeze(), pair.raw, pair.top, {}, dest)
+    window.saves.failed[key] = item
+    del doc
+    try:
+        assert item.owner() is None
+        restored = window._pending_save_page(pair, None).doc
+        assert restored.dirty and restored.id == key[0]
+        assert item.owner() is restored
+        restored.paint((10, 40), (30, 40), 4, 255)
+        window.saves.submit(restored, dest)
+        wait_for(lambda: not window.saves.pending)
+        assert not restored.dirty and not window.saves.failed
+        assert open_project(dest)[1].mask[40, 20] == 255
+    finally:
+        window.saves.failed.clear()
