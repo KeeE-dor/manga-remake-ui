@@ -207,6 +207,7 @@ class LayoutInferenceService:
             from .cpu_policy import configure_torch_cpu
             configure_torch_cpu()
         self._runtime_state = LayoutRuntimeState()
+        self.model_load_sec = 0.0
         self.detector_load_count = 0
         self.roma_load_count = 0
         self._actual_device = "cpu"
@@ -258,6 +259,7 @@ class LayoutInferenceService:
     def get_detector(self) -> Any:
         if self._detector is not None:
             return self._detector
+        load_start = time.perf_counter()
         weights = self._models_dir / "koharu.safetensors"
         if self._detector_factory is not None:
             resolved_dev = self._resolve_service_device(PipelineStage.SEGMENT)
@@ -279,6 +281,7 @@ class LayoutInferenceService:
                 raise EngineError(
                     PipelineStage.SEGMENT, ErrorCode.EXTERNAL_TOOL_FAILED, str(exc)
                 ) from exc
+        self.model_load_sec += time.perf_counter() - load_start
         self.detector_load_count += 1
         self._actual_device = str(getattr(self._detector, "device", "cpu"))
         return self._detector
@@ -286,6 +289,7 @@ class LayoutInferenceService:
     def get_roma(self) -> Any:
         if self._roma is not None:
             return self._roma
+        load_start = time.perf_counter()
         root = self._root_for_layout()
         if self._roma_loader is not None:
             resolved_dev = self._resolve_service_device(PipelineStage.ALIGN)
@@ -310,6 +314,7 @@ class LayoutInferenceService:
                 if param is not None
                 else self._resolve_service_device(PipelineStage.ALIGN)
             )
+        self.model_load_sec += time.perf_counter() - load_start
         self.roma_load_count += 1
         return self._roma
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Callable, Mapping
 
 import numpy as np
@@ -234,6 +235,7 @@ class OnnxSessionManager:
         self._available_providers = available_providers
         self._run_smoke_test = bool(run_smoke_test)
         self._sessions: dict[SessionKey, _CachedSession] = {}
+        self.model_load_sec = 0.0
         self._load_counts: dict[SessionKey, int] = {}
         self._warnings: list[str] = []
 
@@ -341,6 +343,7 @@ class OnnxSessionManager:
         cached = self._sessions.get(key)
         if cached is not None:
             return cached
+        load_start = perf_counter()
         session, actual_device, active_providers, warnings = self._create_session_with_policy(
             v_res.path, spec, req_dev
         )
@@ -358,6 +361,7 @@ class OnnxSessionManager:
             active_providers=tuple(active_providers),
             warnings=tuple(warnings),
         )
+        self.model_load_sec += perf_counter() - load_start
         self._sessions[key] = entry
         self._load_counts[key] = self._load_counts.get(key, 0) + 1
         self._warnings.extend(warnings)

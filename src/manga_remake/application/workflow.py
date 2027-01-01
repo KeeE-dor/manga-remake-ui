@@ -209,7 +209,11 @@ class Workspace:
         inputs = dict(base_rgb=load_rgb(pair.raw), top_rgb=load_rgb(pair.top))
         return self.render_inputs(pair,token,inputs)
 
+    def _model_time(self):
+        return sum(getattr(service, "model_load_sec", 0.0) for service in (self.manager, self.layout))
+
     def render_inputs(self,pair,token,inputs):
+        load_before = self._model_time()
         token.check_cancelled(PipelineStage.ALIGN)
         verify_extensions(self.runner.config)
         plan = compile_plan(self.runner.config)
@@ -228,5 +232,6 @@ class Workspace:
             raise out.error
         if out.layers is None:
             raise ValueError("No renderable layers")
-        log("info", "page_rendered", status=out.status.value)
-        return out
+        loaded = max(0.0, self._model_time() - load_before)
+        log("info", "page_rendered", status=out.status.value, model_load_sec=loaded)
+        return replace(out, model_load_sec=loaded)

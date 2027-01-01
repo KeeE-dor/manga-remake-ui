@@ -19,6 +19,14 @@ from .batch import (
 )
 
 
+def _timed_commit(row, *args):
+    start = monotonic()
+    try:
+        commit(*args)
+    finally:
+        row["export_sec"] = max(0.0, monotonic() - start)
+
+
 def _settle_write(pending, on_page_done):
     if pending is None:
         return None
@@ -34,7 +42,7 @@ def _settle_write(pending, on_page_done):
     return None
 
 
-def _finish(rows, policy, peak, *, elapsed_sec=None, warmup_sec=None):
+def _finish(rows, policy, peak, *, elapsed_sec, model_load_sec, export_sec):
     counts = Counter(r["status"] for r in rows)
     bad = {"failed", "cancelled", "unpaired"} | (set() if policy == "skip" else {"conflict"})
     review = counts["needs_review"]
@@ -47,18 +55,15 @@ def _finish(rows, policy, peak, *, elapsed_sec=None, warmup_sec=None):
         cancelled=counts["cancelled"],
         excluded=counts["excluded"],
     )
-    extra = {}
-    if elapsed_sec is not None:
-        extra["elapsed_sec"] = round(elapsed_sec, 2)
-    if warmup_sec is not None:
-        extra["warmup_sec"] = round(warmup_sec, 2)
-    log("info", "queue_finished", depth=peak, **extra, **summary)
+    timing = dict(elapsed_sec=elapsed_sec, model_load_sec=model_load_sec, export_sec=export_sec)
+    log("info", "queue_finished", depth=peak, **timing, **summary)
     return dict(
         ok=bool(rows) and not bad.intersection(counts),
         dry_run=False,
         rows=rows,
         counts=dict(counts),
         summary=summary,
+        timing=timing,
     )
 
 
@@ -66,15 +71,8 @@ class Flow:
     def __init__(self):
         self.paused = Event()
         self.peak = 0
-        self.timing = ""
-        self.done_pages: int = 0
-        self.total_pages: int = 0
-        self.avg_sec_per_page: float | None = None
-        self.eta_seconds: float | None = None
-        self.warmup_sec: float | None = None
-        self.total_elapsed_sec: float = 0.0
-        self._last_active_elapsed: float = 0.0
         self._recent_intervals: deque[float] = deque(maxlen=10)
+        self._reset_progress(0)
 
     def toggle(self):
         if self.paused.is_set():
@@ -86,45 +84,40 @@ class Flow:
         from time import sleep
         if not self.paused.is_set() or token.is_cancelled():
             return 0.0
-        pause_start = monotonic()
+        self._pause_start = monotonic()
         while self.paused.is_set() and not token.is_cancelled():
             sleep(.05)
-        return max(0.0, monotonic() - pause_start)
+        duration = max(0.0, monotonic() - self._pause_start)
+        self.paused_sec += duration
+        self._pause_start = None
+        return duration
+
+    def active_time(self, start):
+        now = monotonic() if self._pause_start is None else self._pause_start
+        return max(0.0, now - start - self.paused_sec)
 
     def _reset_progress(self, total_pages: int) -> None:
         self.done_pages = 0
         self.total_pages = total_pages
         self.avg_sec_per_page = None
         self.eta_seconds = None
-        self.warmup_sec = None
+        self.model_load_sec = self.export_sec = 0.0
+        self.paused_sec = 0.0
+        self._pause_start = None
         self.total_elapsed_sec = 0.0
-        self._last_active_elapsed = 0.0
         self._recent_intervals.clear()
         self.timing = ""
 
-    def _update_progress(
-        self, start: float, paused_total: float, work_done: int, work_total: int, page_sec: float | None = None
-    ) -> None:
-        active_elapsed = max(0.0, monotonic() - start - paused_total)
-        self.total_elapsed_sec = active_elapsed
-        if work_done == 1:
-            sample = active_elapsed if page_sec is None else max(0.0, page_sec)
-            self.warmup_sec = sample
-            self._last_active_elapsed = active_elapsed
-            mean = sample
-        else:
-            interval = (
-                max(0.0, active_elapsed - self._last_active_elapsed)
-                if page_sec is None
-                else max(0.0, page_sec)
-            )
-            self._last_active_elapsed = active_elapsed
-            self._recent_intervals.append(interval)
-            mean = sum(self._recent_intervals) / len(self._recent_intervals)
-        remaining = max(0, work_total - work_done)
-        self.done_pages = work_done
+    def _update_progress(self, row, page_sec):
+        self.done_pages += 1
+        if row["status"] in ("completed", "needs_review"):
+            sample = max(0.0, page_sec - row.get("model_load_sec", 0.0))
+            self._recent_intervals.append(sample)
+        if len(self._recent_intervals) < 3:
+            return
+        mean = sum(self._recent_intervals) / len(self._recent_intervals)
         self.avg_sec_per_page = mean
-        self.eta_seconds = mean * remaining
+        self.eta_seconds = mean * max(0, self.total_pages - self.done_pages)
         self.timing = f"{mean:.2f} s/page · ETA {self.eta_seconds:.1f} s"
 
     def _run_async_page(self, work, job, row, idx, total, token, notify,
@@ -138,6 +131,8 @@ class Flow:
             else:
                 inputs = decoded.result() if decoded is not None else decode(job.pair)
                 outcome = work.render_inputs(job.pair, token, inputs)
+            row["model_load_sec"] = getattr(outcome, "model_load_sec", 0.0)
+            self.model_load_sec += row["model_load_sec"]
             info = outcome_info(outcome)
             write_args = prepare_write_args(work, job, outcome.layers, CancelToken(), "render")
         except (OSError, EngineError, ValueError) as exc:
@@ -148,8 +143,9 @@ class Flow:
                 on_page_done(job, row, page_sec)
             return pending_write
 
-        page_sec = max(0.0, monotonic() - page_start)
+        # Only the unhidden part of the previous write slows down this page.
         pending_write = _settle_write(pending_write, on_page_done)
+        page_sec = max(0.0, monotonic() - page_start)
         try:
             token.check_cancelled(PipelineStage.EXPORT)
         except EngineError as exc:
@@ -158,7 +154,7 @@ class Flow:
                 on_page_done(job, row, page_sec)
             return None
         notify("export", idx + 1, total)
-        return (idx, job, row, info, writer.submit(commit, *write_args), page_sec)
+        return (idx, job, row, info, writer.submit(_timed_commit, row, *write_args), page_sec)
 
     def _run_sync_page(self, work, job, row, idx, total, token, notify, on_page_done):
         page_start = monotonic()
@@ -169,7 +165,7 @@ class Flow:
                 row.update(verify_reused(job))
             else:
                 notify("export", idx + 1, total)
-                commit(*prepare_write_args(work, job, job.edited, token, "render"))
+                _timed_commit(row, *prepare_write_args(work, job, job.edited, token, "render"))
                 row.update(status="completed")
         except (OSError, EngineError, ValueError) as exc:
             fail_row(row, exc, idx)
@@ -178,17 +174,14 @@ class Flow:
 
     def run(self, work, jobs, policy, token, notify, on_page_done=None):
         start = monotonic()
-        paused_total = 0.0
         work_total = sum(1 for j in jobs if j.status in ("ready", "resume"))
-        work_done = 0
         self._reset_progress(work_total)
         callback = on_page_done
 
         def settle(job, row, page_sec=None):
-            nonlocal work_done
+            self.export_sec += row.get("export_sec", 0.0)
             if job.status in ("ready", "resume") and row["status"] != "cancelled":
-                work_done += 1
-                self._update_progress(start, paused_total, work_done, work_total, page_sec)
+                self._update_progress(row, page_sec)
             if callback:
                 callback(job, row)
 
@@ -199,7 +192,7 @@ class Flow:
         with ThreadPoolExecutor(1, "decode") as reader, ThreadPoolExecutor(1, "write") as writer:
             try:
                 for i, job in enumerate(jobs):
-                    paused_total += self.gate(token)
+                    self.gate(token)
                     if token.is_cancelled():
                         pending_write = _settle_write(pending_write, on_page_done)
                         for j, row in zip(jobs[i:], rows[i:]):
@@ -226,8 +219,9 @@ class Flow:
                     decoded = upcoming
             finally:
                 pending_write = _settle_write(pending_write, on_page_done)
-        self.total_elapsed_sec = max(0.0, monotonic() - start - paused_total)
-        return _finish(rows, policy, self.peak, elapsed_sec=self.total_elapsed_sec, warmup_sec=self.warmup_sec)
+        self.total_elapsed_sec = self.active_time(start)
+        return _finish(rows, policy, self.peak, elapsed_sec=self.total_elapsed_sec,
+                       model_load_sec=self.model_load_sec, export_sec=self.export_sec)
 
 
 def eligible(job):

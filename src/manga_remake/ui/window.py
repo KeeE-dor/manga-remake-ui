@@ -1573,7 +1573,7 @@ class Window(Editor, QMainWindow):
                 page = self.current() + 1
                 self.status_bar.pace_label.setText(self.trx(f"正在加载第 {page} 页…", f"Loading page {page}…"))
             return
-        elapsed = monotonic() - start
+        elapsed = self.flow.active_time(start) if name == "export" else monotonic() - start
         work = self.tasks.work
         device = work.options["requested_device"] if work else "auto"
         if work and work.layout:
@@ -1593,6 +1593,7 @@ class Window(Editor, QMainWindow):
             remaking=remaking,
             avg_sec=self.flow.avg_sec_per_page,
             eta_sec=self.flow.eta_seconds,
+            model_sec=self.flow.model_load_sec, export_sec=self.flow.export_sec,
         )
         self.remake_view.set_task_state(name, paused, token.is_cancelled())
         if name == 'match':
@@ -1736,7 +1737,7 @@ class Window(Editor, QMainWindow):
             return
         self._completing = True
         self.timer.stop()
-        elapsed = monotonic() - start
+        elapsed = self.flow.active_time(start) if name == "export" else monotonic() - start
         if name == "export":
             self._drain_page_done_events()
         self.tasks.current = None
@@ -1746,7 +1747,8 @@ class Window(Editor, QMainWindow):
             if future.cancelled() or (token.is_cancelled() and name not in ("export", "rename")):
                 self.say(self.state_text("cancelled"))
                 if name in ("export", "preflight"):
-                    self.status_bar.result_banner(0, 0, elapsed, True)
+                    self.status_bar.result_banner(0, 0, elapsed, True, timing=(
+                        self.flow.model_load_sec, self.flow.export_sec) if name == "export" else None)
                 return
             result = future.result()
             self.info.setText(f"{name}  ·  {elapsed:.2f} s")
@@ -1761,7 +1763,8 @@ class Window(Editor, QMainWindow):
                 pending = len(self.retry_batch[0]) if self.retry_batch else 0
                 self.status_bar.result_banner(
                     ok, bad, elapsed, token.is_cancelled() or any(r["status"] == "cancelled" for r in rows),
-                    conflicts, skipped, max(0, pending - bad - conflicts), review=review)
+                    conflicts, skipped, max(0, pending - bad - conflicts), review=review,
+                    timing=(self.flow.model_load_sec, self.flow.export_sec))
 
             self.status_bar.set_retry_count(len(self.retry_batch[0]) if self.retry_batch else 0)
         except Exception as exc:

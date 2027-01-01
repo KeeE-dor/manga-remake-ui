@@ -450,6 +450,7 @@ class PageOutcome:
     layers: PageLayers | None = None
     error: EngineError | None = None
     warnings: tuple[str, ...] = field(default_factory=tuple)
+    model_load_sec: float = 0.0
 
 
 @dataclass(frozen=True)

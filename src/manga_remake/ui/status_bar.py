@@ -84,6 +84,7 @@ class StatusBarWidget(QFrame):
         self._pausable = False
         self._done = 0
         self._total = 0
+        self._breakdown = ""
         self._avg_sec: float | None = None
         self._eta_sec: float | None = None
         self._retry_count = 0
@@ -168,6 +169,10 @@ class StatusBarWidget(QFrame):
         self.badge.set_tone(tone, self._palette)
         self.badge.setToolTip(tooltip)
 
+    def _times(self, model, export):
+        return self._tr(f" · 模型加载 {model:.1f} 秒 · 导出 {export:.1f} 秒",
+                        f" · Model load {model:.1f}s · Export {export:.1f}s")
+
     def _format_pace(self) -> str:
         tr = self._tr
         if self._avg_sec is not None and self._eta_sec is not None:
@@ -178,7 +183,7 @@ class StatusBarWidget(QFrame):
             )
         elif self._total > 0:
             core = tr(
-                f"{self._done}/{self._total} · 计算预计时间中…",
+                f"{self._done}/{self._total} · 正在估算…",
                 f"{self._done}/{self._total} · Estimating…",
             )
         else:
@@ -186,7 +191,8 @@ class StatusBarWidget(QFrame):
         page = getattr(self, "current_page", None)
         if page is not None:
             core += tr(f" · 当前第 {page} 页", f" · Page {page}")
-        return f"{tr('已暂停 · ', 'Paused · ')}{core}" if self._paused else core
+        prefix = tr("已暂停 · ", "Paused · ") if self._paused else ""
+        return prefix + core + self._breakdown
 
     def set_running(
         self,
@@ -200,6 +206,7 @@ class StatusBarWidget(QFrame):
         remaking: bool = False,
         avg_sec: float | None = None,
         eta_sec: float | None = None,
+        model_sec=0.0, export_sec=0.0,
     ) -> None:
         del pace
         self._result_timer.stop()
@@ -223,6 +230,7 @@ class StatusBarWidget(QFrame):
         self._pausable = bool(active and pausable)
         self._done = max(0, int(done))
         self._total = max(0, int(total))
+        self._breakdown = self._times(model_sec, export_sec) if remaking else ""
         self._avg_sec = avg_sec
         if not (self._paused and was_paused):
             self._eta_sec = eta_sec
@@ -251,6 +259,7 @@ class StatusBarWidget(QFrame):
                 self.progress.setRange(0, 0)
             self.progress.show()
             self.pace_label.setText(self._format_pace())
+            self.pace_label.setToolTip(self._format_pace())
             self.pace_label.show()
         else:
             tween(self, "progress", 0, 0, 0, lambda _: None)
@@ -339,9 +348,9 @@ class StatusBarWidget(QFrame):
         if self._failure_summary and not self._running:
             self.result_banner(*self._failure_summary)
 
-    def result_banner(self, ok, bad, elapsed, cancelled, conflicts=0, skipped=0, pending=0, review=0):
+    def result_banner(self, ok, bad, elapsed, cancelled, conflicts=0, skipped=0, pending=0, review=0, timing=None):
         warn = bad or conflicts or skipped or pending or review
-        self._failure_summary = (ok, bad, elapsed, cancelled, conflicts, skipped, pending, review) if warn else None
+        self._failure_summary = (ok, bad, elapsed, cancelled, conflicts, skipped, pending, review, timing) if warn else None
         self.set_running(True)
         self._running = False
         self.stop.hide()
@@ -364,7 +373,7 @@ class StatusBarWidget(QFrame):
         m, s = divmod(round(elapsed), 60)
         self.pace_label.setText(self._tr(
             f"{title}　{ok} 张成功 · {bad} 张失败{note} · 耗时 {m} 分 {s} 秒",
-            f"{title}   {ok} succeeded · {bad} failed{note} · {m}m {s}s"))
+            f"{title}   {ok} succeeded · {bad} failed{note} · {m}m {s}s") + (self._times(*timing) if timing else ""))
         self.pace_label.setStyleSheet(f"color: {color}; background: transparent;")
         self.pace_label.show()
         self.pace_label.setToolTip(self.pace_label.text())
@@ -373,7 +382,7 @@ class StatusBarWidget(QFrame):
         self.editor_info.hide()
         self.set_retry_count(self._retry_count)
         if not warn:
-            self._result_timer.start(1200)
+            self._result_timer.start(5000 if timing else 1200)
 
     def _tint(self, target, ms=180):
         from PyQt6.QtGui import QColor
@@ -424,5 +433,6 @@ class StatusBarWidget(QFrame):
         self._sync_actions()
         if self._remaking:
             self.pace_label.setText(self._format_pace())
+            self.pace_label.setToolTip(self._format_pace())
         elif self.dismiss.isHidden() and not self._stopping:
             self._show_idle_or_busy()
