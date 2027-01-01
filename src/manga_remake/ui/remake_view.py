@@ -1117,6 +1117,8 @@ class RemakeView(QWidget):
         self.stop_btn.hide()
         self.strategy.setFixedHeight(32)
         self._task_state = (None, False, False)
+        self.strategy.currentIndexChanged.connect(self._sync_threshold_enabled)
+        self._sync_threshold_enabled()
         self._action_hints()
         for control in (self.rename_btn, group):
             header.add_right(control)
@@ -1141,6 +1143,9 @@ class RemakeView(QWidget):
         self.strategy.setToolTip(self._tr("选择匹配方式", "Choose matching method"))
         self.match_btn.setToolTip(self._tr("开始匹配", "Start matching"))
 
+    def _sync_threshold_enabled(self):
+        self.threshold_stepper.setEnabled(self._task_state[0] is None and self.strategy.currentData() == "model")
+
     def set_task_state(self, name=None, paused=False, stopping=False):
         state = (name, paused, stopping)
         if state == self._task_state:
@@ -1160,7 +1165,7 @@ class RemakeView(QWidget):
         self._sub_toolbar.relayout()
         active = name in ("export", "preflight")
         self.strategy.setEnabled(name is None)
-        self.threshold_stepper.setEnabled(name is None)
+        self._sync_threshold_enabled()
         self.match_btn.setEnabled(name is None)
         self.rename_btn.setEnabled(name is None)
         self._batch_divider.setVisible(active)
@@ -1518,7 +1523,7 @@ class RemakeView(QWidget):
         sm = self.table.selectionModel()
         pairs = [idx.data(ROLE_PAIR) for idx in sm.selectedRows()] if sm else []
         self._selection_kept = sum(pair.top is not None and not pair.decision.excluded for pair in pairs)
-        locked = bool(pairs) and all(pair.decision.locked for pair in pairs)
+        locked = bool(pairs) and all(pair.explicit_lock for pair in pairs)
         self._lock_action = "unlock" if locked else "lock"
         buttons = self._bulk_buttons
         buttons["lock"].configure("lock", tr("解锁并恢复自动匹配", "Unlock and restore auto matching") if locked else tr("锁定", "Lock"),

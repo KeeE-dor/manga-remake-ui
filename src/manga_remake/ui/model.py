@@ -7,7 +7,7 @@ from time import monotonic
 from uuid import uuid4
 
 from ..application.workflow import Pair, Workspace
-from ..engines.match.assignment import assign
+from ..engines.match.assignment import assign, simple_match
 from ..engines.match.engine import preserve_locks
 from ..engines.match.manual import ManualPairs
 from ..domain.errors import PipelineStage
@@ -29,12 +29,14 @@ class Pairs:
         self.tops = {}
         self.rows = []
         self.matrix = None
+        self.simple_strategy = None
 
     def install(self, pairs, tops, matrix=None):
         self.tops = {t.page_id:t for t in tops}
         self.pages = [p.raw for p in pairs]
         self.auto = {p.raw.page_id:p for p in pairs}
         self.matrix = matrix
+        self.simple_strategy = None
         if matrix is not None:
             matrix.setflags(write=False)
             self._columns = {pid: j for j, pid in enumerate(self.tops)}
@@ -60,7 +62,12 @@ class Pairs:
         matrix = self.matrix
         steps = Steps(config, token, PipelineStage.MATCH)
 
+        strategy = self.simple_strategy
+
         def solve():
+            if matrix is None and strategy in ("name", "order"):
+                result = steps.run("match.simple", simple_match, raw, tops, strategy, locks)
+                return preserve_locks(raw, result, locks)
             options = dict(one_to_one=config.matching.use_hungarian_matching, locks=locks, cancel_token=token)
             if "match.assign" in steps.bound:
                 result = steps.run("match.assign", assign, raw, tops, matrix, threshold, **options)
@@ -83,7 +90,8 @@ class Pairs:
             pin = active.get(page.page_id)
             pair = self.auto[page.page_id]
             if pin:
-                pair = Pair(page, self.tops.get(pin.matched_page), pin)
+                manual = pin.matched_page is not None and page.page_id in self.editable_pins
+                pair = Pair(page, self.tops.get(pin.matched_page), pin, manual)
             self.rows.append(pair)
 
     def occupants(self, top_page_id, exclude_row: int = -1) -> list[int]:
@@ -111,6 +119,11 @@ class Pairs:
                 status = MatchStatus.CONFIRMED if top else MatchStatus.UNMATCHED
                 decision = pair.decision.auto(page, top.page_id if top else None, None, status=status)
                 self.auto[page] = Pair(pair.raw, top, decision)
+            restored = self.auto[page]
+            if restored.top and self.occupants(restored.top.page_id, exclude_row=row):
+                decision = restored.decision.auto(page, None, None, candidates=restored.decision.candidates,
+                                                  status=MatchStatus.UNMATCHED, reason="原顶图已被占用")
+                self.auto[page] = Pair(pair.raw, None, decision)
         elif action == "exclude":
             self.pins.clear(page, exclude=True)
         elif action == "unpair":
@@ -122,7 +135,7 @@ class Pairs:
 
     def explicitly_locked(self, row):
         pair = self.rows[row]
-        return pair.decision.locked and pair.top is not None and pair.raw.page_id not in self.editable_pins
+        return pair.explicit_lock
 
     def _choose_pair(self, row, pair, page, action, target, reuse, transfer, swap):
         if target is None and pair.top:
@@ -153,6 +166,7 @@ class Pairs:
             affected.extend(self.occupants(target, exclude_row=row))
         self.choose(row, "replace", target, reuse=reuse, transfer=transfer, swap=swap)
         self.editable_pins.update(self.rows[i].raw.page_id for i in affected)
+        self.refresh()
 
     def matrix_score(self, row, top):
         return float(self.matrix[row, self._columns[top.page_id]])

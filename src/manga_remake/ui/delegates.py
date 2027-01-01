@@ -244,7 +244,7 @@ class MatchRowDelegate(QStyledItemDelegate):
             if d.locked:
                 actions.append(restore)
             return [*actions, remove]
-        lock = ("unlock", tr("解锁并恢复自动匹配", "Unlock and restore auto matching")) if d.locked else ("lock", tr("锁定", "Lock"))
+        lock = ("unlock", tr("解锁并恢复自动匹配", "Unlock and restore auto matching")) if pair.explicit_lock else ("lock", tr("锁定", "Lock"))
         return [
             ("edit", tr("编辑", "Edit")),
             ("swap", tr("换图", "Swap")),
@@ -444,7 +444,10 @@ class MatchRowDelegate(QStyledItemDelegate):
         text = index.data(Role.DisplayRole)
         p = self.palette
         color = p.text_muted if text == "—" else _score_color(p, score, self.threshold)
-        if pair.top is not None and pair.decision.locked:
+        if pair.manual_choice:
+            self._icons["pair"].render(painter, QRectF(rect.center().x() - 33, rect.center().y() - 7, 14, 14))
+            rect = rect.adjusted(18, 0, 0, 0)
+        elif pair.explicit_lock:
             self._icons["unlock"].render(painter, QRectF(rect.center().x() - 33, rect.center().y() - 7, 14, 14))
             rect = rect.adjusted(18, 0, 0, 0)
         font = _ui_font(15)
@@ -470,7 +473,7 @@ class MatchRowDelegate(QStyledItemDelegate):
                 _draw_rounded(painter, box, 6, fill=_color(self.palette.border))
             target = QRectF(box).adjusted(6, 6, -6, -6)
             if ((key in ("trash", "exclude") and self.hovered_action == key)
-                    or (key in ("lock", "unlock", "locked") and pair.decision.locked)):
+                    or (key in ("lock", "unlock", "locked") and pair.explicit_lock)):
                 icon = QPixmap(48, 48)
                 icon.fill(Qt.GlobalColor.transparent)
                 ink = QPainter(icon)

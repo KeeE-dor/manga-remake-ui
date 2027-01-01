@@ -61,6 +61,7 @@ def test_reassignment_changes_global_optimum_and_reserves_manual_top():
     assert [r.top for r in book.rows] == [x, None]
     book.confirm_candidate(1, x.page_id, transfer=True)
     book.choose(0, 'restore')
+    assert book.occupants(x.page_id) == [1]
     book.apply_assignment(book.assignment(ConfigV2(), .75)())
     assert [r.top for r in book.rows] == [y, x]
     book.remove_pages({book.pages[0].page_id})
@@ -77,6 +78,7 @@ def test_drag_preview_release_and_restore(window, monkeypatch):
     window.matched(result)
     assert not book.matrix.flags.writeable
     assert len(book.targets()) == 2
+    view.strategy.setCurrentIndex(view.strategy.findData("model"))
     view.threshold_stepper.click()
     slider = view._threshold_popup.findChild(QSlider)
     assert (slider.minimum(), slider.maximum(), slider.singleStep()) == (0, 100, 1)
@@ -92,10 +94,12 @@ def test_drag_preview_release_and_restore(window, monkeypatch):
     assert window.values()[0].matching.similar_threshold == .65
     window._handle_row_action(2, 'unpair')
     view.threshold_stepper.setValue(.60)
+    wait_for(lambda: not window.files.pending)
     assert len(book.targets()) == 2
     window._handle_row_action(2, 'restore')
     assert len(book.targets()) == 3
     view.threshold_stepper.setValue(.9)
+    wait_for(lambda: not window.files.pending)
     assert len(book.targets()) == 1 and '1/3' in view.stats_label.text()
     assert '1' in view.batch_btn._label and fake.call_count == 1
     window.reset_settings()
@@ -137,3 +141,58 @@ def test_remake_ignores_low_failed_and_pending_scores(window, monkeypatch):
     export.assert_called_with(True, targets=(book.rows[0],))
     assert '1/3' in window.remake_view.stats_label.text()
     assert '1' in window.remake_view.batch_btn._label
+
+
+@pytest.mark.parametrize("strategy", ["name", "order"])
+def test_transfer_then_restore_reserves_top(window, strategy):
+    view, book = window.remake_view, window.pairs
+    view.strategy.setCurrentIndex(view.strategy.findData(strategy))
+    assert not view.threshold_stepper.isEnabled()
+    window.match()
+    wait_for(lambda: not window.tasks.current and not window.files.pending)
+    target = book.rows[0].top.page_id
+    window._handle_row_action(1, "swap")
+    window._handle_candidate_replace(target, "transfer")
+    assert book.rows[1].manual_choice and not book.rows[1].explicit_lock
+    window._handle_row_action(0, "restore")
+    assert book.occupants(target) == [1]
+    assert len(book.targets()) == (2 if strategy == "name" else 3)
+    window._handle_row_action(1, "lock")
+    assert book.rows[1].explicit_lock
+    view.strategy.setCurrentIndex(view.strategy.findData("model"))
+    assert view.threshold_stepper.isEnabled()
+
+
+def test_pending_drag_reuses_worker_and_rejects_stale_result(window, monkeypatch):
+    from threading import Event, get_ident
+
+    book, view = window.pairs, window.remake_view
+    install(book, np.diag([.95, .8, .68]), book.pages, list(book.tops.values()))
+    view.strategy.setCurrentIndex(view.strategy.findData("model"))
+    original = book.assignment
+    gate, calls = Event(), []
+
+    def delayed(*args):
+        solve = original(*args)
+
+        def run():
+            calls.append(get_ident())
+            assert gate.wait(3)
+            return solve()
+        return run
+
+    monkeypatch.setattr(book, "assignment", delayed)
+    try:
+        window._preview_threshold(.9)
+        wait_for(lambda: bool(calls))
+        view.threshold_stepper.setValue(.9)
+        window._end_assignment_drag()
+        assert not view.batch_btn.isEnabled()
+        assert calls == [calls[0]] and calls[0] != get_ident()
+        view.threshold_stepper.setValue(.65)
+    finally:
+        gate.set()
+    wait_for(lambda: not window.files.pending)
+    assert len(calls) == 2 and len(book.targets()) == 3
+    assert view.batch_btn.isEnabled()
+    assert window.values()[0].matching.similar_threshold == .65

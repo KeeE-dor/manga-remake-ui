@@ -362,7 +362,7 @@ class MatchSortProxy(QSortFilterProxyModel):
         state_key = "excluded" if d.excluded else d.status.value
         owner = getattr(model, "owner", None)
         state_label = owner.state_text(state_key) if owner is not None else state_key
-        extra = f"{state_key} {state_label} {'已锁定 locked' if d.locked else ''}"
+        extra = f"{state_key} {state_label} {'已锁定 locked' if pair.explicit_lock else ''}"
         return regex.match(extra).hasMatch()
 
     def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
@@ -381,7 +381,7 @@ class MatchSortProxy(QSortFilterProxyModel):
             owner = getattr(self.sourceModel(), "owner", None)
             return (_anomaly_rank(lp, owner, li), li) < (_anomaly_rank(rp, owner, ri), ri)
         if self._sort_mode == "locked":
-            return (0 if lp.decision.locked else 1, li) < (0 if rp.decision.locked else 1, ri)
+            return (0 if lp.explicit_lock else 1, li) < (0 if rp.explicit_lock else 1, ri)
         ls = left.siblingAtColumn(2).data(ROLE_SORT)
         rs = right.siblingAtColumn(2).data(ROLE_SORT)
         return (ls, li) < (rs, ri)

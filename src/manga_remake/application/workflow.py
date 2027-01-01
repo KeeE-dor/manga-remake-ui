@@ -41,6 +41,11 @@ class Pair:
     raw: PageRef
     top: PageRef | None
     decision: PairDecision
+    manual_choice: bool = False
+
+    @property
+    def explicit_lock(self):
+        return self.top is not None and self.decision.locked and not self.manual_choice
 
 
 def match_state(pairs, raw_dir, top_dir, previous=None):

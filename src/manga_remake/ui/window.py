@@ -600,6 +600,7 @@ class Window(Editor, QMainWindow):
         self.model = Table(self)
         self._assignment_token = None
         self._assignment_preview = None
+        self._assignment_commit = False
         self.model.modelAboutToBeReset.connect(self._cancel_assignment_preview)
         self.proxy = MatchSortProxy(self)
         self.proxy.setSourceModel(self.model)
@@ -620,7 +621,7 @@ class Window(Editor, QMainWindow):
         self.remake_view.stop_btn.clicked.connect(self._stop_batch)
         self.remake_view.thresholdChanged.connect(self._on_header_threshold_changed)
         self.remake_view.thresholdPreview.connect(self._preview_threshold)
-        self.remake_view.thresholdPreviewEnded.connect(self._cancel_assignment_preview)
+        self.remake_view.thresholdPreviewEnded.connect(self._end_assignment_drag)
         self.remake_view.rowActionRequested.connect(self._handle_row_action)
         self.remake_view.bulkActionRequested.connect(self._handle_bulk_action)
         self.remake_view.candidateReplaceRequested.connect(self._handle_candidate_replace)
@@ -642,7 +643,15 @@ class Window(Editor, QMainWindow):
             self.strategy.setCurrentIndex(idx)
         self.match()
 
+    def _end_assignment_drag(self):
+        if not self._assignment_commit:
+            self._cancel_assignment_preview()
+
     def _cancel_assignment_preview(self):
+        if self._assignment_commit:
+            self._assignment_commit = False
+            self.remake_view.batch_btn.setEnabled(True)
+            self.remake_view.set_threshold_silent(self.controls.cfg.matching.similar_threshold)
         if self._assignment_token is not None:
             self.files.cancel("assignment_preview")
             self._assignment_token.cancel()
@@ -653,9 +662,10 @@ class Window(Editor, QMainWindow):
         return (self.pairs.matrix is not None and self.pairs.score_matcher == cfg.matching.matcher_id
                 and not self.tasks.current)
 
-    def _reassign_current(self):
+    def _reassign_current(self, *, restore=False):
         cfg = self._current_cfg_safe()
-        if not self._can_reassign(cfg):
+        simple = restore and self.pairs.simple_strategy and self.pairs.tops and not self.tasks.current
+        if not simple and not self._can_reassign(cfg):
             return False
         val = cfg.matching.similar_threshold
         self._apply_assignment(self.pairs.assignment(cfg, val)(), val)
@@ -663,34 +673,49 @@ class Window(Editor, QMainWindow):
 
     def _preview_threshold(self, val):
         self._cancel_assignment_preview()
+        self.remake_view.threshold_stepper.display(val)
         cfg = self._current_cfg_safe()
         if not self._can_reassign(cfg):
             return
+        self._assignment_preview = (val, None)
         self._assignment_token = CancelToken()
         solve = self.pairs.assignment(cfg, val, self._assignment_token)
 
         def ready(decisions):
             self._assignment_preview = (val, decisions)
+            if self._assignment_commit:
+                return self._finish_threshold(val, decisions)
             self.remake_view.show_estimate(sum(d.matched_page is not None and not d.excluded for d in decisions))
 
         self.files.submit("assignment_preview", lambda stop: solve(), ready)
 
     def _on_header_threshold_changed(self, val: float):
-        preview = self._assignment_preview
-        self._cancel_assignment_preview()
-        cfg = self.controls.cfg
         current = self._current_cfg_safe()
-        if self._can_reassign(current):
-            if not self._release_edited_page():
-                return self.remake_view.set_threshold_silent(cfg.matching.similar_threshold)
-            try:
-                decisions = preview[1] if preview and preview[0] == val else self.pairs.assignment(current, val)()
-            except (EngineError, ValueError) as exc:
-                self.remake_view.set_threshold_silent(cfg.matching.similar_threshold)
-                return self.fail(exc)
-            self._apply_assignment(decisions, val)
-        elif self.pairs.matrix is not None:
-            self.say(self.trx("匹配模型已更改，请重新自动匹配", "Matcher changed. Run Auto Match again."))
+        if not self._can_reassign(current):
+            self._cancel_assignment_preview()
+            if self.pairs.matrix is not None:
+                self.say(self.trx("匹配模型已更改，请重新自动匹配", "Matcher changed. Run Auto Match again."))
+            self._save_threshold(val)
+            return
+        if not self._assignment_preview or self._assignment_preview[0] != val:
+            self._preview_threshold(val)
+            self.remake_view.set_threshold_silent(val)
+        self._assignment_commit = True
+        self.remake_view.batch_btn.setEnabled(False)
+        decisions = self._assignment_preview[1]
+        if decisions is not None:
+            self._finish_threshold(val, decisions)
+
+    def _finish_threshold(self, val, decisions):
+        self._cancel_assignment_preview()
+        if not self._can_reassign(self._current_cfg_safe()) or not self._release_edited_page():
+            return
+        self._save_threshold(val)
+        self.remake_view.set_threshold_silent(val)
+        self._apply_assignment(decisions, val)
+
+    def _save_threshold(self, val):
+        cfg = self.controls.cfg
         self.controls.cfg = replace(cfg, matching=replace(cfg.matching, similar_threshold=float(val)))
         self._settings_timer.start()
 
@@ -993,7 +1018,7 @@ class Window(Editor, QMainWindow):
                 self.pairs.choose(src_row, action)
             except ValueError as exc:
                 self.say(exc)
-        if action == "unlock" and self._reassign_current():
+        if action == "unlock" and self._reassign_current(restore=True):
             return
         self.clear_preview()
         self.refresh(selected[0], checked=selected)
@@ -1424,7 +1449,7 @@ class Window(Editor, QMainWindow):
             self.pairs.choose(i, action, target)
         except ValueError as exc:
             return self.say(exc)
-        if action in ("restore", "unlock") and self._reassign_current():
+        if action in ("restore", "unlock") and self._reassign_current(restore=True):
             return
         self.clear_preview()
         self.refresh(i)
@@ -1488,6 +1513,8 @@ class Window(Editor, QMainWindow):
             self.fail(exc, task=name)
 
     def fail(self, exc, task="ui"):
+        if task == "assignment_preview":
+            self._cancel_assignment_preview()
         if task in ("preview", "batch_editor_open"):
             self.release_held_frame()
             self._batch_load_pending = False
@@ -1880,6 +1907,8 @@ class Window(Editor, QMainWindow):
         self._reset_export_state()
         self._clear_page_cache()
         self.pairs.install(*result)
+        if self.pairs.matrix is None and self.strategy.currentData() in ("name", "order"):
+            self.pairs.simple_strategy = self.strategy.currentData()
         source_cfg = self.tasks.work.runner.config if self.tasks.work else self._current_cfg_safe()
         self.pairs.score_matcher = source_cfg.matching.matcher_id
         self.saved_pages.clear()
@@ -2449,6 +2478,8 @@ class Window(Editor, QMainWindow):
         return self.pairs.targets(selected or None)
 
     def export(self, all_pages=False, *, targets=None):
+        if self._assignment_commit:
+            return self.say(self.trx("正在更新配对", "Updating pairs"))
         if targets is None and self.stack.currentIndex() == 1 and self.inspecting:
             return self.save_as()
         if self.canvas.held and not all_pages and self.stack.currentIndex() == 1:
