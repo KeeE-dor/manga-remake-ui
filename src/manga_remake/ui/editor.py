@@ -234,7 +234,7 @@ class Editor:
                 btn.setFixedHeight(32)
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 self._ed_feedback.append(ButtonFeedback(btn))
-        for btn in (self.ed_ref_toggle_btn, self.ed_queue_order_btn, self.ed_filter_btn, self.ed_collapse_btn):
+        for btn in (self.ed_queue_order_btn, self.ed_filter_btn, self.ed_collapse_btn):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         for slider in self.ed_toolbar.sliders:
             slider._readout.editingFinished.connect(self._return_canvas_focus)
@@ -381,6 +381,12 @@ class Editor:
         bar.sliders = self.ed_size_slider, self.ed_hardness_slider, self.ed_opacity_slider
         bar.brush_buttons = (self.ed_brush_btn, self.ed_brush_tune_btn, self.ed_opacity_btn)
 
+        self.ed_ref_toggle_btn = self._icon_button(
+            "refresh-ccw", tr("切换底图 / 顶图（当前：底图）", "Switch base / top (Base)")
+        )
+        self.ed_ref_toggle_btn.setProperty("variant", "icon")
+        self.ed_ref_toggle_btn.clicked.connect(self._toggle_ref_mode)
+        tools.addWidget(self.ed_ref_toggle_btn)
         tools.addWidget(self.ed_brush_btn)
         tools.addSpacing(2)
         tools.addWidget(_make_vsep(self.ed_toolbar))
@@ -434,7 +440,6 @@ class Editor:
         return page
 
     def _build_ed_well(self) -> QFrame:
-        tr = self._tr
         self.ed_well = QFrame()
         self.ed_well.setObjectName("editorWell")
         well_box = QHBoxLayout(self.ed_well)
@@ -447,15 +452,7 @@ class Editor:
         self.ed_ref_pane = QWidget(self.ed_well)
         ref_box = QHBoxLayout(self.ed_ref_pane)
         ref_box.setContentsMargins(0, 0, 0, 0)
-        ref_box.setSpacing(4)
-        self.ed_ref_toggle_btn = self._icon_button("refresh-ccw", tr("切换底图 / 顶图（当前：底图）", "Switch base / top (Base)"), 26)
-        self.ed_ref_toggle_btn.setIconSize(QSize(15, 15))
-        self.ed_ref_toggle_btn.setProperty("variant", "ghost")
-        self.ed_ref_toggle_btn.setFixedSize(26, 26)
-        self.ed_ref_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.ed_ref_toggle_btn.clicked.connect(self._toggle_ref_mode)
         self.ref_canvas = ReferenceCanvas(self.ed_ref_pane)
-        ref_box.addWidget(self.ed_ref_toggle_btn, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         ref_box.addWidget(self.ref_canvas, 1)
 
         self.ed_main_pane = QWidget(self.ed_well)
@@ -672,6 +669,7 @@ class Editor:
         if not self._ed_dual_mode and left and right:
             self._split_fraction = left / (left + right) if abs(left - right) > 1 else .5
         self.ed_ref_pane.setVisible(self._ed_dual_mode)
+        self.ed_ref_toggle_btn.setVisible(self._ed_dual_mode)
         width = max(1, split.width() - split.handleWidth())
         if self._ed_dual_mode:
             goal = round(width * getattr(self, "_split_fraction", .5))

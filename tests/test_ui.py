@@ -263,7 +263,8 @@ def test_reopened_failed_snapshot_keeps_revision_and_dirty_state(window, tmp_pat
 def test_editor_toolbar_single_row(window, app):
     window.stack.setCurrentIndex(1)
     bar = window.ed_toolbar
-    buttons = (window.ed_brush_btn, window.ed_brush_tune_btn, window.ed_opacity_btn,
+    buttons = (window.ed_ref_toggle_btn, window.ed_brush_btn, window.ed_brush_tune_btn,
+               window.ed_opacity_btn,
                window.ed_mask_btn, window.ed_layer_btn, window.ed_remake_btn,
                window.ed_dual_btn, window.ed_zoom_reset_btn, window.ed_clear_mask_btn,
                window.ed_save_btn)
@@ -279,3 +280,28 @@ def test_editor_toolbar_single_row(window, app):
         assert abs(center - bar.width() / 2) <= 1
     assert not window.ed_clear_mask_btn.text() and window.ed_clear_mask_btn.accessibleName()
     assert window.ed_save_btn.property("variant") == "primary"
+
+
+def test_dual_canvas_alignment_when_sidebar_toggles(window, app):
+    from manga_remake.editor import Document
+
+    window.resize(1080, 840)
+    window.stack.setCurrentIndex(1)
+    pair = window.pairs.rows[0]
+    window.canvas.attach(Document(_fake_outcome(pair).layers, pair.raw, pair.top))
+    app.processEvents()
+    for _ in range(2):
+        rail = window.sidebar
+        target = rail.COLLAPSED if rail.expanded else rail.EXPANDED
+        rail.menu_btn.click()
+        wait_for(lambda: rail.width() == target)
+        app.processEvents()
+        assert abs(window.ref_canvas.width() - window.canvas.width()) <= 1
+        assert window.ref_canvas.height() == window.canvas.height()
+        assert window.ed_ref_toggle_btn.isVisible()
+    window.ed_dual_btn.click()
+    assert not window.ed_ref_toggle_btn.isVisible()
+    window.ed_dual_btn.click()
+    app.processEvents()
+    assert window.ed_ref_toggle_btn.isVisible()
+    assert abs(window.ref_canvas.width() - window.canvas.width()) <= 1
