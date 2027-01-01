@@ -643,7 +643,29 @@ class Window(Editor, QMainWindow):
             self.strategy.setCurrentIndex(idx)
         self.match()
 
+    def _update_simple_threshold(self, *, explicit=False):
+        if not self.pairs.simple_strategy or self.tasks.current or self.model.suspended:
+            return
+        threshold = self.remake_view.threshold_stepper.value()
+        rows = self.pairs.simple_rows(self.model.pair_scores.scores, threshold)
+        if rows == self.pairs.rows:
+            return
+        current = self.current()
+        changed = 0 <= current < len(rows) and rows[current].top != self.pairs.rows[current].top
+        if changed and self.canvas.doc and self.canvas.doc.dirty:
+            if explicit and not self._release_edited_page():
+                self.remake_view.set_threshold_silent(self.controls.cfg.matching.similar_threshold)
+                return False
+            if not explicit:
+                rows[current] = self.pairs.rows[current]
+                changed = False
+        if changed:
+            self.clear_preview()
+        before, self.pairs.rows = self.pairs.rows, rows
+        self._refresh_assignment(before, threshold, keep_scores=True)
+
     def _end_assignment_drag(self):
+        self.remake_view.show_estimate(None)
         if not self._assignment_commit:
             self._cancel_assignment_preview()
 
@@ -674,6 +696,10 @@ class Window(Editor, QMainWindow):
     def _preview_threshold(self, val):
         self._cancel_assignment_preview()
         self.remake_view.threshold_stepper.display(val)
+        if self.pairs.simple_strategy:
+            rows = self.pairs.simple_rows(self.model.pair_scores.scores, val)
+            self.remake_view.show_estimate(sum(p.top is not None and not p.decision.excluded for p in rows))
+            return
         cfg = self._current_cfg_safe()
         if not self._can_reassign(cfg):
             return
@@ -690,6 +716,11 @@ class Window(Editor, QMainWindow):
         self.files.submit("assignment_preview", lambda stop: solve(), ready)
 
     def _on_header_threshold_changed(self, val: float):
+        if self.pairs.simple_strategy:
+            self.remake_view.show_estimate(None)
+            if self._update_simple_threshold(explicit=True) is not False:
+                self._save_threshold(val)
+            return
         current = self._current_cfg_safe()
         if not self._can_reassign(current):
             self._cancel_assignment_preview()
@@ -723,6 +754,9 @@ class Window(Editor, QMainWindow):
         before = self.pairs.rows
         self.clear_preview()
         self.pairs.apply_assignment(decisions)
+        self._refresh_assignment(before, threshold)
+
+    def _refresh_assignment(self, before, threshold, *, keep_scores=False):
         for i, (old, new) in enumerate(zip(before, self.pairs.rows, strict=True)):
             if old.top != new.top:
                 pid = old.raw.page_id
@@ -730,7 +764,13 @@ class Window(Editor, QMainWindow):
                 self._row_results.pop(pid, None)
                 self._row_retries.pop(pid, None)
                 self.failed_rows.discard(i)
-        self.refresh(max(0, self.current()))
+        if keep_scores:
+            self.model.dataChanged.emit(self.model.index(0, 0), self.model.index(len(before) - 1, 4), [])
+            self._sync_remake_stats()
+            self.editor_queue_model.refresh()
+            self.sync_editor_chrome()
+        else:
+            self.refresh(max(0, self.current()))
         log("info", "match_threshold_applied", threshold=threshold, matched=len(self.pairs.targets()))
 
     def _select_source_row(self, src_row: int) -> bool:
@@ -1730,6 +1770,7 @@ class Window(Editor, QMainWindow):
             self.fail(exc, task=name)
         finally:
             self._completing = False
+            self._update_simple_threshold()
             if name == "preview" and not self.tasks.current and not self.canvas.doc:
                 self.release_held_frame()
             if name in ("clear", "rename"):

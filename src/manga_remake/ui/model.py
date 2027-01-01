@@ -24,6 +24,7 @@ class Pairs:
         # Candidate choices are fixed for the solver, but may still be edited
         # by the user. Only an explicit lock forbids a subsequent swap/transfer.
         self.editable_pins = set()
+        self.reused_tops = {}
         self.auto = {}
         self.pages = []
         self.tops = {}
@@ -44,6 +45,8 @@ class Pairs:
 
     def remove_pages(self, removed):
         self.editable_pins.difference_update(removed)
+        for pid in removed:
+            self.reused_tops.pop(pid, None)
         keep = [i for i, page in enumerate(self.pages) if page.page_id not in removed]
         if self.matrix is not None:
             self.matrix = self.matrix[keep]
@@ -94,6 +97,31 @@ class Pairs:
                 pair = Pair(page, self.tops.get(pin.matched_page), pin, manual)
             self.rows.append(pair)
 
+    def simple_rows(self, scores, threshold):
+        """Filter original name/order pairs without shifting subsequent pages."""
+        from numpy import float32
+
+        reserved = {p.top.page_id for p in self.rows if p.top and p.decision.locked
+                    and self.reused_tops.get(p.raw.page_id) != p.top.page_id}
+        result = []
+        for i, row in enumerate(self.rows):
+            original = self.auto[row.raw.page_id]
+            if row.decision.locked or not original.top:
+                result.append(row)
+                continue
+            score = scores.get(i)
+            if original.top.page_id in reserved:
+                reason = "原顶图已被手动占用"
+            elif score is not None and float32(score) < float32(threshold):
+                reason = f"低于匹配阈值（{score:.2%} < {threshold:.2%}）"
+            else:
+                result.append(original)
+                continue
+            decision = original.decision.auto(row.raw.page_id, None, None,
+                                              status=MatchStatus.UNMATCHED, reason=reason)
+            result.append(Pair(row.raw, None, decision))
+        return result
+
     def occupants(self, top_page_id, exclude_row: int = -1) -> list[int]:
         if top_page_id is None:
             return []
@@ -130,6 +158,10 @@ class Pairs:
             self.pins.clear(page)
         else:
             self._choose_pair(row, pair, page, action, target, reuse, transfer, swap)
+        if action == "replace" and reuse:
+            self.reused_tops[page] = target
+        elif action != "lock":
+            self.reused_tops.pop(page, None)
         self.editable_pins.discard(page)
         self.refresh()
 

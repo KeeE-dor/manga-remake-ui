@@ -146,8 +146,8 @@ class _ThresholdButton(QPushButton):
 
     def retranslate(self, tr):
         self.prefix = tr("匹配阈值", "Threshold")
-        self.setToolTip(tr("仅用于按算法自动配对，不影响手动配对或重嵌",
-                           "For AI matching only. Manual pairs and remakes are unaffected."))
+        self.setToolTip(tr("筛选自动配对，手动配对和锁定页不受影响",
+                           "Filter automatic pairs. Manual and locked pairs are unaffected."))
         self.display(self._value)
 
     def display(self, value):
@@ -1117,8 +1117,6 @@ class RemakeView(QWidget):
         self.stop_btn.hide()
         self.strategy.setFixedHeight(32)
         self._task_state = (None, False, False)
-        self.strategy.currentIndexChanged.connect(self._sync_threshold_enabled)
-        self._sync_threshold_enabled()
         self._action_hints()
         for control in (self.rename_btn, group):
             header.add_right(control)
@@ -1143,9 +1141,6 @@ class RemakeView(QWidget):
         self.strategy.setToolTip(self._tr("选择匹配方式", "Choose matching method"))
         self.match_btn.setToolTip(self._tr("开始匹配", "Start matching"))
 
-    def _sync_threshold_enabled(self):
-        self.threshold_stepper.setEnabled(self._task_state[0] is None and self.strategy.currentData() == "model")
-
     def set_task_state(self, name=None, paused=False, stopping=False):
         state = (name, paused, stopping)
         if state == self._task_state:
@@ -1165,7 +1160,7 @@ class RemakeView(QWidget):
         self._sub_toolbar.relayout()
         active = name in ("export", "preflight")
         self.strategy.setEnabled(name is None)
-        self._sync_threshold_enabled()
+        self.threshold_stepper.setEnabled(name is None)
         self.match_btn.setEnabled(name is None)
         self.rename_btn.setEnabled(name is None)
         self._batch_divider.setVisible(active)

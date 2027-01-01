@@ -121,6 +121,8 @@ class Table(QAbstractTableModel):
         self.pool.shutdown(wait=False, cancel_futures=True)
 
     def _scores_changed(self, first, last):
+        if self.owner.pairs.simple_strategy:
+            self.owner._update_simple_threshold()
         if self._score_range is not None:
             lo, hi = self._score_range
             first, last = min(lo, first), max(hi, last)
@@ -151,6 +153,9 @@ class Table(QAbstractTableModel):
         if not self.suspended and not thumbnails_only:
             self.pair_scores.reset(self.owner.pairs, self.owner._current_cfg_safe(),
                                    self.owner.tasks.models, not keep_cache)
+            pairs = self.owner.pairs
+            if pairs.simple_strategy:
+                pairs.rows = pairs.simple_rows(self.pair_scores.scores, self.owner.remake_view.threshold_stepper.value())
         self.requests = Requests()
         if not keep_cache:
             self.epoch += 1

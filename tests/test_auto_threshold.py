@@ -147,7 +147,7 @@ def test_remake_ignores_low_failed_and_pending_scores(window, monkeypatch):
 def test_transfer_then_restore_reserves_top(window, strategy):
     view, book = window.remake_view, window.pairs
     view.strategy.setCurrentIndex(view.strategy.findData(strategy))
-    assert not view.threshold_stepper.isEnabled()
+    assert view.threshold_stepper.isEnabled()
     window.match()
     wait_for(lambda: not window.tasks.current and not window.files.pending)
     target = book.rows[0].top.page_id
@@ -196,3 +196,65 @@ def test_pending_drag_reuses_worker_and_rejects_stale_result(window, monkeypatch
     assert len(calls) == 2 and len(book.targets()) == 3
     assert view.batch_btn.isEnabled()
     assert window.values()[0].matching.similar_threshold == .65
+
+
+@pytest.mark.parametrize("strategy", ["name", "order"])
+def test_simple_threshold_restores_original_pairs_without_rescoring(window, strategy, monkeypatch):
+    view, book = window.remake_view, window.pairs
+    view.strategy.setCurrentIndex(view.strategy.findData(strategy))
+    window.match()
+    wait_for(lambda: not window.tasks.current and not window.files.pending)
+    originals = tuple(book.rows)
+    scores = window.model.pair_scores
+    scores.token.cancel()
+    scores.scores = {0: .99, 1: float(np.float32(.8)), 2: .45}
+    scores.failed.clear()
+    reset = Mock(side_effect=AssertionError("must not rescore"))
+    monkeypatch.setattr(scores, "reset", reset)
+    window._preview_threshold(.98)
+    assert len(book.targets()) == 3 and "1/3" in view.stats_label.text()
+    view.threshold_stepper.setValue(.98)
+    assert book.targets() == originals[:1]
+    assert "1/3" in view.stats_label.text() and "1" in view.batch_btn._label
+    view.threshold_stepper.setValue(.8)
+    assert book.targets() == originals[:2]
+    view.threshold_stepper.setValue(.4)
+    assert book.targets() == originals
+    reset.assert_not_called()
+
+
+def test_simple_late_scores_and_manual_pins(window):
+    book, view = window.pairs, window.remake_view
+    book.confirm_candidate(0, book.rows[0].top.page_id)
+    book.choose(1, "lock")
+    window.refresh()
+    scores = window.model.pair_scores
+    scores.token.cancel()
+    scores.scores = {0: .1, 1: .2}
+    scores.failed = {2}
+    view.threshold_stepper.setValue(.98)
+    assert len(book.targets()) == 3
+    scores.failed.clear()
+    scores.scores[2] = .3
+    window.model._scores_changed(2, 2)
+    assert len(book.targets()) == 2 and not book.rows[2].top
+    assert book.rows[0].manual_choice and book.rows[1].explicit_lock
+    book.choose(1, "exclude")
+    book.choose(0, "unpair")
+    window.refresh()
+    view.threshold_stepper.setValue(0)
+    assert book.targets() == (book.rows[2],)
+
+
+def test_threshold_preserves_explicit_reuse_but_not_hidden_conflicts(window):
+    book = window.pairs
+    target = book.rows[0].top.page_id
+    book.confirm_candidate(1, target, reuse=True)
+    assert book.simple_rows({0: .9}, .8)[0].top.page_id == target
+    book.rows = book.simple_rows({0: .9}, .98)
+    assert not book.rows[0].top
+    assert book.simple_rows({0: .9}, .8)[0].top.page_id == target
+    book.confirm_candidate(1, book.rows[2].top.page_id, transfer=True)
+    book.rows = book.simple_rows({0: .9}, .98)
+    book.confirm_candidate(1, target)
+    assert not book.simple_rows({0: .9}, .8)[0].top

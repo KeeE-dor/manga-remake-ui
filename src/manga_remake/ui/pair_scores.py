@@ -1,4 +1,4 @@
-"""Display-only scores. Each reset invalidates outstanding row coordinates."""
+"""Cached scores for display and automatic pair filtering. Each reset invalidates outstanding row coordinates."""
 from concurrent.futures import ThreadPoolExecutor
 from math import isfinite
 from queue import Empty, SimpleQueue
@@ -84,6 +84,8 @@ class PairScores:
         self.failed.clear()
         missing = []
         for row, pair in enumerate(pairs.rows):
+            if pairs.simple_strategy and not pair.decision.locked:
+                pair = pairs.auto[pair.raw.page_id]
             if pair.top is None:
                 continue
             if self.use_known and pairs.matrix is not None:
