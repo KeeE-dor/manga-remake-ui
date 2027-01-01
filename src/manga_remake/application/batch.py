@@ -118,6 +118,10 @@ def _inspect(job, overwrite):
     if "receipt" in job.previous:
         try:
             record = read_json(job.paths["receipt"])
+            if (record.get("version") != VERSION or not isinstance(record.get("complete"), bool)
+                    or not isinstance(record.get("key"), str) or not record["key"]):
+                record = {}
+                log("warning", "invalid_checkpoint", reason="invalid_header")
         except ValueError:
             log("warning", "invalid_checkpoint", reason="invalid_json")
     extra_mask = None

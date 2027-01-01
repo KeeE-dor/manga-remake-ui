@@ -291,3 +291,14 @@ def test_manual_export_preserves_edits_on_next_batch(setup):
     assert again.status == "reused"
     assert batch.execute(work, [again])["ok"]
     work.render.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [{"version": "unsupported"}, {"complete": "false"}])
+def test_invalid_receipt_header_cannot_authorize_reuse(setup, invalid):
+    work, pairs, root = setup
+    job, = batch.preflight(work, pairs, root)
+    assert batch.execute(work, [job])["ok"]
+    receipt = job.paths["receipt"]
+    receipt.write_bytes(files.json_bytes({**files.read_json(receipt), **invalid}))
+    check, = batch.preflight(work, pairs, root)
+    assert check.status == "conflict"
