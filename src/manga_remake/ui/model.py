@@ -7,9 +7,13 @@ from time import monotonic
 from uuid import uuid4
 
 from ..application.workflow import Pair, Workspace
+from ..engines.match.assignment import assign
+from ..engines.match.engine import preserve_locks
 from ..engines.match.manual import ManualPairs
+from ..domain.errors import PipelineStage
 from ..domain.types import MatchStatus
 from ..pipeline import CancelToken
+from ..pipeline.operations import Steps
 from ..storage.files import config_dict, settings, digest, atomic, json_bytes, log
 from .worker_proc import RemoteWorkspace
 
@@ -17,15 +21,59 @@ from .worker_proc import RemoteWorkspace
 class Pairs:
     def __init__(self):
         self.pins = ManualPairs()
+        # Candidate choices are fixed for the solver, but may still be edited
+        # by the user. Only an explicit lock forbids a subsequent swap/transfer.
+        self.editable_pins = set()
         self.auto = {}
         self.pages = []
         self.tops = {}
         self.rows = []
+        self.matrix = None
 
-    def install(self, pairs, tops):
+    def install(self, pairs, tops, matrix=None):
         self.tops = {t.page_id:t for t in tops}
         self.pages = [p.raw for p in pairs]
         self.auto = {p.raw.page_id:p for p in pairs}
+        self.matrix = matrix
+        if matrix is not None:
+            matrix.setflags(write=False)
+            self._columns = {pid: j for j, pid in enumerate(self.tops)}
+        self.refresh()
+
+    def remove_pages(self, removed):
+        self.editable_pins.difference_update(removed)
+        keep = [i for i, page in enumerate(self.pages) if page.page_id not in removed]
+        if self.matrix is not None:
+            self.matrix = self.matrix[keep]
+            self.matrix.setflags(write=False)
+        self.pages = [self.pages[i] for i in keep]
+        self.refresh()
+
+    def targets(self, indices=None):
+        rows = self.rows if indices is None else (self.rows[i] for i in indices)
+        return tuple(p for p in rows if p.top is not None and not p.decision.excluded)
+
+    def assignment(self, config, threshold, token=None):
+        """Snapshot immutable inputs for a preview or commit, without any image IO."""
+        raw, tops = tuple(self.pages), tuple(self.tops.values())
+        locks = self.pins.active(raw, tops)
+        matrix = self.matrix
+        steps = Steps(config, token, PipelineStage.MATCH)
+
+        def solve():
+            options = dict(one_to_one=config.matching.use_hungarian_matching, locks=locks, cancel_token=token)
+            if "match.assign" in steps.bound:
+                result = steps.run("match.assign", assign, raw, tops, matrix, threshold, **options)
+            else:
+                result = assign(raw, tops, matrix, threshold, **options)
+            return preserve_locks(raw, result, locks)
+
+        return solve
+
+    def apply_assignment(self, decisions):
+        for page, decision in zip(self.pages, decisions, strict=True):
+            if not decision.locked:
+                self.auto[page.page_id] = Pair(page, self.tops.get(decision.matched_page), decision)
         self.refresh()
 
     def refresh(self):
@@ -66,13 +114,15 @@ class Pairs:
         elif action == "exclude":
             self.pins.clear(page, exclude=True)
         elif action == "unpair":
-            self.pins.unlock(page)
-            decision = pair.decision.auto(page, None, None, candidates=self.auto[page].decision.candidates,
-                                          status=MatchStatus.UNMATCHED, reason="解除配对")
-            self.auto[page] = Pair(pair.raw, None, decision)
+            self.pins.clear(page)
         else:
             self._choose_pair(row, pair, page, action, target, reuse, transfer, swap)
+        self.editable_pins.discard(page)
         self.refresh()
+
+    def explicitly_locked(self, row):
+        pair = self.rows[row]
+        return pair.decision.locked and pair.top is not None and pair.raw.page_id not in self.editable_pins
 
     def _choose_pair(self, row, pair, page, action, target, reuse, transfer, swap):
         if target is None and pair.top:
@@ -81,7 +131,7 @@ class Pairs:
         if action == "lock" and pair.top and pair.top.page_id == target:
             reuse = True
         if action == "replace" and (swap or transfer):
-            if any(self.rows[i].decision.locked for i in self.occupants(target, exclude_row=row)):
+            if any(self.explicitly_locked(i) for i in self.occupants(target, exclude_row=row)):
                 raise ValueError("该顶图已被锁定，请先解锁占用页，或选择复用")
         if action == "replace" and swap:
             owners = self.occupants(target, exclude_row=row)
@@ -96,26 +146,16 @@ class Pairs:
         self.pins.pair(page, target, decisions=decisions, reuse=reuse)
 
     def confirm_candidate(self, row, target, *, reuse=False, transfer=False, swap=False):
-        if self.rows[row].decision.locked:
+        if self.explicitly_locked(row):
             raise ValueError("当前页已锁定，请先解锁再换图")
         affected = [row]
         if transfer or swap:
             affected.extend(self.occupants(target, exclude_row=row))
         self.choose(row, "replace", target, reuse=reuse, transfer=transfer, swap=swap)
-        # Keep the result as the unlocked baseline after conflict resolution.
-        for index in affected:
-            pair = self.rows[index]
-            pid = pair.raw.page_id
-            original = self.auto[pid].decision
-            matched = pair.decision.matched_page
-            score = original.score if matched == original.matched_page else None
-            decision = original.auto(
-                pid, matched, score, candidates=original.candidates,
-                status=pair.decision.status, reason="手动配对" if pair.top else "解除配对",
-            )
-            self.auto[pid] = Pair(pair.raw, pair.top, decision)
-            self.pins.unlock(pid)
-        self.refresh()
+        self.editable_pins.update(self.rows[i].raw.page_id for i in affected)
+
+    def matrix_score(self, row, top):
+        return float(self.matrix[row, self._columns[top.page_id]])
 
     def candidates(self, row):
         scores = {c.page_id:c.score for c in self.auto[self.rows[row].raw.page_id].decision.candidates}

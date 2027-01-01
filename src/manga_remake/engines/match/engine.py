@@ -195,9 +195,11 @@ class MatchEngine:
         cfg = ctx.config.matching
         count = self.extracted
         self.matrix_hit = False
+        self.last_matrix = None
         if self.strategy == "model":
             check_provider_policy(self.manager, ctx.config, PipelineStage.MATCH)
             scores = self.similarity(raw, tops, cfg.matcher_id, ctx.cancel_token, steps=steps)
+            self.last_matrix = scores
             decisions = steps.run("match.assign", partial(assign, progress=self.progress), raw, tops, scores, cfg.similar_threshold,
                                one_to_one=cfg.use_hungarian_matching, locks=locks, cancel_token=ctx.cancel_token)
         else:

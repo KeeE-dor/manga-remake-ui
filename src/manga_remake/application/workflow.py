@@ -163,7 +163,7 @@ class Workspace:
         self.match_cache = BoundedMemoryCache(max_entries=4096)
 
     def match(self, raw, top, strategy, split=False, manual=None, token=None, outputs=(), *,
-              excluded_raw=(), preview=None, feature_folder=None):
+              excluded_raw=(), preview=None, feature_folder=None, with_matrix=False):
         m = self.runner.config.matching
         opts = dict(split_spreads=split, output_dirs=outputs, cancel_token=token)
         steps = Steps(self.runner.config, token, PipelineStage.SCAN)
@@ -180,7 +180,8 @@ class Workspace:
         if excluded_raw:
             pages = tuple(page for page in pages if (page.path, page.region) not in excluded_raw)
             if not pages:
-                return [], () if early else candidates
+                empty = ([], () if early else candidates)
+                return (*empty, None) if with_matrix else empty
         if strategy == "model" and feature_folder is not None and not isinstance(self.match_cache, FeatureCache):
             self.match_cache = FeatureCache(feature_folder)
         algorithm = m.matcher_id if strategy == "model" else strategy
@@ -194,7 +195,10 @@ class Workspace:
                           for page, d in zip(pages, decisions, strict=True)))
             pages, candidates = fingerprint_pages(pages, candidates, token, split)
         lookup = {p.page_id: p for p in candidates}
-        return [Pair(a, lookup.get(d.matched_page), d) for a, d in zip(pages, decisions, strict=True)], candidates
+        pairs = [Pair(a, lookup.get(d.matched_page), d) for a, d in zip(pages, decisions, strict=True)]
+        if with_matrix:
+            return pairs, candidates, engine.last_matrix
+        return pairs, candidates
 
     def render(self, pair, token=None):
         token = token or CancelToken()

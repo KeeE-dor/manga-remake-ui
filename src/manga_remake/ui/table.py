@@ -65,6 +65,8 @@ def _table_display(owner, row, col, pair):
     if col == 1:
         return _page_label(pair.raw)
     if col == 3:
+        if pair.decision.excluded:
+            return owner.trx("已排除", "Excluded")
         return _page_label(pair.top) if pair.top else owner.trx("未匹配", "Unmatched")
     return ""
 
@@ -242,7 +244,7 @@ class Table(QAbstractTableModel):
             if role == ROLE_SORT:
                 return score if score is not None else -1.0
             if role == Role.DisplayRole:
-                return f"{score * 100:.1f}%" if score is not None else ""
+                return f"{score:.0%}" if score is not None else "—"
             if role == Role.ToolTipRole and row in self.pair_scores.failed:
                 return self.owner.trx("匹配度计算失败，请查看日志", "Scoring failed. Check the log.")
         if role == ROLE_PAIR:
@@ -349,7 +351,7 @@ class MatchSortProxy(QSortFilterProxyModel):
             if mode == "selected":
                 if pair.raw.page_id not in self.count_pages:
                     return False
-            elif (pair.top is not None and not pair.decision.excluded) != (mode == "matched"):
+            elif pair.decision.excluded or (pair.top is not None) != (mode == "matched"):
                 return False
         regex = self.filterRegularExpression()
         if not regex.pattern():
@@ -412,10 +414,17 @@ class Candidates(QAbstractListModel):
                 occupied.discard(rows[i].top.page_id)
             self.items = [(page, score) for page, score in self.items if page.page_id not in occupied]
         self._original_pages = [page for page, _ in self.items]
-        if self.items:
-            self.owner.model.pair_scores.score_candidates(rows[i].raw, self.items, self._set_score)
+        scores = self.owner.model.pair_scores
+        pairs = self.owner.pairs
+        cached = scores.use_known and pairs.matrix is not None
+        if cached:
+            from math import isfinite
+            self.items = [(page, value if isfinite(value := pairs.matrix_score(i, page)) else None)
+                          for page, _ in self.items]
+        elif self.items:
+            scores.score_candidates(rows[i].raw, self.items, self._set_score)
         self.items.sort(key=self._score_order)
-        self.pending_scores = {page.page_id for page, value in self.items if value is None}
+        self.pending_scores = set() if cached else {page.page_id for page, value in self.items if value is None}
         self._positions = {page.page_id: n for n, (page, _) in enumerate(self.items)}
         self.endResetModel()
 

@@ -347,12 +347,12 @@ class _WorkerServer:
         if cmd == "match":
             work = self._ensure_work(req["cfg"], req["models"])
             work.runner.progress = self._progress_cb(req_id)
-            pairs, candidates = work.match(
+            pairs, candidates, matrix = work.match(
                 req["raw"], req["top"], req["strategy"], req["split"], req["manual"], token, req["outputs"],
                 excluded_raw=req.get("excluded_raw", ()),
-                feature_folder=req.get("feature_folder"),
+                feature_folder=req.get("feature_folder"), with_matrix=True,
             )
-            return {"pairs": pairs, "candidates": candidates}
+            return {"pairs": pairs, "candidates": candidates, "matrix": matrix if req.get("with_matrix") else None}
         if cmd in ("render", "render_inputs"):
             return self._dispatch_render(req, req_id, token)
         raise ValueError(f"Unknown worker command: {cmd!r}")
@@ -631,12 +631,12 @@ class RemoteWorkspace:
             return {}
 
     def match(self, raw, top, strategy, split=False, manual=None, token=None, outputs=(), *,
-              excluded_raw=(), preview=None, feature_folder=None):
+              excluded_raw=(), preview=None, feature_folder=None, with_matrix=False):
         if strategy != "model" or self._use_inproc_fallback():
             # Keep model-free matching local and share the application's configured steps.
             return self._fallback_work().match(
                 raw, top, strategy, split, manual, token, outputs, excluded_raw=excluded_raw,
-                preview=preview, feature_folder=feature_folder,
+                preview=preview, feature_folder=feature_folder, with_matrix=with_matrix,
             )
         data = self._client.request(
             {
@@ -651,11 +651,13 @@ class RemoteWorkspace:
                 "outputs": outputs,
                 "excluded_raw": excluded_raw,
                 "feature_folder": feature_folder,
+                "with_matrix": with_matrix,
             },
             token=token,
             progress=self.runner.progress,
         )
-        return data["pairs"], data["candidates"]
+        result = data["pairs"], data["candidates"]
+        return (*result, data["matrix"]) if with_matrix else result
 
     def _decode_render_reply(self, data: dict[str, Any]) -> PageOutcome:
         self.layout.actual_device = str(data.get("actual_device") or self.options["requested_device"])

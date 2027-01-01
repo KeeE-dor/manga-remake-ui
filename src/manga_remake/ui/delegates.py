@@ -127,9 +127,9 @@ def _setup_painter(painter: QPainter) -> None:
 
 
 def _score_color(p, score, threshold):
-    if score < threshold:
+    if round(score, 7) < threshold:
         return p.heat_low_text
-    return p.heat_mid_text if score < min(1., round(threshold + .10, 6)) else p.heat_high_text
+    return p.heat_mid_text if round(score, 7) < .85 else p.heat_high_text
 
 
 def _schedule_viewport_repaint(view, rect: QRect, interval_ms: int = 45) -> None:
@@ -212,6 +212,7 @@ class MatchRowDelegate(QStyledItemDelegate):
         self._icons = {action: tool_svg(name, palette) for action, name in {
             "edit": "square-pen", "swap": "refresh-ccw", "pair": "link",
             "lock": "lock-open", "unlock": "lock", "trash": "trash", "unpair": "link-off",
+            "restore": "refresh-ccw",
         }.items()}
 
     def set_large_thumbs(self, large: bool) -> None:
@@ -235,9 +236,15 @@ class MatchRowDelegate(QStyledItemDelegate):
         tr = tr_fn or (lambda cn, en: cn)
         d = pair.decision
         remove = ("trash", tr("移出匹配，重启前忽略此底图", "Ignore this base page until restart"))
+        restore = ("restore", tr("恢复自动匹配", "Restore automatic matching"))
+        if d.excluded:
+            return [restore, remove]
         if pair.top is None:
-            return [("pair", tr("手动配对", "Pair")), remove]
-        lock = ("unlock", tr("解锁", "Unlock")) if d.locked else ("lock", tr("锁定", "Lock"))
+            actions = [("pair", tr("手动配对", "Pair"))]
+            if d.locked:
+                actions.append(restore)
+            return [*actions, remove]
+        lock = ("unlock", tr("解锁并恢复自动匹配", "Unlock and restore auto matching")) if d.locked else ("lock", tr("锁定", "Lock"))
         return [
             ("edit", tr("编辑", "Edit")),
             ("swap", tr("换图", "Swap")),
@@ -432,15 +439,14 @@ class MatchRowDelegate(QStyledItemDelegate):
         label_rect = QRect(slot.left(), slot.bottom() + 8, slot.width(), 20)
         painter.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, _elide(font, label, label_rect.width()))
 
-    def _paint_score_col(self, painter, rect, index):
+    def _paint_score_col(self, painter, rect, index, pair):
         score = index.data(ROLE_SORT)
         text = index.data(Role.DisplayRole)
-        if not text:
-            return
         p = self.palette
-        color = p.heat_high_text if score >= 0.85 else (
-            p.heat_mid_text if score >= self.threshold else p.heat_low_text
-        )
+        color = p.text_muted if text == "—" else _score_color(p, score, self.threshold)
+        if pair.top is not None and pair.decision.locked:
+            self._icons["unlock"].render(painter, QRectF(rect.center().x() - 33, rect.center().y() - 7, 14, 14))
+            rect = rect.adjusted(18, 0, 0, 0)
         font = _ui_font(15)
         font.setFamilies(["Inter", "Segoe UI Variable Text", "Segoe UI", "Arial"])
         font.setWeight(QFont.Weight.DemiBold)
@@ -452,7 +458,7 @@ class MatchRowDelegate(QStyledItemDelegate):
     def _paint_actions_col(self, painter, rect, index, pair, option):
         actions = self.action_buttons(pair, _tr_from_option(option))
         for key, _, box in self.action_button_rects(rect, actions):
-            persistent = key in ("swap", "pair", "lock", "unlock", "locked")
+            persistent = key in ("swap", "pair", "lock", "unlock", "restore")
             if not persistent and self.hovered_row != index.row():
                 continue
             painter.save()
@@ -501,21 +507,7 @@ class MatchRowDelegate(QStyledItemDelegate):
             elif col in (1, 3):
                 self._paint_thumb_col(painter, r, index, pair, option)
             elif col == 2:
-                scores = getattr(getattr(_owner_from_option(option), "model", None), "pair_scores", None)
-                if scores is not None and pair.top is not None:
-                    value = scores.scores.get(src_row)
-                    if value is not None:
-                        font = _ui_font(15)
-                        font.setFamilies(["Inter", "Segoe UI Variable Text", "Segoe UI", "Arial"])
-                        font.setWeight(QFont.Weight.Medium)
-                        painter.setFont(font)
-                        painter.setPen(_color(_score_color(p, value, self.threshold)))
-                        painter.drawText(r, Qt.AlignmentFlag.AlignCenter, f"{value:.1%}")
-                        return
-                    if src_row not in scores.failed:
-                        _breathing_dots(painter, r, option, p)
-                        return
-                self._paint_score_col(painter, r, index)
+                self._paint_score_col(painter, r, index, pair)
             elif col == 4:
                 self._paint_actions_col(painter, r, index, pair, option)
         finally:
@@ -551,7 +543,7 @@ class CandidateCardDelegate(QStyledItemDelegate):
         p = self.palette
         tr = _tr_from_option(option)
         score = index.data(ROLE_CAND_SCORE)
-        score_text = f"{score * 100:.1f}%" if score is not None else "--"
+        score_text = f"{score:.0%}" if score is not None else "—"
         score_font = _ui_font(15)
         score_font.setFamilies(["Inter", "Segoe UI Variable Text", "Segoe UI", "Arial"])
         score_font.setWeight(QFont.Weight.Medium)

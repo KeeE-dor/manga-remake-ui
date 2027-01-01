@@ -44,7 +44,7 @@ from .table import (
 from .theme import DARK_PALETTE, Palette
 from .transport import LoadingSpinner
 from .transport import ToolbarButton, TransportButton, tool_svg
-from .widgets import AnimatedComboBox, StepperControl
+from .widgets import AnimatedComboBox
 
 Translator = Callable[[str, str], str]
 
@@ -131,6 +131,37 @@ class _MatchSelector(AnimatedComboBox):
             "QComboBox QAbstractItemView::item { padding: 6px 10px; border-radius: 5px; }"
             f"QComboBox QAbstractItemView::item:hover {{ background-color: {palette.bg_hover}; }}"
         )
+
+
+class _ThresholdButton(QPushButton):
+    """Keep the configuration in [0, 1], including legacy fractional percentages."""
+    valueChanged = pyqtSignal(float)
+
+    def __init__(self, tr, parent):
+        super().__init__(parent)
+        self._value = .75
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(32)
+        self.retranslate(tr)
+
+    def retranslate(self, tr):
+        self.prefix = tr("匹配阈值", "Threshold")
+        self.setToolTip(tr("仅用于按算法自动配对，不影响手动配对或重嵌",
+                           "For AI matching only. Manual pairs and remakes are unaffected."))
+        self.display(self._value)
+
+    def display(self, value):
+        self.setText(f"{self.prefix} {round(value * 100, 2):g}%")
+
+    def value(self):
+        return self._value
+
+    def setValue(self, value):
+        value = min(1., max(0., float(value)))
+        self.display(value)
+        if self._value != value:
+            self._value = value
+            self.valueChanged.emit(value)
 
 
 class _ResponsiveHeader(QWidget):
@@ -547,6 +578,25 @@ class MatchTableView(QTableView):
             self.horizontalScrollBar().valueChanged.connect(self._hide_failure)
         self._tip_timer.start(1000)
 
+    def contextMenuEvent(self, event):
+        from PyQt6.QtCore import QPersistentModelIndex
+        from PyQt6.QtWidgets import QMenu
+
+        idx = self.indexAt(event.pos())
+        pair = idx.data(ROLE_PAIR)
+        if pair is None:
+            return
+        target = QPersistentModelIndex(idx)
+        menu = QMenu(self)
+        if pair.decision.locked:
+            menu.addAction(self._tr("恢复自动匹配", "Restore automatic matching")).setData("restore")
+        if not pair.decision.excluded:
+            menu.addAction(self._tr("排除此页", "Exclude page")).setData("exclude")
+        action = menu.exec(event.globalPos())
+        if action and target.isValid() and target.data(ROLE_PAIR) == pair:
+            self.rowActionTriggered.emit(target.data(ROLE_ROW_INDEX), action.data())
+        menu.deleteLater()
+
     def mousePressEvent(self, event) -> None:
         self._hide_failure()  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -588,7 +638,7 @@ class MatchTableView(QTableView):
             return True
         if idx.data(ROLE_PAIR) is None:
             return True
-        if idx.column() == 3 and idx.data(ROLE_PAIR).top is None:
+        if idx.column() == 3 and idx.data(ROLE_PAIR).top is None and not idx.data(ROLE_PAIR).decision.excluded:
             self.rowActionTriggered.emit(self._source_row(idx), "pair")
             return True
         sm = self.selectionModel()
@@ -972,6 +1022,8 @@ class RemakeView(QWidget):
     matchRequested = pyqtSignal(str)
     renameRequested = pyqtSignal()
     thresholdChanged = pyqtSignal(float)
+    thresholdPreview = pyqtSignal(float)
+    thresholdPreviewEnded = pyqtSignal()
     rowActionRequested = pyqtSignal(int, str)
     bulkActionRequested = pyqtSignal(str)
     candidateReplaceRequested = pyqtSignal(object, str)
@@ -990,7 +1042,7 @@ class RemakeView(QWidget):
         self._selection_count = 0
         self._stats = (0, 0, 0, 0)
         self._batch_count = None
-        self._score_wait = False
+        self._estimated = None
         self._selection_kept = 0
 
         root = QVBoxLayout(self)
@@ -1023,7 +1075,7 @@ class RemakeView(QWidget):
         self.strategy = _MatchSelector(header)
         for key, labels in _STRATEGY_OPTIONS:
             self.strategy.addItem(self._tr(*labels), key)
-        self.match_btn = QPushButton(self._tr("匹配", "Match"), header)
+        self.match_btn = QPushButton(self._tr("自动匹配", "Auto Match"), header)
         self.match_btn.setObjectName("matchActionBtn")
         self.match_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.match_btn.setFixedHeight(32)
@@ -1035,40 +1087,15 @@ class RemakeView(QWidget):
         match_row.setContentsMargins(0, 0, 0, 0)
         match_row.setSpacing(0)
         match_row.addWidget(self.strategy)
-        match_row.addWidget(self.match_btn)
-
-        self.threshold_stepper = StepperControl(
-            self._palette,
-            float_mode=True,
-            prefix=self._tr("阈值", "Threshold"),
-            parent=header,
-        )
-        self.threshold_stepper.setRange(0., 1.)
-        self.threshold_stepper.setFixedHeight(32)
-        self.threshold_stepper.layout().setContentsMargins(8, 0, 8, 0)
-        self.threshold_stepper.layout().setSpacing(5)
-        self.threshold_stepper.setSingleStep(0.05)
-        self.threshold_stepper.setDecimals(2)
-        self.threshold_stepper.setValue(0.75)
-        self.threshold_stepper._spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.threshold_stepper._spin.setFixedWidth(48)
+        self.threshold_stepper = _ThresholdButton(self._tr, match_group)
+        self.threshold_stepper.clicked.connect(self._show_threshold_slider)
         self.threshold_stepper.valueChanged.connect(self._on_threshold_changed)
-        step = self.threshold_stepper
-        step._inc_btn.hide()
-        step._dec_btn.hide()
-        step.setCursor(Qt.CursorShape.PointingHandCursor)
-        step._spin.setReadOnly(True)
-        step._spin.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._threshold_field = step._spin.lineEdit()
-        self._threshold_field.setReadOnly(True)
-        self._threshold_field.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._threshold_field.setCursor(Qt.CursorShape.PointingHandCursor)
-        step.installEventFilter(self)
-        step._prefix.installEventFilter(self)
-        self._threshold_field.installEventFilter(self)
-
-        for control in (match_group, self.threshold_stepper):
-            header.add_left(control)
+        match_row.addWidget(self.threshold_stepper)
+        match_row.addWidget(self.match_btn)
+        header.add_left(match_group)
+        self.stats_label = QLabel(header)
+        self.stats_label.setObjectName("subtle")
+        header.add_left(self.stats_label)
 
         self.rename_btn = ToolbarButton(header)
         self.rename_btn.setFixedSize(32, 32)
@@ -1097,11 +1124,9 @@ class RemakeView(QWidget):
 
     def _action_hints(self):
         name, paused, stopping = self._task_state
-        action = self._tr("重嵌所有匹配度达到阈值的配对", "Remake all pairs at or above threshold")
-        btn_label = self._tr("开始重嵌", "Start")
-        if self._score_wait:
-            action = self._tr("等待匹配度，点击取消", "Waiting for scores, click to cancel")
-            btn_label = self._tr("等待中", "Waiting")
+        count = self._stats[1]
+        action = self._tr(f"重嵌全部 {count} 页有效配对，不含排除页", f"Remake all {count} non-excluded pairs")
+        btn_label = self._tr(f"开始重嵌（{count}）", f"Start ({count})")
         if name in ("export", "preflight"):
             action = self._tr("继续", "Resume") if paused else self._tr("暂停", "Pause")
             btn_label = ""
@@ -1135,6 +1160,7 @@ class RemakeView(QWidget):
         self._sub_toolbar.relayout()
         active = name in ("export", "preflight")
         self.strategy.setEnabled(name is None)
+        self.threshold_stepper.setEnabled(name is None)
         self.match_btn.setEnabled(name is None)
         self.rename_btn.setEnabled(name is None)
         self._batch_divider.setVisible(active)
@@ -1199,14 +1225,6 @@ class RemakeView(QWidget):
         return body
 
     def eventFilter(self, obj, event):
-        if obj in (
-            getattr(self, "_threshold_field", None),
-            getattr(self, "threshold_stepper", None),
-            getattr(getattr(self, "threshold_stepper", None), "_prefix", None),
-        ) and event.type() == QEvent.Type.MouseButtonPress:
-            if event.button() == Qt.MouseButton.LeftButton:
-                self._show_threshold_slider()
-                return True
         if obj is getattr(self, "find", None):
             if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.FocusIn):
                 self._expand_find(True)
@@ -1217,6 +1235,7 @@ class RemakeView(QWidget):
             self._threshold_popup_open = event.type() == QEvent.Type.Show
             if not self._threshold_popup_open:
                 self._threshold_popup_closed_at = monotonic()
+                self._end_threshold_preview()
             self._style_threshold_stepper()
         if obj is getattr(self, "_size_popup", None) and event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
             from time import monotonic
@@ -1248,13 +1267,10 @@ class RemakeView(QWidget):
         active = getattr(self, "_threshold_popup_open", False)
         border = p.accent if active else p.border
         self.threshold_stepper.setStyleSheet(
-            f"QFrame#stepperControl {{ background-color: {p.bg_card}; border: 1px solid {border}; border-radius: 8px; }}"
-            f"QFrame#stepperControl:hover {{ background-color: {p.bg_hover}; }}"
-        )
-        self.threshold_stepper._prefix.setStyleSheet(f"color: {p.text_muted}; background: transparent;")
-        self.threshold_stepper._spin.setStyleSheet(
-            f"background: transparent; border: none; padding: 0px; "
-            f"color: {p.text_main}; font-family: 'Consolas', 'Menlo', monospace;"
+            f"QPushButton {{ background: {p.bg_card}; color: {p.text_main}; border: 1px solid {border}; "
+            "border-right: none; border-radius: 0; padding: 0 12px; }"
+            f"QPushButton:hover {{ background: {p.bg_hover}; }}"
+            f"QPushButton:disabled {{ color: {p.text_subtle}; }}"
         )
 
     def _show_threshold_slider(self):
@@ -1262,7 +1278,7 @@ class RemakeView(QWidget):
         from PyQt6.QtWidgets import QSlider
         if monotonic() - getattr(self, "_threshold_popup_closed_at", 0.0) < 0.22:
             return
-        spin = self.threshold_stepper._spin
+        button = self.threshold_stepper
         popup = self._threshold_popup = QFrame(self, Qt.WindowType.Popup)
         popup.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         popup.setObjectName("thresholdPopup")
@@ -1271,10 +1287,16 @@ class RemakeView(QWidget):
         layout.setContentsMargins(14, 10, 14, 10)
         slider = QSlider(Qt.Orientation.Horizontal, popup)
         slider.setFixedWidth(210)
-        slider.setRange(round(spin.minimum()*100), round(spin.maximum()*100))
-        slider.setValue(round(spin.value()*100))
+        slider.setRange(0, 100)
+        slider.setSingleStep(1)
+        slider.setPageStep(1)
+        slider.setTracking(False)
+        slider.setAccessibleName(button.prefix)
+        slider.setValue(round(button.value()*100))
         layout.addWidget(slider)
-        slider.valueChanged.connect(lambda n: spin.setValue(n / 100))
+        slider.sliderMoved.connect(self._preview_slider)
+        slider.valueChanged.connect(lambda n: button.setValue(n / 100))
+        slider.sliderReleased.connect(self._end_drag)
         p = self._palette
         popup.setStyleSheet(
             f"QFrame#thresholdPopup {{ background:{p.bg_panel}; border:1px solid {p.border}; }}"
@@ -1284,6 +1306,21 @@ class RemakeView(QWidget):
         )
         self._place_slider(popup, self.threshold_stepper)
         slider.setFocus()
+
+    def _preview_slider(self, percent):
+        self.threshold_stepper.display(percent / 100)
+        self.thresholdPreview.emit(percent / 100)
+
+    def _end_drag(self):
+        # With tracking off Qt emits valueChanged after sliderReleased. If
+        # the handle returned to its starting point there is no such signal.
+        slider = self.sender()
+        if slider.value() == slider.sliderPosition():
+            self._end_threshold_preview()
+
+    def _end_threshold_preview(self):
+        self.threshold_stepper.display(self.threshold_stepper.value())
+        self.thresholdPreviewEnded.emit()
 
     def _resize_candidate(self, width):
         self._drawer_width = max(320, min(width, self.width() - 530))
@@ -1304,8 +1341,8 @@ class RemakeView(QWidget):
 
     def _empty_hint(self) -> str:
         return self._tr(
-            "请在左下角选择顶图 底图 输出文件夹\n在右上角开始重嵌",
-            "Select the top, base and output folders at the bottom left.\nStart the remake at the top right.",
+            "请先选择底图、顶图和输出文件夹，再点击「自动匹配」\n确认配对后，点击「开始重嵌」",
+            "Select the base, top and output folders, then click Auto Match.\nReview the pairs before starting the remake.",
         )
 
     def _build_empty_page(self) -> QWidget:
@@ -1342,11 +1379,6 @@ class RemakeView(QWidget):
             line.setFixedSize(1, 18)
             line.setStyleSheet("background:rgba(150,150,150,95); border:none;")
             return line
-        self.stats_label = QLabel(self._sub_toolbar)
-        self.stats_label.setObjectName("subtle")
-        self.stats_label.setMinimumWidth(0)
-        self.stats_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-
         self.find = QLineEdit(self._sub_toolbar)
         self.find.setMaximumWidth(170)
         self.find.setClearButtonEnabled(True)
@@ -1359,7 +1391,6 @@ class RemakeView(QWidget):
                 self._sub_toolbar.add_widget(divider())
             self._sub_toolbar.add_widget(widget)
         self._sub_toolbar.add_widget(divider())
-        self.stats_label.hide()
         self._count_buttons = {}
         for mode in ("matched", "unmatched", "selected"):
             btn = QPushButton(self._sub_toolbar)
@@ -1447,7 +1478,7 @@ class RemakeView(QWidget):
         total, matched = self._stats[:2]
         for key, title, n in (
             ("matched", self._tr("已配对", "Paired"), matched),
-            ("unmatched", self._tr("未配对", "Unpaired"), total - matched),
+            ("unmatched", self._tr("未配对", "Unpaired"), total - matched - self._stats[3]),
             ("selected", self._tr("已选", "Selected"), self._selection_count),
         ):
             self._count_buttons[key].setText(f"{title} {n}")
@@ -1490,9 +1521,9 @@ class RemakeView(QWidget):
         locked = bool(pairs) and all(pair.decision.locked for pair in pairs)
         self._lock_action = "unlock" if locked else "lock"
         buttons = self._bulk_buttons
-        buttons["lock"].configure("lock", tr("解锁", "Unlock") if locked else tr("锁定", "Lock"),
+        buttons["lock"].configure("lock", tr("解锁并恢复自动匹配", "Unlock and restore auto matching") if locked else tr("锁定", "Lock"),
                                   p, neutral=True)
-        buttons["selected"].configure("play", tr("重嵌选中，不限匹配度", "Remake selected regardless of score"), p)
+        buttons["selected"].configure("play", tr("重嵌选中的有效配对", "Remake selected pairs"), p)
         buttons["unpair"].configure("link-off", tr("解除配对", "Unpair"), p)
         buttons["trash"].configure("trash", tr(
             "移出匹配，重启前忽略所选底图，不删除文件",
@@ -1503,16 +1534,8 @@ class RemakeView(QWidget):
             available = self._selection_kept if action == "selected" else len(pairs)
             btn.setEnabled(bool(available) and (action == "clear" or self._task_state[0] is None))
 
-    def _sync_threshold_width(self) -> None:
-        decimals = self.threshold_stepper._spin.decimals()
-        self.threshold_stepper._spin.setFixedWidth(64 if decimals > 2 else 48)
-
     def _on_threshold_changed(self, value: object) -> None:
         val = float(value)
-        from PyQt6.QtCore import QSignalBlocker
-        with QSignalBlocker(self.threshold_stepper):
-            self.threshold_stepper.setDecimals(2 if round(val, 2) == val else 4)
-        self._sync_threshold_width()
         self._header.relayout()
         self.candidate.listing.viewport().update()
         self.table.delegate.threshold = val
@@ -1548,34 +1571,34 @@ class RemakeView(QWidget):
         if isinstance(model, QSortFilterProxyModel):
             model.setFilterFixedString(text)
 
-    def set_score_wait(self, waiting):
-        self._score_wait = waiting
-        self.batch_btn.set_kind("stop" if waiting else "play")
-        self._action_hints()
-        self._header.relayout()
+    def show_estimate(self, count):
+        self._estimated = count
         self._refresh_stats_text()
-        self._sub_toolbar.relayout()
 
     def set_batch_count(self, count):
         self._batch_count = count
 
     def _refresh_stats_text(self) -> None:
         self._update_counts()
-        total, matched, _, _ = self._stats
-        scope = self._tr(f"已选配对 {self._selection_kept}", f"Selected pairs {self._selection_kept}")
-        if not self._selection_count:
-            scope = self._tr(f"未配对 {total - matched}", f"Unpaired {total - matched}")
-        if self._score_wait:
-            scope = self._tr("等待匹配度…", "Waiting for scores…")
-        elif self._task_state[0] in ("preflight", "export") and self._batch_count is not None:
+        total, matched, _, excluded = self._stats
+        prefix = self._tr("已配对", "Paired")
+        if self._estimated is not None:
+            matched = self._estimated
+            prefix = self._tr("预计配对", "Estimated")
+        unpaired = total - matched - excluded
+        scope = self._tr(f"未配对 {unpaired}", f"Unpaired {unpaired}")
+        if excluded:
+            scope += self._tr(f" · 已排除 {excluded}", f" · Excluded {excluded}")
+        if self._task_state[0] in ("preflight", "export") and self._batch_count is not None:
             n = self._batch_count
             if n < total:
                 scope = self._tr(f"部分重嵌 {n}/{total}", f"Partial remake {n}/{total}")
             else:
                 scope = self._tr(f"全部重嵌 {total}", f"Remake all {total}")
-        text = self._tr(f"已配对 {matched}/{total}", f"Paired {matched}/{total}") + " · " + scope
+        text = f"{prefix} {matched}/{total} · {scope}"
         self.stats_label.setText(text)
         self.stats_label.setToolTip(text)
+        self._header.relayout()
 
     def _refresh_bulk_badge(self) -> None:
         self._bulk_badge.hide()
@@ -1594,6 +1617,8 @@ class RemakeView(QWidget):
 
     def set_rows_state(self, total: int, matched: int, kept: int, rejected: int) -> None:
         self._stats = (int(total), int(matched), int(kept), int(rejected))
+        self._action_hints()
+        self._batch_actions.layout().invalidate()
         if self._task_state[0] != 'match':
             self._content_stack.setCurrentIndex(1 if self._stats[0] > 0 else 0)
         self._refresh_stats_text()
@@ -1722,13 +1747,10 @@ class RemakeView(QWidget):
     def set_threshold_silent(self, val: float) -> None:
         # Preserve existing settings that use the full domain range or four decimals.
         clamped = float(val)
-        self.threshold_stepper.blockSignals(True)
-        self.threshold_stepper.setRange(0., 1.)
-        self.threshold_stepper.setDecimals(4 if round(clamped, 2) != clamped else 2)
-        self.threshold_stepper.setValue(clamped)
-        self._sync_threshold_width()
+        from PyQt6.QtCore import QSignalBlocker
+        with QSignalBlocker(self.threshold_stepper):
+            self.threshold_stepper.setValue(clamped)
         self._header.relayout()
-        self.threshold_stepper.blockSignals(False)
         self.candidate.listing.viewport().update()
         self.table.delegate.threshold = clamped
         self.table.viewport().update()
@@ -1768,7 +1790,6 @@ class RemakeView(QWidget):
         self._early_title.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
         self._early_spinner.apply_palette(palette)
         self.stats_label.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
-        self.threshold_stepper.apply_palette(palette)
         self._style_threshold_stepper()
         self._bulk_badge.setStyleSheet(f"color: {palette.text_muted}; background: transparent;")
         self._refresh_tools()
@@ -1780,8 +1801,8 @@ class RemakeView(QWidget):
     def retranslate(self, tr: Translator) -> None:
         self._tr = tr
         self._page_title.setText(tr("重嵌", "Remake"))
-        self.match_btn.setText(tr("匹配", "Match"))
-        self.threshold_stepper._prefix.setText(tr("阈值", "Threshold"))
+        self.match_btn.setText(tr("自动匹配", "Auto Match"))
+        self.threshold_stepper.retranslate(tr)
         self._action_hints()
         self._empty_desc.setText(self._empty_hint())
         self.match_progress.retranslate(tr)

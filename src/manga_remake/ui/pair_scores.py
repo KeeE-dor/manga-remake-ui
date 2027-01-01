@@ -86,6 +86,13 @@ class PairScores:
         for row, pair in enumerate(pairs.rows):
             if pair.top is None:
                 continue
+            if self.use_known and pairs.matrix is not None:
+                score = pairs.matrix_score(row, pair.top)
+                if isfinite(score):
+                    self.scores[row] = score
+                else:
+                    self.failed.add(row)
+                continue
             key = (matcher, _key(pair))
             score = known_score(pair, pairs.auto.get(pair.raw.page_id, pair)) if self.use_known else None
             if score is None:

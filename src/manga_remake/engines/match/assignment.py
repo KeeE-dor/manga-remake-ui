@@ -59,7 +59,10 @@ def hungarian(sim, threshold, cancel_token=None, *, on_row=None):
             cancel_token.check_cancelled(PipelineStage.MATCH)
         if on_row:
             on_row(row - 1)
-        _augment(cost, row, u, v, owner)
+        # A row without an eligible edge can only take a dummy. Leaving it
+        # unmatched avoids searching all previous dummies at high thresholds.
+        if allowed[row - 1].any():
+            _augment(cost, row, u, v, owner)
     return {i-1: j for j, i in enumerate(owner[1:m+1]) if i and allowed[i-1,j]}
 
 
