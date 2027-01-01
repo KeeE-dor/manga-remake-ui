@@ -12,11 +12,10 @@ import json
 from pathlib import Path
 import runpy
 import struct
-import sys
 import time
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image
 
 
 def _parse_psd_layers(path: Path) -> int:

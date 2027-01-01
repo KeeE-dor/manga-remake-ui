@@ -32,6 +32,7 @@ class Saves:
         self.failed = {}
         self.last_path = None
         self.on_complete = None
+        self.generation = 0
 
     def submit(self, doc, target):
         doc.finish()
@@ -75,12 +76,16 @@ class Saves:
                 continue
             del self.pending[key]
             try:
-                self.last_path = future.result()
+                path = future.result()
             except Exception as exc:
                 self.failed[key] = item
                 log("error","save_failed",reason=type(exc).__name__,version=key[1])
                 notify(f"保存失败 · {exc} · 可重试")
                 continue
+            if getattr(item, "generation", self.generation) != self.generation:
+                log("info", "stale_save_completed", version=key[1])
+                continue
+            self.last_path = path
             if key[2] is not None:
                 self._resolve_revision(key)
             doc = item.owner()

@@ -61,7 +61,7 @@ def book(tmp_path):
 
     win.tasks.work.render = render
     yield win, calls
-    win.stash()
+    win.clear_preview()
     wait(lambda: not win.saves.pending)
     win.close()
     for pool in (win.model.pool, win.tasks.pool, win.files.pool, win.saves.pool):
@@ -177,13 +177,18 @@ def test_reject_stale_prefetch(book, change):
     calls.clear()
     win.step(1)
     idle(win)
-    assert calls == [job.pair.raw.page_id]
-    assert win.canvas.doc.top == win.pairs.rows[1].top
+    assert calls == []  # Browsing never starts inference.
+    if change == "config":
+        assert win.canvas.doc.top == win.pairs.rows[1].top
+    else:
+        assert win.canvas.doc is None
+        assert win.editor_queue_model.load_failed(win.pairs.rows[1])
 
 
 def test_superseded_preview_and_placeholder(book):
     win, calls = book
     first, second = win.pairs.rows[:2]
+    save_second(win)
     wait(lambda: win.model.thumbnail(first.raw) is not None)
     render = win.tasks.work.render
     entered, release = Event(), Event()
@@ -198,14 +203,13 @@ def test_superseded_preview_and_placeholder(book):
     try:
         win.preview()
         wait(entered.is_set)
-        assert not win.ed_loading_thumb.isHidden()
+        assert not win.ed_loading_spinner.isHidden()
         win.step(1)
-        win.show_loading_thumb(first.raw.page_id)
         assert win.identity == second.raw.page_id and win.canvas.doc is None
     finally:
         release.set()
     idle(win)
-    assert win.canvas.doc.raw == second.raw and win.ed_loading_thumb.isHidden()
+    assert win.canvas.doc.raw == second.raw and win.ed_loading_spinner.isHidden()
     assert not win.pages.get(first.raw.page_id)
 
 
@@ -220,7 +224,7 @@ def test_edit_survives_roundtrip_and_input_change_is_detected(book):
     idle(win)
     win.step(-1)
     idle(win)
-    assert win.canvas.doc is doc and doc.mask[256, 256] == 255 and len(calls) == 2
+    assert win.canvas.doc is doc and doc.mask[256, 256] == 255 and len(calls) == 1
     win.canvas.history()
     assert doc.mask[256, 256] == 0
     win.step(1)
@@ -346,18 +350,23 @@ def test_cached_navigation_avoids_repeat_digest_and_pipeline(book, monkeypatch):
 def test_superseded_read_cannot_replace_latest_page(book, monkeypatch):
     from manga_remake.ui import window
     win, _ = book
+    first, second, third = win.pairs.rows
+    work = win.tasks.work
+    work.runner.config = win.values()[0]
+    jobs = batch.preflight(work, [third], win.paths[2].text())
+    assert batch.execute(work, jobs)["ok"]
     win.preview()
     idle(win)
     entered, release = Event(), Event()
-    first, second, third = win.pairs.rows
+    original = window.browse_project
 
     def delayed(pair, *args):
         if pair == second:
             entered.set()
             assert release.wait(5)
-        return None
+        return original(pair, *args)
 
-    monkeypatch.setattr(window, "read_saved", delayed)
+    monkeypatch.setattr(window, "browse_project", delayed)
     try:
         win.step(1)
         wait(entered.is_set)
@@ -378,6 +387,7 @@ def test_mipmap_does_not_hide_brush_pixels_or_mutate_layers(book):
     layers = PageLayers(base, 255 - base, base[..., 0], None, base)
     doc = Document(layers, win.pairs.rows[0].raw)
     doc.display_levels = build_levels(layers, Event())
+    doc._result_levels_version = doc.version
     win.canvas.attach(doc)
     win.canvas.zoom = .1
     assert len(doc.display_levels["result"]) >= 2

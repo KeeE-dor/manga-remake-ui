@@ -191,12 +191,15 @@ def test_rail_icon_gestures(anim_window):
         _send_leave(item)
 
 
-def test_rail_toggle_reverse_and_pipeline(anim_window):
+def test_rail_toggle_reverse_and_settings(anim_window):
     win = anim_window
     rail = win.sidebar
-    assert [b.glyph for b in rail.nav_buttons] == ['copy', 'square-pen', 'settings']
+    assert [b.glyph for b in rail.nav_buttons] == ['layers', 'square-pen', 'settings']
     assert [b.glyph for b in rail.folder_cards] == ['folder-down', 'folder-up', 'folder-output']
-    assert rail.width() == 144
+    assert rail.width() == rail.COLLAPSED
+    rail.menu_btn.click()
+    rail._slide.setCurrentTime(rail._slide.duration())
+    assert rail.width() == rail.EXPANDED
     divider = rail._menu_divider
     assert divider.height() == 1 and divider.width() == rail.menu_btn.width()
     assert rail.menu_btn.geometry().bottom() < divider.y() < rail.nav_buttons[0].y()
@@ -226,13 +229,9 @@ def test_rail_toggle_reverse_and_pipeline(anim_window):
     for card in rail.folder_cards:
         QTest.mouseClick(card, Qt.MouseButton.LeftButton)
     assert picked == [0, 1, 2]
-    win.open_pipeline_diagnostics()
-    assert rail.nav_buttons[2].isChecked() and win.pipeline_panel.isVisible()
-    assert win.pipeline_panel.inspector_tabs.current_index() == 2
     win.configure(win.prefs.cfg, win.prefs.ui)
     QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-    win.open_pipeline()
-    assert win.pipeline_panel.isVisible()
+    assert win.controls.stack.count() == 6
 
 
 def test_sidebar_and_settings_tabs_rapid_reverse_20_times(anim_window):
@@ -537,7 +536,7 @@ def test_tooltip_delay_fade_sweep_switch_and_cancellation(anim_window):
     assert not win.anim_driver.frame_timer_active
 
     # Opening a dropdown cancels tooltip immediately
-    combo = win.controls.desktop["theme"]
+    combo = win.controls.desktop["language"]
     combo.showPopup()
     assert not win.tooltips.popup.isVisible()
     assert win.anim_driver.anim.tooltip_id is None
@@ -553,7 +552,7 @@ def test_tooltip_delay_fade_sweep_switch_and_cancellation(anim_window):
     assert win.anim_driver.anim.tooltip_id is None
 
 
-def test_reduce_motion_themes_zoom_resize_and_no_side_effects(anim_window, monkeypatch):
+def test_reduce_motion_themes_resize_and_no_side_effects(anim_window, monkeypatch):
     win = anim_window
     clock = FakeClock(500.0)
     _install_fake_clock(win, clock)
@@ -571,9 +570,7 @@ def test_reduce_motion_themes_zoom_resize_and_no_side_effects(anim_window, monke
     win.anim_driver.anim.sidebar_tab.snap(2.0)
     win.anim_driver.kick()
     QApplication.processEvents()
-    rm_toggle = win.controls.desktop["reduce_motion"]
-    assert not rm_toggle.isChecked()
-    rm_toggle.setChecked(True)
+    win.anim_driver.set_reduce_motion(True)
     assert win.anim_driver.anim.reduce_motion is True
 
     # Springs snap instantaneously with zero frame ticks
@@ -589,7 +586,7 @@ def test_reduce_motion_themes_zoom_resize_and_no_side_effects(anim_window, monke
     assert not win.anim_driver.frame_timer_active
 
     # Dropdown opens directly at full opacity with no mask
-    combo = win.controls.desktop["theme"]
+    combo = win.controls.desktop["language"]
     combo.showPopup()
     popup = combo.view().window()
     assert popup.windowOpacity() == pytest.approx(1.0)
@@ -610,20 +607,12 @@ def test_reduce_motion_themes_zoom_resize_and_no_side_effects(anim_window, monke
     assert not win.anim_driver.frame_timer_active
     _send_leave(title_a)
 
-    # Persistence check
-    win.save()
-    QTest.qWait(50)
-    while win.tasks.current:
-        QTest.qWait(10)
-    assert Preferences(win.prefs.path).ui["reduce_motion"] is True
-
-    # Check both reduce_motion states across dark/light, 100%-200% zoom, and narrow/wide resize
+    # Check both reduce_motion states across dark/light and narrow/wide resize
     for rm_state in (True, False):
-        rm_toggle.setChecked(rm_state)
+        win.anim_driver.set_reduce_motion(rm_state)
         for theme_mode in ("dark", "light"):
-            for zoom_pct in (100, 125, 150, 175, 200):
-                win.apply_theme(theme_mode, "blue", zoom_pct)
-                assert win.tooltips.popup._palette == win.palette
+            win.apply_theme(theme_mode, "blue")
+            assert win.tooltips.popup._palette == win.palette
         for w, h in ((690, 540), (1440, 900)):
             win.resize(w, h)
             win.sidebar.nav_buttons[2].click()

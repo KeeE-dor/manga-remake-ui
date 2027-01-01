@@ -61,16 +61,16 @@ def predict_prob_map(
     tile_size: int = 1024,
     tile_overlap: int = 192,
 ) -> np.ndarray:
-    """Run full-page CTD, optionally supplementing it with local text detections."""
+    """Use fixed tiling at every resolution.
+
+    Legacy tiling arguments remain accepted for saved configurations, but no
+    longer disable tiling or change its fixed 1024/192 geometry.
+    """
     if img_rgb.dtype != np.uint8 or img_rgb.ndim != 3 or img_rgb.shape[2] != 3 or not img_rgb.size:
         raise ValueError("CTD requires non-empty uint8 RGB")
-    if not small_text_enhancement:
-        return _predict(session, img_rgb)
     h, w = img_rgb.shape[:2]
     if max(h, w) > 1024:
         global_map = _predict(session, img_rgb)
         local_map = _tiled(session, img_rgb, tile_size=1024, tile_overlap=192)
         return np.maximum(global_map, local_map)
-    if tiled_inference:
-        return _tiled(session, img_rgb, tile_size=tile_size, tile_overlap=tile_overlap)
-    return _predict(session, img_rgb)
+    return _tiled(session, img_rgb, tile_size=1024, tile_overlap=192)

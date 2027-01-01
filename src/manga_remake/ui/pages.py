@@ -60,7 +60,7 @@ class ReadyPage:
     state: str
     devices: tuple
     proof: tuple = ()
-    diagnostics: tuple | None = None
+    outcome: object | None = None
     versions: tuple = ()
 
     def paths(self):
@@ -155,10 +155,7 @@ def _project_key(pair, cfg, models, layers):
     # Reuse the exact batch config/model and input signature. No output probes or writes.
     work = SimpleNamespace(models=resolve_models_dir(models), runner=SimpleNamespace(config=cfg))
     key = batch._key(pair, batch._signature(work, "render"))
-    if layers.edit_version:
-        stamp = sha256(layers.mask).hexdigest() + sha256(layers.top).hexdigest()
-        key = sha256((key + stamp).encode()).hexdigest()
-    return key
+    return batch.edited_key(key, layers) if layers is not None and layers.edit_version else key
 
 
 def _matches_source(project, pair):

@@ -17,10 +17,8 @@ import argparse
 import ctypes
 from dataclasses import replace
 import json
-import os
 from pathlib import Path
 import runpy
-import sys
 
 
 def _peak_rss_bytes() -> int:

@@ -73,7 +73,7 @@ GROUPS = {
         {
             "model_id": "生成方式",
             "mask_coverage": "覆盖范围",
-            "mask_expand": "扩张",
+            "mask_expand_px": "扩边像素",
             "small_text_enhancement": "小字增强检测",
             "tiled_inference": "小图也分块",
             "tile_size": "块边长",
@@ -111,23 +111,19 @@ OPTIONS = dict(
     exporter_id=schema.SUPPORTED_EXPORTER_IDS,
 )
 
-_SHORTCUT_DEFAULTS = (
-    ("preview", "预览或切换图层", "Preview / Toggle view", "Space", "打开预览，或在成图、底图和顶图之间切换。"),
-    ("export", "批量重嵌或保存", "Batch remake / Save", "Ctrl+S", "在重嵌页开始或暂停批量处理，在编辑器保存当前页。"),
-    ("match", "开始匹配", "Start matching", "Ctrl+M", "扫描底图和顶图文件夹并配对。"),
-)
-
 EDITOR_KEYS = (
     ("undo", "撤销", "Undo", "Ctrl+Z", "撤销上一笔。"),
     ("redo", "重做", "Redo", "Ctrl+Y", "恢复刚撤销的笔画。"),
     ("save_as", "工程另存为", "Save MRP as", "Ctrl+Shift+S", "另存为新的 MRP 文件。"),
+    ("swap_ink", "切换画笔黑白", "Swap brush white/black", "X", "在涂白（显示顶图）和涂黑（显示底图）之间一键切换。"),
     ("smaller", "缩小画笔", "Smaller brush", "[", ""),
     ("larger", "放大画笔", "Larger brush", "]", ""),
     ("overlay", "显示或隐藏蒙版", "Mask overlay", "\\", "红色区域表示蒙版范围。"),
     ("fit", "适应窗口", "Reset view", "0", "让整页居中显示。"),
 )
-_SHORTCUT_DEFAULTS += EDITOR_KEYS
+_SHORTCUT_DEFAULTS = EDITOR_KEYS
 _FIXED_SHORTCUTS = (
+    ("Space", "切换三图（仅编辑页）", "Cycle three images (editor only)"),
     ("← / → / ↑ / ↓", "上一页 / 下一页", "Previous / Next page"),
     ("Esc", "返回重嵌页", "Back to matching"),
 )
@@ -376,15 +372,22 @@ def control(key: str, value, palette: Palette | None = None, tr: Translator | No
         field = StepperControl(pal, float_mode=True)
         field.setMinimumHeight(38)
         field.setMinimumWidth(164)
-        field.setDecimals(4)
-        field.setRange(0.0, 10000.0)
-        field.setSingleStep(1.0)
+        if key == "align_review_mae_threshold":
+            field.setDecimals(1)
+            field.setRange(5.0, 80.0)
+            field.setSingleStep(1.0)
+        else:
+            field.setDecimals(4)
+            field.setRange(0.0, 10000.0)
+            field.setSingleStep(1.0)
         field.setValue(value)
         return field
     field = StepperControl(pal, float_mode=False)
     field.setMinimumHeight(38)
     field.setMinimumWidth(164)
     field.setRange({"tile_size": 64}.get(key, 0), 65536)
+    if key == "mask_expand_px":
+        field.setRange(-64, 64)
     field.setValue(value)
     return field
 
@@ -446,6 +449,7 @@ class Controls(QWidget):
     """4-tab settings workbench matching Rust v1.1.0 while preserving ConfigV2 bindings."""
 
     importRequested = pyqtSignal()
+    resetRequested = pyqtSignal()
     themePreviewRequested = pyqtSignal(str, str)
     openLogsRequested = pyqtSignal()
     clearCacheRequested = pyqtSignal()
@@ -513,6 +517,10 @@ class Controls(QWidget):
         size = self.fields["mask", "tile_size"]
         size.valueChanged.connect(self._limit_overlap)
         self._limit_overlap(size.value())
+        # Keep legacy configuration bindings, without exposing obsolete controls.
+        for key in ("small_text_enhancement", "tiled_inference", "tile_size", "tile_overlap"):
+            self.fields["mask", key].setParent(self)
+            self.fields["mask", key].hide()
         conflict_field = self.fields["output", "conflict_policy"]
         conflict_field.setParent(self)
         conflict_field.hide()
@@ -543,6 +551,12 @@ class Controls(QWidget):
         self.import_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.import_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.import_btn.clicked.connect(self.importRequested.emit)
+        self.reset_btn = QPushButton(tr("重置", "Reset"), frame)
+        self.reset_btn.setProperty("variant", "ghost")
+        self.reset_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reset_btn.setToolTip(tr("恢复默认设置，保留当前文件夹。", "Restore default settings, keeping current folders."))
+        self.reset_btn.clicked.connect(self.resetRequested.emit)
 
 
         bar.addWidget(self.tab_bar, 1)
@@ -551,6 +565,7 @@ class Controls(QWidget):
         actions.setSpacing(8)
         actions.addStretch()
         actions.addWidget(self.import_btn)
+        actions.addWidget(self.reset_btn)
         bar.addLayout(actions)
         return frame, bar
 
@@ -717,7 +732,11 @@ class Controls(QWidget):
             ],
             ui.get("color", "blue" if ui.get("theme") == "light" else "coral"),
         )
+        auto_save = ToggleSwitch(self._palette, self)
+        auto_save.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        auto_save.setChecked(bool(ui.get("auto_save", True)))
         self.desktop["theme"] = theme_box
+        self.desktop["auto_save"] = auto_save
         self.desktop["language"] = lang_box
         self.desktop["color"] = color_box
         theme_box.currentIndexChanged.connect(self._emit_theme_preview)
@@ -730,6 +749,17 @@ class Controls(QWidget):
                 (tr("主题", "Theme"), theme_box, ""),
                 (tr("界面语言", "Language"), lang_box, tr("重启后生效。", "Takes effect after restart.")),
                 (tr("高亮颜色", "Accent color"), color_box, tr("用于按钮和选中项。", "Used for buttons and selected items.")),
+            ],
+        )
+        self._add_group(
+            layout,
+            tr("编辑器", "Editor"),
+            [
+                (
+                    tr("切页自动保存", "Auto-save on page switch"),
+                    auto_save,
+                    tr("在编辑器切换页面时自动保存当前页修改，关闭后切页前会先询问。", "Automatically save edits when switching pages in the editor. Ask first when off."),
+                ),
             ],
         )
 
@@ -839,19 +869,7 @@ class Controls(QWidget):
             [
                 (tr("生成方式", "Mask model"), self.fields["mask", "model_id"], ""),
                 (tr("覆盖范围", "Bubble mask strategy"), self.fields["mask", "mask_coverage"], tr("覆盖整个气泡时，也会替换气泡内的背景。", "Text-only mask or full plain-bubble coverage.")),
-                (tr("蒙版扩边", "Mask expansion"), self.fields["mask", "mask_expand"], tr("原文边缘有残留时，可适当扩大蒙版。", "Dilate mask edges to cover anti-aliasing.")),
-            ],
-        )
-        self._add_group(
-            layout,
-            tr("文字检测", "Text detection"),
-            [
-                (tr("小字增强检测", "Small text detection"), self.fields["mask", "small_text_enhancement"],
-                 tr("分块查找小字和注音。关闭后只检测整页，速度更快。", "Scan tiles for small text and annotations. Turn off for a single full-page pass.")),
-                (tr("小图也分块", "Tile small pages"), self.fields["mask", "tiled_inference"],
-                 tr("以下参数仅用于长边不超过 1024 像素的图片。", "The settings below apply only to pages up to 1024 px on the longer side.")),
-                (tr("图块边长", "Tile size"), self.fields["mask", "tile_size"], tr("至少 64 像素。", "Square tile edge length (>= 64).")),
-                (tr("重叠宽度", "Tile overlap"), self.fields["mask", "tile_overlap"], tr("按像素计算，必须小于边长的一半。", "Overlap pixels (< tile_size / 2).")),
+                (tr("蒙版扩边（像素）", "Mask expansion (px)"), self.fields["mask", "mask_expand_px"], tr("在自动蒙版上调整：正数扩张，负数收缩，0 保持原样。收缩可能露出原文。", "Adjust automatic coverage: positive expands, negative shrinks, 0 preserves it. Shrinking may expose original text.")),
             ],
         )
         layout.addStretch(1)
@@ -878,30 +896,9 @@ class Controls(QWidget):
             ],
         )
 
-        initial_out = output_dir or self.cfg.output.output_root or tr("使用侧栏的输出文件夹", "Not set (uses sidebar output)")
-        out_row, self.output_dir_label = self._make_path_action_row(
-            initial_out,
-            tr("选择…", "Browse..."),
-            self.pickOutputRequested,
-        )
-        save_plan_btn = QPushButton(tr("保存为 JSON", "Save as JSON"), self)
-        save_plan_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        save_plan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        save_plan_btn.clicked.connect(self.savePlanRequested.emit)
-        open_mrp_btn = QPushButton(tr("打开工程", "Open project"), self)
-        open_mrp_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        open_mrp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        open_mrp_btn.clicked.connect(self.openMrpRequested.emit)
-
-        self._add_group(
-            layout,
-            tr("文件与工程", "Project Files"),
-            [
-                (tr("输出文件夹", "Default output folder"), out_row, ""),
-                (tr("配对结果", "Pairings"), save_plan_btn, ""),
-                (tr("MRP 工程", "MRP project"), open_mrp_btn, tr("在编辑器中查看已保存的工程。", "Open a saved .mrp project file.")),
-            ],
-        )
+        # Retain the sidebar synchronization target without a duplicate settings row.
+        self.output_dir_label = QLabel(output_dir, self)
+        self.output_dir_label.hide()
         layout.addStretch(1)
         return page
 
@@ -945,8 +942,7 @@ class Controls(QWidget):
             row.addWidget(reset_btn)
             editable_rows.append((tr(cn, en), wrap, tr(tip_cn, en)))
 
-        self._add_group(layout, tr("全局", "Global"), editable_rows[:3])
-        self._add_group(layout, tr("编辑器", "Editor"), editable_rows[3:])
+        self._add_group(layout, tr("编辑器", "Editor"), editable_rows)
 
         fixed_rows: list[tuple[str, QWidget, str]] = []
         for seq_text, cn, en in _FIXED_SHORTCUTS:
@@ -961,7 +957,7 @@ class Controls(QWidget):
 
     def _check_shortcuts(self):
         keys = [read(self.desktop[key]) for key, *_ in _SHORTCUT_DEFAULTS]
-        reserved = {"Left", "Right", "Up", "Down", "Esc"}
+        reserved = {"Left", "Right", "Up", "Down", "Esc", "Space"}
         invalid = not all(keys) or len(set(keys)) != len(keys) or bool(reserved.intersection(keys))
         self.show_error(self._tr("快捷键不能为空、重复或与固定快捷键冲突。", "Empty, duplicate or reserved shortcut.") if invalid else "")
         return not invalid
@@ -980,9 +976,6 @@ class Controls(QWidget):
         )
 
         self.output_dir_label.setToolTip(self.output_dir_label.text())
-
-    def set_logs_dir(self, path: str) -> None:
-        self.logs_path_label.setText(path or self._tr("默认日志目录", "Default logs directory"))
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette

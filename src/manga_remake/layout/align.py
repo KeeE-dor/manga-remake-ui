@@ -227,18 +227,6 @@ def _is_valid_homography_for_dims(H, tw, th, w, h):
     return float(inter_area) >= 0.45 * page_area
 
 
-def _is_valid_homography(H, w, h):
-    if not _is_valid_homography_for_dims(H, w, h, w, h):
-        return False
-    corners = np.float32([[[0, 0]], [[w, 0]], [[w, h]], [[0, h]]])
-    mapped = cv2.perspectiveTransform(corners, H).reshape(4, 2)
-    area_ratio = cv2.contourArea(mapped) / max(1.0, float(w * h))
-    if not (0.85 <= area_ratio <= 1.15):
-        return False
-    max_shift = float(np.max(np.hypot(mapped[:, 0] - corners[:, 0, 0], mapped[:, 1] - corners[:, 0, 1])))
-    return max_shift <= min(w, h) * 0.08
-
-
 def _refine_homography(H, inl_mask, p_top, p_base, tw, th, w, h, ransac_th):
     """在粗 RANSAC 单应性基础上做收紧内点重拟合，仅在几何合法时采纳精化结果。"""
     proj = cv2.perspectiveTransform(p_top.reshape(-1, 1, 2), H).reshape(-1, 2)

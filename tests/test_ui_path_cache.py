@@ -239,8 +239,7 @@ def test_window_file_dialogs_cache_across_restarts(tmp_path: Path, app: QApplica
     out_dir = tmp_path / "out"
     mrp_dir = tmp_path / "saved_mrps"
     json_dir = tmp_path / "saved_jsons"
-    preset_dir = tmp_path / "saved_presets"
-    for d in (out_dir, mrp_dir, json_dir, preset_dir):
+    for d in (out_dir, mrp_dir, json_dir):
         d.mkdir(parents=True)
 
     # Create a tiny valid MRP via a window doc or fake reopen target.
@@ -280,29 +279,7 @@ def test_window_file_dialogs_cache_across_restarts(tmp_path: Path, app: QApplica
         assert seen_import == [str(json_dir)]
         assert not cfg_path.exists()
 
-        # 3. _on_pipeline_preset_export & _on_pipeline_preset_import use & update last_file_dir
-        exported_preset = preset_dir / "pipeline_preset.json"
-        seen_preset_exp: list[str] = []
-        monkeypatch.setattr(
-            QFileDialog,
-            "getSaveFileName",
-            lambda _p, _c, target="", *_r: seen_preset_exp.append(target) or (str(exported_preset), ""),
-        )
-        win._on_pipeline_preset_export()
-        _wait_for(lambda: not win.tasks.current)
-        assert seen_preset_exp == [str(json_dir / "pipeline_preset.json")]
-
-        seen_preset_imp: list[str] = []
-        monkeypatch.setattr(
-            QFileDialog,
-            "getOpenFileName",
-            lambda _p, _c, start="", *_r: seen_preset_imp.append(start) or (str(exported_preset), ""),
-        )
-        win._on_pipeline_preset_import()
-        _wait_for(lambda: not win.tasks.current)
-        assert seen_preset_imp == [str(preset_dir)]
-
-        # 4. _save_as_checked uses mrp_start_dir and remembers last_mrp_dir
+        # 3. _save_as_checked uses mrp_start_dir and remembers last_mrp_dir
         win.paths[2].setText(str(out_dir))
         raw_img = tmp_path / "raw_001.png"
         Image.new("RGB", (32, 32), "white").save(raw_img)
@@ -355,7 +332,7 @@ def test_window_file_dialogs_cache_across_restarts(tmp_path: Path, app: QApplica
     reopened.show()
     try:
         assert reopened.path_cache.mrp_start_dir("") == str(alt_mrp_dir)
-        assert reopened.path_cache.file_start_dir("") == str(preset_dir)
+        assert reopened.path_cache.file_start_dir("") == str(json_dir)
     finally:
         _close_window(reopened, app)
 

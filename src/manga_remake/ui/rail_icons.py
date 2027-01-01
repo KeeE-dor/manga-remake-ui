@@ -1,7 +1,7 @@
 """Sidebar outline glyphs on a 24-unit grid, painted at the device scale."""
 import math
 
-from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtCore import QPointF, Qt
 from PyQt6.QtGui import QPainterPath, QPen, QPolygonF
 
 

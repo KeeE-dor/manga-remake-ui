@@ -491,6 +491,12 @@ def _run_p2_full(rs_root: Path, run_dir: Path, raw_dir: Path, top_dir: Path) -> 
     from tools.reference.p2_khl_diff import run_khl1_vs_direct_diff
     from tools.reference.synthetic_gen import build_synthetic_scenarios
 
+    raw_imgs = _scan_dir_images(raw_dir)
+    top_imgs = _scan_dir_images(top_dir)
+    if not raw_imgs or not top_imgs:
+        report = {"phase": "P2", "profile": "full", "exit_code": EXIT_ENV_MISSING, "reason": "fixtures_missing"}
+        _write_outputs(run_dir, report)
+        return EXIT_ENV_MISSING, report
     fast_code, report = _run_p2_fast(rs_root, run_dir)
     if fast_code != EXIT_PASS:
         return fast_code, report
@@ -513,8 +519,6 @@ def _run_p2_full(rs_root: Path, run_dir: Path, raw_dir: Path, top_dir: Path) -> 
         _write_outputs(run_dir, report)
         return EXIT_ENV_MISSING, report
 
-    raw_imgs = _scan_dir_images(raw_dir)
-    top_imgs = _scan_dir_images(top_dir)
     expected_fps = _load_baseline_pair_fingerprints(PROJECT_ROOT / "docs" / "migration" / "baseline.json")
     if not {"005", "006"} <= expected_fps.keys():
         report["khl1_diff_real_in_memory"] = {"available": False, "reason": "missing_baseline_fingerprints"}

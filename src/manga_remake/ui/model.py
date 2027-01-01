@@ -277,7 +277,7 @@ class PathCache:
         return str(Path(base_dir) / filename) if base_dir else filename
 
 
-_PREVIEW_TASKS = frozenset({"preview", "dry_run", "ab_compare"})
+_PREVIEW_TASKS = frozenset({"preview"})
 
 
 class Tasks:

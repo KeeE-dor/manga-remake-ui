@@ -101,10 +101,10 @@ def test_late_save(doc,tmp_path,monkeypatch):
         return real_write(self, token)
 
     monkeypatch.setattr(saves_mod.Save, "write", gated_write)
-    q = Saves(tmp_path/"recovery")
+    q = Saves()
     brush(doc)
-    q.submit(doc)
-    q.submit(doc)
+    q.submit(doc, tmp_path/"first.mrp")
+    q.submit(doc, tmp_path/"first.mrp")
     assert len(q.pending)==1
     assert started.wait(5)
     brush(doc,40)
@@ -112,7 +112,7 @@ def test_late_save(doc,tmp_path,monkeypatch):
     settle(q)
     assert doc.dirty and doc.saved==1 and doc.version==2
     assert open_project(q.last_path)[1].mask[40,40]==0
-    q.submit(doc)
+    q.submit(doc, tmp_path/"second.mrp")
     settle(q)
     assert not doc.dirty
     assert open_project(q.last_path)[1].mask[40,40]==255
@@ -122,13 +122,13 @@ def test_late_save(doc,tmp_path,monkeypatch):
 def test_failed_save_recovery(doc,tmp_path):
     dest = tmp_path/"occupied.mrp"
     dest.write_bytes(b"old")
-    q = Saves(tmp_path/"recovery")
+    q = Saves()
     brush(doc)
     q.submit(doc,dest)
     settle(q)
     assert q.failed and doc.dirty and dest.read_bytes()==b"old"
-    archived = next(iter(q.failed.values())).recovery
-    np.testing.assert_array_equal(open_project(archived)[1].mask,doc.mask)
+    archived = next(iter(q.failed.values())).layers.mask
+    np.testing.assert_array_equal(archived, doc.mask)
     brush(doc,60)
     q.submit(doc,tmp_path/"next.mrp")
     settle(q)
@@ -136,7 +136,8 @@ def test_failed_save_recovery(doc,tmp_path):
     dest.rename(tmp_path/"preserved")
     q.retry()
     settle(q)
-    assert doc.saved==2 and not q.failed and dest.read_bytes()==archived.read_bytes()
+    assert doc.saved==2 and not q.failed
+    np.testing.assert_array_equal(open_project(dest)[1].mask, archived)
     q.pool.shutdown()
 
 
@@ -218,7 +219,7 @@ def test_race_slow_preview_a_superseded_by_b_preserves_b_edits(tmp_path, qt_app,
         assert win.identity == page_b and win.canvas.doc.raw.page_id == page_b
         np.testing.assert_array_equal(win.canvas.doc.mask, snap)
     finally:
-        win.stash()
+        win.clear_preview()
         settle(win.saves)
         win.close()
         win.saves.pool.shutdown(wait=True)
@@ -237,7 +238,7 @@ def test_race_save_failure_does_not_block_batch_queue(doc, tmp_path):
     layers_b = PageLayers(base_b, 255 - base_b, np.full(base_b.shape[:2], 255, np.uint8), None, 255 - base_b)
     occupied = tmp_path / "a_occupied.mrp"
     occupied.write_bytes(b"original-a")
-    saves = Saves(tmp_path / "recovery")
+    saves = Saves()
     try:
         brush(doc)
         saves.submit(doc, occupied)
@@ -443,7 +444,7 @@ def test_thumbnail_cache_eviction_and_safe_clear(tmp_path, qt_app):
 
 
 def test_save_as_retires_failed_target_only_for_same_version(doc, tmp_path):
-    q = Saves(tmp_path/"autosaves")
+    q = Saves()
     blocked = tmp_path/"blocked.mrp"
     blocked.write_bytes(b"keep")
     try:
@@ -459,16 +460,16 @@ def test_save_as_retires_failed_target_only_for_same_version(doc, tmp_path):
         q.pool.shutdown()
 
 
-def test_redirect_preserves_failed_snapshot_if_recovery_folder_unwritable(doc, tmp_path):
+def test_redirect_preserves_failed_snapshot_if_target_folder_unwritable(doc, tmp_path):
     bad = tmp_path/"not-a-directory"
     bad.write_bytes(b"invalid")
-    q = Saves(bad)
+    q = Saves()
     try:
         brush(doc)
-        q.submit(doc)
+        q.submit(doc, bad/"edit.mrp")
         settle(q)
         key = next(iter(q.failed))
-        assert not q.failed[key].journaled
+        assert q.failed[key].target == bad/"edit.mrp"
         brush(doc, 60)
         q.redirect(key, tmp_path/"rescue.mrp")
         settle(q)
@@ -479,7 +480,7 @@ def test_redirect_preserves_failed_snapshot_if_recovery_folder_unwritable(doc, t
         q.pool.shutdown()
 
 
-def test_leave_with_durable_recovery_after_conflict(qt_app, doc, tmp_path, monkeypatch):
+def test_leave_with_save_as_after_conflict(qt_app, doc, tmp_path, monkeypatch):
     from PyQt6.QtWidgets import QMessageBox
     win = Window(tmp_path/"prefs.json", tmp_path)
     occupied = tmp_path/"existing.mrp"
@@ -488,10 +489,14 @@ def test_leave_with_durable_recovery_after_conflict(qt_app, doc, tmp_path, monke
     brush(doc)
     win.saves.submit(doc, occupied)
     settle(win.saves)
-    recovery = next(iter(win.saves.failed.values())).recovery
+    from PyQt6.QtWidgets import QFileDialog
+    recovery = tmp_path/"rescued.mrp"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(recovery), ""))
     monkeypatch.setattr(QMessageBox, "exec", lambda box: None)
     monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: next(
-        b for b in box.buttons() if box.buttonRole(b) == QMessageBox.ButtonRole.DestructiveRole))
+        b for b in box.buttons() if b.text() in ("另存为", "Save as")))
+    assert not win.close()
+    settle(win.saves)
     assert win.close()
     assert not win.saves.failed and not doc.dirty and occupied.read_bytes() == b"original"
     np.testing.assert_array_equal(open_project(recovery)[1].mask, doc.mask)
@@ -499,3 +504,48 @@ def test_leave_with_durable_recovery_after_conflict(qt_app, doc, tmp_path, monke
     win.model.pool.shutdown(wait=True)
     win.deleteLater()
     qt_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def test_undo_all_edits_clears_dirty_and_preserves_monotonic_version(doc):
+    assert not doc.dirty
+    brush(doc, 256)
+    v1 = doc.version
+    assert doc.dirty
+    brush(doc, 80)
+    v2 = doc.version
+    assert v2 > v1 and doc.dirty
+
+    # Undo one stroke: still dirty.
+    doc.change(redo=False)
+    assert doc.version > v2 and doc.dirty
+    # Undo back to initial state: clean again, version keeps increasing.
+    doc.change(redo=False)
+    v_clean = doc.version
+    assert v_clean > v2 and not doc.dirty
+
+    # Redo back to first stroke, confirm save, edit again, then undo back to saved state.
+    doc.change(redo=True)
+    assert doc.dirty
+    saved_ver = doc.version
+    doc.confirm(saved_ver)
+    assert not doc.dirty
+
+    brush(doc, 120)
+    assert doc.dirty
+    doc.change(redo=False)
+    assert not doc.dirty
+
+    # Undo past saved state -> dirty, then branch with a new edit -> stays dirty.
+    doc.change(redo=False)
+    assert doc.dirty
+    brush(doc, 160)
+    assert doc.dirty
+
+    # Async save of an older version followed by undo back to that exact saved state.
+    pending_ver = doc.version
+    brush(doc, 200)
+    assert doc.dirty
+    doc.confirm(pending_ver)
+    assert doc.dirty
+    doc.change(redo=False)
+    assert not doc.dirty

@@ -68,7 +68,6 @@ from manga_remake.domain.types import (
     CropRegion,
     MaskResult,
     PageBusinessStatus,
-    PageLayers,
     PageOutcome,
     PageRef,
     PairDecision,

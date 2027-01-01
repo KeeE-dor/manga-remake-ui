@@ -79,7 +79,8 @@ def test_preview_no_timer_no_rescan_and_correct_thread(ui, monkeypatch):
     monkeypatch.setattr("manga_remake.application.workflow.Workspace.render", lambda *args: result)
     ui.editor_queue_model.modelReset.connect(lambda: resets.append(True))
     for step in (1, 1, -1):
-        ui.step(step)
+        ui._select_source_row(ui.current() + step)
+        ui.preview()
         ui.timer.stop()
         wait_for(lambda: not ui.tasks.current)
         assert ui.canvas.doc.raw.page_id == ui.pairs.rows[ui.current()].raw.page_id
@@ -126,7 +127,7 @@ def test_index_current_legacy_and_session_updates(ui, tmp_path):
     ui.saved_pages.add(ui.pairs.rows[2].raw.page_id)
     wait_for(lambda: not ui.files.pending)
     assert [queue.index(i).data(table.ROLE_QUEUE_STATUS)[1] for i in range(4)] == [
-        "high", "high", "high", "neutral"]
+        "high", "high", "high", "pending"]
     queue.set_descending(True)
     assert queue.row_for_source(0) == 3 and queue.source_row(3) == 0
     ui.invalidate()
@@ -140,8 +141,8 @@ def test_save_and_thumbnails_wake_without_active_pipeline(ui, monkeypatch):
     doc = Document(PageLayers(base, 255-base, base[..., 0], None, base), ui.pairs.rows[0].raw)
     doc.paint((2, 3), (5, 6), 3, 255)
     doc.finish()
-    monkeypatch.setattr(Save, "write", lambda job, token: job.recovery)
-    ui.saves.submit(doc)
+    monkeypatch.setattr(Save, "write", lambda job, token: job.target)
+    ui.saves.submit(doc, ui.prefs.path.with_suffix(".mrp"))
     ui.model.thumbnail(doc.raw)
     wait_for(lambda: not ui.saves.pending and not ui.model.pending)
     assert not doc.dirty and ui.model.thumbnail(doc.raw) is not None
@@ -177,7 +178,7 @@ def test_rejected_queued_export_does_not_stall_next(ui, monkeypatch):
     cfg, _, paths = ui.values()
     seen = []
     monkeypatch.setattr("manga_remake.ui.window.preflight", lambda *a, **kw: [])
-    monkeypatch.setattr(ui, "confirm", seen.append)
+    monkeypatch.setattr(ui, "confirm", lambda planned, **kwargs: seen.append(planned))
     ui.queue.append(((), paths, None, {}, None))
     ui.queue.append(((), paths, cfg, {}, None))
     ui.start_next()

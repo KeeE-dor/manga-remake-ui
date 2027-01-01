@@ -201,14 +201,12 @@ class LayoutInferenceService:
         self._roma_loader = roma_loader
         self._detector: Any | None = None
         self._roma: Any | None = None
-        self._roma_device = "cpu"
         from ..layout.runtime import LayoutRuntimeState
 
         if self._requested_device == "cpu" and detector_factory is None and roma_loader is None:
             from .cpu_policy import configure_torch_cpu
             configure_torch_cpu()
         self._runtime_state = LayoutRuntimeState()
-        self._roma_device = self._runtime_state.roma_device
         self.detector_load_count = 0
         self.roma_load_count = 0
         self._actual_device = "cpu"
@@ -293,7 +291,6 @@ class LayoutInferenceService:
             resolved_dev = self._resolve_service_device(PipelineStage.ALIGN)
             self._roma = self._roma_loader(root)
             self._runtime_state.roma_device = resolved_dev
-            self._roma_device = self._runtime_state.roma_device
         else:
             from ..layout import runtime
 
@@ -313,7 +310,6 @@ class LayoutInferenceService:
                 if param is not None
                 else self._resolve_service_device(PipelineStage.ALIGN)
             )
-        self._roma_device = self._runtime_state.roma_device
         self.roma_load_count += 1
         return self._roma
 
@@ -321,7 +317,6 @@ class LayoutInferenceService:
         self._detector = None
         self._roma = None
         self._runtime_state.roma_device = "cpu"
-        self._roma_device = "cpu"
 
     def release_all(self) -> None:
         self.unload()
@@ -373,7 +368,6 @@ class LayoutInferenceService:
         confidence = pred["overlap_AB"].float().cpu().numpy().squeeze()
         del pred
         _validate_roma_outputs(warp, confidence)
-        self._roma_device = self._runtime_state.roma_device
         self._actual_device = str(dev)
         if cancel_token is not None:
             cancel_token.check_cancelled(PipelineStage.ALIGN)
@@ -401,7 +395,6 @@ class LayoutInferenceService:
         )
         if cancel_token is not None:
             cancel_token.check_cancelled(PipelineStage.ALIGN)
-        self._roma_device = self._runtime_state.roma_device
         aligned, in_bounds, tone_status, merged_prior = _post_align_top(
             enhance, base, aligned, in_bounds, metrics, opts, prior_copy, warped_top_prior, steps=steps
         )

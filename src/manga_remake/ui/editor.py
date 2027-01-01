@@ -1,6 +1,7 @@
 """Editing controls and dual/single canvas workbench."""
 from __future__ import annotations
 
+from concurrent.futures import wait
 from pathlib import Path
 from time import monotonic
 
@@ -316,10 +317,15 @@ class Editor:
         self.ed_dual_btn = self._icon_button("columns", tr("切换单双图", "Toggle split view"), 32)
         self.ed_dual_btn.setProperty("variant", "icon")
         self.ed_dual_btn.clicked.connect(self._toggle_dual_mode)
-        self.ed_clear_mask_btn = self._icon_button(
-            "eraser", tr("清除当前页蒙版（可撤销）", "Clear page mask (undoable)"), 32)
-        self.ed_clear_mask_btn.setProperty("variant", "icon")
+        self.ed_clear_mask_btn = QPushButton(tr("清除蒙版", "Clear mask"))
+        self.ed_clear_mask_btn.setFixedHeight(28)
+        self.ed_clear_mask_btn.setIconSize(QSize(14, 14))
+        self.ed_clear_mask_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ed_clear_mask_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.ed_clear_mask_btn.setProperty("variant", "compact")
+        self.ed_clear_mask_btn.setToolTip(tr("清除当前页所有蒙版（可 Ctrl+Z 撤销）", "Clear all mask on this page (Ctrl+Z to undo)"))
         self.ed_clear_mask_btn.setEnabled(False)
+        self._icon(self.ed_clear_mask_btn, "eraser")
         self.ed_clear_mask_btn.clicked.connect(lambda: self.canvas.clear_mask())
         self.ed_save_btn = self._icon_button("save", tr("保存", "Save"), 32)
         self.ed_save_btn.setProperty("variant", "icon")
@@ -533,9 +539,11 @@ class Editor:
 
     def _bind_ed_shortcuts(self) -> None:
         bindings = {
+            "Space": self.toggle_preview_layer,
             "undo": lambda: self.canvas.history(False),
             "redo": lambda: self.canvas.history(True),
             "save_as": self.save_as,
+            "swap_ink": self._toggle_brush_ink,
             "smaller": lambda: self._nudge_brush_radius(-4),
             "larger": lambda: self._nudge_brush_radius(4),
             "overlay": self._toggle_mask_overlay,
@@ -751,6 +759,7 @@ class Editor:
     def _queue_filter_menu(self):
         menu = self._make_menu(self.ed_filter_btn)
         for mode, cn, en in ((None, "全部页面", "All pages"), ("saved", "已保存", "Saved"),
+                             ("review", "需复核", "Needs review"),
                              ("pending", "待重嵌", "Pending"), ("dirty", "未保存", "Unsaved"),
                              ("failed", "失败", "Failed"), ("excluded", "已排除", "Excluded")):
             action = menu.addAction(self._tr(cn, en))
@@ -779,15 +788,28 @@ class Editor:
             return False
         return self._confirm_discard_edits()
 
+    def _auto_save_enabled(self) -> bool:
+        controls = getattr(self, "controls", None)
+        toggle = controls.desktop.get("auto_save") if controls is not None else None
+        return bool(toggle.isChecked()) if toggle is not None else False
+
     def _confirm_discard_edits(self):
         doc = self.canvas.doc
         if not doc or not doc.dirty:
             return True
+        if self._auto_save_enabled() and self._auto_save_on_page_switch(doc):
+            return True
         buttons = QMessageBox.StandardButton
-        return QMessageBox.question(
-            self, "MRP", self._tr("当前页有未保存的修改，确定放弃？", "Discard unsaved changes on this page?"),
-            buttons.Discard | buttons.Cancel, buttons.Cancel,
-        ) == buttons.Discard
+        answer = QMessageBox.question(
+            self,
+            "MRP",
+            self._tr("当前页有未保存的修改，切页前是否保存？", "Save changes on this page before switching?"),
+            buttons.Save | buttons.Discard | buttons.Cancel,
+            buttons.Save,
+        )
+        if answer == buttons.Save:
+            return self._auto_save_on_page_switch(doc)
+        return answer == buttons.Discard
 
     def _on_queue_clicked(self, index) -> None:
         src_row = index.data(ROLE_ROW_INDEX)
@@ -1160,10 +1182,14 @@ class Editor:
             return False
         if not self._confirm_discard_edits():
             return False
+        if self.saves.pending:
+            wait([future for future, _, _ in self.saves.pending.values()])
+            self.saves.poll(self.say)
+        if self.saves.failed or self.saves.pending:
+            return False
         if self.tasks.current or self.queue:
             if QMessageBox.question(self, "Manga Remake", "取消剩余任务并退出？ / Cancel remaining tasks?") != QMessageBox.StandardButton.Yes:
                 return False
             self.queue.clear()
             self.tasks.cancel()
-        self.saves.pool.shutdown(wait=False)
         return True

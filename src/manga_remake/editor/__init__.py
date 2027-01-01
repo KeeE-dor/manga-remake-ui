@@ -38,6 +38,12 @@ class Document:
         self.mask = self.auto.copy()
         self.composite = layers.flattened.copy()
         self.version = self.saved = layers.edit_version
+        self._state_id = 0
+        self._saved_state_id = 0
+        self._next_state_id = 1
+        self._undo_states: list[int] = []
+        self._redo_states: list[int] = []
+        self._version_states: dict[int, int] = {self.version: self._state_id}
         self.undo, self.redo = [], []
         self.budget = budget
         self.before = {}
@@ -46,7 +52,7 @@ class Document:
 
     @property
     def dirty(self):
-        return self.version != self.saved or bool(self.before)
+        return self._state_id != self._saved_state_id or bool(self.before)
 
     def region(self, x, y):
         return np.s_[y:y+TILE,x:x+TILE]
@@ -144,26 +150,36 @@ class Document:
             return
         self.version += 1
         self.redo.clear()
+        self._redo_states.clear()
         self.undo.append(self.before)
+        self._undo_states.append(self._state_id)
+        self._state_id = self._next_state_id
+        self._next_state_id += 1
+        self._version_states[self.version] = self._state_id
         self.before = {}
         self.history_bytes = sum(t.nbytes for step in self.undo for t in step.values())
         # A whole-page clear must remain reversible even on oversized pages.
         while self.history_bytes > self.budget and (not keep_latest or len(self.undo) > 1):
             self.history_bytes -= sum(t.nbytes for t in self.undo.pop(0).values())
+            self._undo_states.pop(0)
 
     def change(self, redo=False):
         self.finish()
-        src,dst = (self.redo,self.undo) if redo else (self.undo,self.redo)
+        src, dst = (self.redo, self.undo) if redo else (self.undo, self.redo)
+        src_states, dst_states = (self._redo_states, self._undo_states) if redo else (self._undo_states, self._redo_states)
         if not src:
             return
         step = src.pop()
-        for pos,old in step.items():
+        for pos, old in step.items():
             roi = self.region(*pos)
             step[pos] = self.mask[roi].copy()
             self.mask[roi] = old
             self.blend(roi)
         dst.append(step)
+        dst_states.append(self._state_id)
+        self._state_id = src_states.pop()
         self.version += 1
+        self._version_states[self.version] = self._state_id
         return tuple(step)
 
     def freeze(self):
@@ -171,4 +187,9 @@ class Document:
         return replace(self.layers,mask=self.mask,flattened=self.composite,edit_version=self.version)
 
     def confirm(self,version):
-        self.saved = max(self.saved,version)
+        if version >= self.saved:
+            self.saved = version
+            if version in self._version_states:
+                self._saved_state_id = self._version_states[version]
+            elif version == self.version:
+                self._saved_state_id = self._state_id

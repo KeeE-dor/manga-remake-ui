@@ -105,19 +105,39 @@ def _local(image, prior, mode, failure=None):
     return Prepared(image, valid, prior, [], dict(mode=mode, flags=0, in_bounds_pct=100.), "cpu", failure)
 
 
-def _report(coarse, prepared, config, elapsed, coarse_ms, page):
-    m = coarse.metrics
-    review = m["mae_after"] > m["review_threshold"]
-    poor = m["mae_after"] > 32
+def _valid_mae(base: np.ndarray, image: np.ndarray, valid: np.ndarray | None) -> float:
+    bg = base[..., 1].reshape(-1)
+    tg = image[..., 1].reshape(-1)
+    if valid is not None:
+        mask = np.asarray(valid, dtype=bool).reshape(-1)
+        if mask.shape == bg.shape and np.any(mask):
+            bg = bg[mask]
+            tg = tg[mask]
+    bg = bg[::13].astype(np.int16)
+    tg = tg[::13].astype(np.int16)
+    return float(np.float32(np.abs(bg - tg).mean())) if bg.size else 0.0
+
+
+def _report(base, coarse, prepared, config, elapsed, coarse_ms, page):
+    m = dict(coarse.metrics)
+    if "mae_after" in m and not m.get("deferred"):
+        m["coarse_mae_after"] = m["mae_after"]
+    mae_after = _valid_mae(base, prepared.image, prepared.valid)
+    threshold = float(config.align.align_review_mae_threshold)
+    m["mae_after"] = mae_after
+    m["review_threshold"] = threshold
+    review = mae_after > threshold
+    poor = review and mae_after > threshold * 1.35
     reason = prepared.failure or coarse.reason
     warnings = [WARN_ALIGN_FALLBACK] if reason else []
-    if review or poor or reason:
+    if review or reason:
         warnings.append(WARN_ALIGN_NEEDS_REVIEW)
     grade = "poor" if poor else "warning" if warnings else "good"
     valid_px = int(np.count_nonzero(prepared.valid))
     total_px = int(prepared.valid.size)
     detail = dict(
         coarse=m, coarse_ms=coarse_ms, coarse_reason=coarse.reason,
+        mae_after=mae_after, review_threshold=threshold,
         grade=grade, refinement=prepared.details,
         raw_objs=int(sum(map(len, prepared.raw or ()))),
         prior_used=prepared.prior is not None,
@@ -309,7 +329,7 @@ class AlignmentEngine:
         coarse, coarse_ms, prepared = self._execute_align(base, top, start, ctx, steps)
         ctx.cancel_token.check_cancelled(STAGE)
         elapsed = round((time.monotonic()-start)*1000)
-        report = _report(coarse, prepared, ctx.config, elapsed, coarse_ms, inputs.get("page_id"))
+        report = _report(base, coarse, prepared, ctx.config, elapsed, coarse_ms, inputs.get("page_id"))
         report.details["operations"] = steps.records
         route = prepared.details["mode"]
         metrics = {k: v for k, v in prepared.details.items() if isinstance(v, (int, float))}
@@ -318,6 +338,7 @@ class AlignmentEngine:
         if not prepared.failure and not report.fallback_reason:
             steps.commit()
         emit_inference_log("info", "alignment_complete", coarse=coarse.route, route=route,
-                           elapsed_ms=elapsed, warning_codes=report.warning_codes)
+                           elapsed_ms=elapsed, mae_after=round(report.details["mae_after"], 2),
+                           warning_codes=report.warning_codes)
         return dict(align_result=result, raw_layout=prepared.raw, ctd_backup=prepared.backup, report=report,
                     cacheable=prepared.failure is None)

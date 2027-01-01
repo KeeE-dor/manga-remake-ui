@@ -6,7 +6,7 @@ import math
 from time import monotonic
 from typing import Callable
 
-from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QEvent, QObject, QRect, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QGuiApplication, QRegion
 from PyQt6.QtWidgets import QApplication, QFrame, QLabel, QVBoxLayout, QWidget
 
@@ -133,10 +133,6 @@ class UiAnimations:
             return
         self.tooltip_id = tooltip_id
         self.tooltip_hover_started_at = self._clock()
-
-    def stop_tooltip_hover(self, tooltip_id: str) -> None:
-        if self.tooltip_id == tooltip_id:
-            self.clear_tooltip()
 
     def clear_tooltip(self) -> None:
         self.tooltip_id = None

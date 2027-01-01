@@ -199,15 +199,15 @@ def test_reopen_mrp_and_explicit_remake_guard_during_batch(book3: Window, tmp_pa
         _wait(lambda: not win.tasks.current)
 
 
-def test_batch_finish_preserves_dirty_editor_doc_and_preset_switch_open(book3: Window):
+def test_batch_finish_preserves_dirty_editor_doc_and_config_switch_open(book3: Window):
     win = book3
     (p0, _p1, _p2), release = _start_gated_batch(win)
     try:
-        # Switch preset during batch so active config differs from batch_cfg.
-        bubble_entry = win.preset_store.load_preset("builtin:bubble")
-        win._on_pipeline_preset_selected(bubble_entry)
+        # Change mask coverage during batch so active config differs from batch_cfg.
+        cov = win.controls.fields["mask", "mask_coverage"]
+        cov.setCurrentIndex(1 if cov.currentIndex() == 0 else 0)
 
-        # Page 0 still opens cleanly despite preset switch.
+        # Page 0 still opens cleanly despite config change.
         win._select_source_row(0)
         win.preview(browse=True)
         _wait(lambda: win.canvas.doc is not None and not win.files.pending)
@@ -278,3 +278,117 @@ def test_browse_previous_project_during_overwrite(book3, tmp_path, stop):
         win.preview(browse=True)
         _wait(lambda: not win.tasks.current and not win.files.pending)
         assert win.canvas.doc is None and win.editor_queue_model.load_failed(pair)
+
+
+def _edited_page(win):
+    from manga_remake.editor import Document
+    pair = win.pairs.rows[0]
+    doc = Document(_fake_outcome(pair).layers, pair.raw, pair.top)
+    win.canvas.attach(doc)
+    doc.paint((15, 20), (30, 20), 5, 255)
+    doc.finish()
+    assert doc.dirty
+    return pair, doc
+
+
+def test_close_write_error_keeps_window_and_retry(book3, monkeypatch):
+    win = book3
+    pair, doc = _edited_page(win)
+    original = batch.atomic
+
+    def full_disk(path, *args, **kwargs):
+        if path.suffix == ".mrp":
+            raise OSError("disk full")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(batch, "atomic", full_disk)
+    try:
+        assert not win.close()
+        assert win.isVisible() and doc.dirty and len(win.saves.failed) == 1
+        monkeypatch.setattr(batch, "atomic", original)
+        win.saves.retry()
+        _wait(lambda: not win.saves.pending)
+        assert not doc.dirty and not win.saves.failed
+        saved = project_path(Path(win.paths[2].text()), pair.raw)
+        assert open_project(saved)[1].mask[20, 20] == 255
+        assert win.close()
+    finally:
+        win.saves.failed.clear()
+
+
+def test_output_change_during_save_isolates_revision(book3, tmp_path, monkeypatch):
+    from manga_remake.ui.window import _ReplaceSave
+    win = book3
+    pair, doc = _edited_page(win)
+    pid = pair.raw.page_id
+    old, new = tmp_path / "out", tmp_path / "new"
+    entered, release = Event(), Event()
+    original = _ReplaceSave.write
+
+    def delayed(item, token):
+        entered.set()
+        assert release.wait(5)
+        return original(item, token)
+
+    monkeypatch.setattr(_ReplaceSave, "write", delayed)
+    try:
+        assert win._auto_save_on_page_switch(doc) and entered.wait(3)
+        win.paths[2].setText(str(new))
+        assert win._pending_save_page(pair, None) is None
+    finally:
+        release.set()
+    _wait(lambda: not win.saves.pending)
+    assert doc.dirty and pid not in win.saved_pages and pid not in win._batch_project_paths
+    first = project_path(old, pair.raw)
+    before = first.read_bytes()
+    win._batch_project_paths[pid] = first  # A stale hint must also be rejected independently.
+    doc.paint((15, 40), (30, 40), 5, 255)
+    doc.finish()
+    assert win._auto_save_on_page_switch(doc)
+    _wait(lambda: not win.saves.pending)
+    assert not win.saves.failed and not doc.dirty
+    assert first.read_bytes() == before
+    assert open_project(project_path(new, pair.raw))[1].mask[40, 20] == 255
+    assert (new / "remake/remake_output/000.png").is_file()
+
+
+@pytest.mark.parametrize("previous_edit", [False, True])
+def test_autosave_reopens_and_preflights_without_conflict(book3, tmp_path, previous_edit):
+    from manga_remake.storage.files import digest, read_json
+    from manga_remake.ui.pages import browse_project, read_saved
+    win, root = book3, tmp_path / "out"
+    pair = win.pairs.rows[0]
+    work = win.tasks.work
+    cfg = work.runner.config = win.values()[0]
+    work.render = lambda page, token: _fake_outcome(page)
+    edits = {}
+    if previous_edit:
+        from manga_remake.editor import Document
+        doc = Document(_fake_outcome(pair).layers, pair.raw, pair.top)
+        doc.paint((10, 60), (20, 60), 4, 255)
+        edits[pair.raw.page_id] = doc.freeze()
+    job, = batch.preflight(work, [pair], root, edits=edits)
+    assert batch.execute(work, [job])["ok"]
+    args = pair, "test", cfg, root, win.tasks.models, lambda: False
+    page, status = browse_project(*args)
+    assert status == "mrp"
+    win.canvas.attach(page.doc)
+    for y in (20, 40):
+        page.doc.paint((15, y), (30, y), 5, 255)
+        page.doc.finish()
+        assert win._auto_save_on_page_switch(page.doc)
+        _wait(lambda: not win.saves.pending)
+        assert not win.saves.failed and not page.doc.dirty
+        record = read_json(job.paths["receipt"])
+        assert record["complete"]
+        for name in ("image", "project"):
+            assert record["files"][name] == digest(job.paths[name])
+        assert browse_project(*args)[1] == "mrp"
+        assert read_saved(*args).doc.mask[y, 20] == 255
+        assert batch.preflight(work, [pair], root)[0].status == "reused"
+        edits = {pair.raw.page_id: page.doc.freeze()}
+        assert batch.preflight(work, [pair], root, edits=edits)[0].status == "reused"
+    with job.paths["project"].open("ab") as stream:
+        stream.write(b"changed")
+    assert browse_project(*args)[1] == "rejected"
+    assert batch.preflight(work, [pair], root)[0].status == "conflict"

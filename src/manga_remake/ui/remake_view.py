@@ -7,7 +7,6 @@ from PyQt6.QtCore import (
     QItemSelectionModel,
     QEvent,
     QPoint,
-    QRect,
     QSize,
     QSortFilterProxyModel,
     Qt,
@@ -1260,7 +1259,6 @@ class RemakeView(QWidget):
 
     def _show_threshold_slider(self):
         from time import monotonic
-        from PyQt6.QtCore import QPoint
         from PyQt6.QtWidgets import QSlider
         if monotonic() - getattr(self, "_threshold_popup_closed_at", 0.0) < 0.22:
             return
@@ -1619,7 +1617,7 @@ class RemakeView(QWidget):
 
     def _show_thumb_slider(self):
         from time import monotonic
-        from PyQt6.QtCore import QPoint, QTimer
+        from PyQt6.QtCore import QTimer
         from PyQt6.QtWidgets import QSlider
         btn = self.thumb_size_btn
         if monotonic() - getattr(self, "_size_popup_closed_at", 0.0) < 0.22:

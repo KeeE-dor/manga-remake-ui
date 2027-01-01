@@ -101,16 +101,6 @@ class EngineError(Exception):
             source_chain=self.source_chain,
         )
 
-    def with_source(self, source: str) -> EngineError:
-        """Return a copy with an appended causal description."""
-        return EngineError(
-            stage=self.stage,
-            code=self.code,
-            message=self.message,
-            page_id=self.page_id,
-            source_chain=(*self.source_chain, source),
-        )
-
     def is_fatal_batch_error(self) -> bool:
         """Return True for errors that must abort the entire batch."""
         return self.code in FATAL_BATCH_CODES

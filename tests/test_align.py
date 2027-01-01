@@ -1024,3 +1024,66 @@ def test_lazy_coarse_materializes_on_refine_and_detect_top_fallback(monkeypatch)
     expected_coarse = real_coarse(data["base_rgb"], data["top_rgb"], mgr, _ctx(roma_refine=True)).image
     np.testing.assert_array_equal(det_out["detection_failure"][0], expected_coarse)
     np.testing.assert_array_equal(det_out["detection_failure"][1], np.maximum(align_out["ctd_backup"][1], 88))
+
+
+def test_align_mae_uses_final_valid_region_even_when_coarse_deferred(monkeypatch):
+    from manga_remake.domain.errors import WARN_ALIGN_NEEDS_REVIEW
+
+    base = np.full((64, 64, 3), 100, np.uint8)
+    top = base.copy()
+    aligned = np.full((64, 64, 3), 130, np.uint8)
+    valid = np.ones((64, 64), bool)
+    # Invalid border with extreme difference should be excluded from MAE.
+    valid[:16, :] = False
+    aligned[:16, :] = 0
+
+    class ValidAwareLayout(Layout):
+        def prepare_alignment(self, base_rgb, top_rgb, raw, opts, prior, native_prior, roma, token):
+            return aligned.copy(), valid.copy(), {"mode": "roma"}, 5, "off", prior
+
+    monkeypatch.setattr(engine, "_ctd", lambda m, rgb, c, t: np.zeros(rgb.shape[:2], np.uint8))
+    cfg_tight = _ctx(roma_refine=True, koharu_layout=True)
+    cfg_tight.config = replace(
+        cfg_tight.config,
+        align=replace(cfg_tight.config.align, align_review_mae_threshold=28.0),
+    )
+    out = AlignmentEngine(None, ValidAwareLayout()).run(dict(base_rgb=base, top_rgb=top), cfg_tight)
+    report = out["report"]
+    assert report.details["coarse"]["deferred"] is True
+    assert abs(report.details["mae_after"] - 30.0) < 0.01
+    assert abs(report.details["coarse"]["mae_after"] - 30.0) < 0.01
+    assert report.details["grade"] == "warning"
+    assert WARN_ALIGN_NEEDS_REVIEW in report.warning_codes
+
+
+def test_align_mae_threshold_has_no_hard_32_cap(monkeypatch):
+    from manga_remake.domain.errors import WARN_ALIGN_NEEDS_REVIEW
+
+    base = np.full((64, 64, 3), 100, np.uint8)
+    aligned = np.full((64, 64, 3), 136, np.uint8)
+    valid = np.ones((64, 64), bool)
+
+    class FixedDiffLayout(Layout):
+        def prepare_alignment(self, base_rgb, top_rgb, raw, opts, prior, native_prior, roma, token):
+            return aligned.copy(), valid.copy(), {"mode": "roma"}, 4, "off", prior
+
+    monkeypatch.setattr(engine, "_ctd", lambda m, rgb, c, t: np.zeros(rgb.shape[:2], np.uint8))
+
+    ctx_relaxed = _ctx(roma_refine=True, koharu_layout=True)
+    ctx_relaxed.config = replace(
+        ctx_relaxed.config,
+        align=replace(ctx_relaxed.config.align, align_review_mae_threshold=40.0),
+    )
+    out_ok = AlignmentEngine(None, FixedDiffLayout()).run(dict(base_rgb=base, top_rgb=base), ctx_relaxed)
+    assert abs(out_ok["report"].details["mae_after"] - 36.0) < 0.01
+    assert out_ok["report"].details["grade"] == "good"
+    assert WARN_ALIGN_NEEDS_REVIEW not in out_ok["report"].warning_codes
+
+    ctx_strict = _ctx(roma_refine=True, koharu_layout=True)
+    ctx_strict.config = replace(
+        ctx_strict.config,
+        align=replace(ctx_strict.config.align, align_review_mae_threshold=20.0),
+    )
+    out_poor = AlignmentEngine(None, FixedDiffLayout()).run(dict(base_rgb=base, top_rgb=base), ctx_strict)
+    assert out_poor["report"].details["grade"] == "poor"
+    assert WARN_ALIGN_NEEDS_REVIEW in out_poor["report"].warning_codes

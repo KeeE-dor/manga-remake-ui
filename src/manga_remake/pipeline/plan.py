@@ -43,7 +43,7 @@ _PARAM_ALLOWLIST: dict[str, frozenset[str]] = {
         "roma_refine", "koharu_layout", "local_alignment",
     }),
     "mask.coverage": frozenset({
-        "model_id", "mask_expand", "manual_mode",
+        "model_id", "mask_expand", "mask_expand_px", "manual_mode",
         "small_text_enhancement", "tiled_inference", "tile_size", "tile_overlap",
     }),
     "match.pages": frozenset({"similar_threshold", "use_hungarian_matching"}),
@@ -373,6 +373,8 @@ def _apply_mask_params(cfg: ConfigV2, params: dict[str, Any]) -> ConfigV2:
         mk = replace(mk, model_id=v)
     if "mask_expand" in params:
         mk = replace(mk, mask_expand=_parse_preset_wire(params["mask_expand"], MaskExpandLevel, "mask_expand"))
+    if "mask_expand_px" in params:
+        mk = replace(mk, mask_expand_px=_require_int(params["mask_expand_px"], "mask_expand_px"))
     if "manual_mode" in params:
         mk = replace(mk, manual_mode=_require_bool(params["manual_mode"], "manual_mode"))
     if "small_text_enhancement" in params:
@@ -442,7 +444,7 @@ def apply_preset(cfg: ConfigV2, preset: dict[str, Any]) -> ConfigV2:
         raise ValueError("Invalid preset snapshot flag")
     # Recognise complete v1 snapshots written before the explicit flag existed.
     legacy_full = all(any(isinstance(r, dict) and r.get("slot") == slot
-                          and isinstance(r.get("params"), dict) and keys <= r["params"].keys()
+                          and isinstance(r.get("params"), dict) and (keys - {"mask_expand_px"}) <= r["params"].keys()
                           for r in rows) for slot, keys in _PARAM_ALLOWLIST.items())
     if preset.get("snapshot", legacy_full):
         cfg = replace(cfg, operations=(), stage_order=())
@@ -553,6 +555,7 @@ def _slot_param_dicts(cfg: ConfigV2) -> dict[str, dict[str, Any]]:
         "mask.coverage": dict(
             model_id=cfg.mask.model_id,
             mask_expand=_WIRE_TO_NAME[MaskExpandLevel][cfg.mask.mask_expand],
+            mask_expand_px=cfg.mask.mask_expand_px,
             manual_mode=cfg.mask.manual_mode,
             small_text_enhancement=cfg.mask.small_text_enhancement,
             tiled_inference=cfg.mask.tiled_inference,

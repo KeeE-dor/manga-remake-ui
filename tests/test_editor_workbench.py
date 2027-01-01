@@ -31,6 +31,11 @@ def test_filter_sort_jump_by_original_page(book):
     idle(win)
     pages = win.pairs.pages
     queue = win.editor_queue_model
+    from manga_remake.application import batch
+    work = win.tasks.work
+    work.runner.config = win.values()[0]
+    jobs = batch.preflight(work, win.pairs.rows, win.paths[2].text())
+    assert batch.execute(work, jobs)["ok"]
     for i in (0, 1):
         queue.mark_saved(pages[i].page_id)
     queue.set_filter("saved")
@@ -39,10 +44,8 @@ def test_filter_sort_jump_by_original_page(book):
     win.step(-1)
     idle(win)
     assert win.canvas.doc.raw == pages[1]
-    win.ed_jump.setFocus()
-    win.ed_jump.selectAll()
-    QTest.keyClicks(win.ed_jump, "3")
-    QTest.keyClick(win.ed_jump, Qt.Key.Key_Return)
+    queue.set_filter(None)
+    win._on_queue_clicked(queue.index(queue.row_for_source(2), 0))
     idle(win)
     assert win.canvas.doc.raw == pages[2]
     assert queue.filter_mode is None
@@ -54,22 +57,19 @@ def test_filter_sort_jump_by_original_page(book):
     assert win.canvas.doc.raw == pages[2]
 
 
-def test_focus_restores_editor_and_queue(book):
+def test_tab_switch_restores_editor_and_queue(book):
     win, _ = book
     win.preview()
     idle(win)
     win._toggle_queue()
     wait(lambda: win.ed_queue_pane.width() == 78)
-    assert win.ed_jump.isHidden()
-    win._toggle_focus()
-    assert win.sidebar.isHidden() and win.ed_toolbar.isHidden()
+    assert not win.ed_filter_btn.isVisible()
     win.stack.setCurrentIndex(0)
-    assert not win._ed_focus and not win.sidebar.isHidden()
     win.stack.setCurrentIndex(1)
     assert not win.ed_toolbar.isHidden() and not win.ed_queue_pane.isHidden()
     win._toggle_queue()
     wait(lambda: win.ed_queue_pane.width() >= 168)
-    assert win.ed_jump.isVisible()
+    assert win.ed_filter_btn.isVisible()
     win.ed_splitter.setSizes([270, 500])
     first, second = win.ed_splitter.sizes()
     assert 0 < first < second
@@ -77,7 +77,8 @@ def test_focus_restores_editor_and_queue(book):
     wait(lambda: win.ed_ref_pane.isHidden())
     win._toggle_dual_mode()
     wait(lambda: abs(win.ed_splitter.sizes()[0] - first) <= 2)
-    assert abs(win.ref_canvas.width() - win.ed_splitter.sizes()[0]) <= 2
+    controls_width = win.ed_ref_toggle_btn.width() + win.ed_ref_pane.layout().spacing()
+    assert abs(win.ref_canvas.width() + controls_width - win.ed_splitter.sizes()[0]) <= 2
 
 
 def test_saved_layers_preserve_color_alpha_and_source_checks(tmp_path):

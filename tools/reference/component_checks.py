@@ -3,8 +3,6 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-import numpy as np
-
 from manga_remake.application.workflow import Pair, Workspace
 from manga_remake.domain import ConfigV2, PageRef, PairDecision
 from manga_remake.inference.layout_service import LayoutInferenceService

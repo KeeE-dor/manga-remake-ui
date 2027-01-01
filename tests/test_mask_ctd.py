@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_remake.inference.ctd import predict_prob_map
+from manga_remake.inference.ctd import predict_prob_map, _tiled
 
 
 class Session:
@@ -38,18 +38,18 @@ def test_restore_probability_crop_then_bilinear():
 
 
 @pytest.mark.parametrize("width", [112, 1856])
-def test_disable_small_text_keeps_only_whole_page_even_with_tiling(width):
-    session = Session([.5])
+def test_legacy_disable_does_not_disable_fixed_tiling(width):
+    session = Session([.5, .5, .5])
     image = np.zeros((64, width, 3), np.uint8)
     actual = predict_prob_map(session, image, small_text_enhancement=False,
                               tiled_inference=True, tile_size=64, tile_overlap=16)
-    assert session.calls == 1
+    assert session.calls == (1 if width <= 1024 else 3)
     assert actual.shape == image.shape[:2] and (actual == 128).all()
 
 
 def test_overlap_ramp_at_128_and_last_tile():
     session = Session([0, 1])
-    actual = predict_prob_map(session, np.zeros((64, 112, 3), np.uint8), tile_size=64, tile_overlap=16)
+    actual = _tiled(session, np.zeros((64, 112, 3), np.uint8), tile_size=64, tile_overlap=16)
     expected = np.repeat([0, *range(15, 241, 15), 255], [48, *([1]*16), 48])
     assert session.calls == 2
     np.testing.assert_array_equal(actual, np.broadcast_to(expected, actual.shape))

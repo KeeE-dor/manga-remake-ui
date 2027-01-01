@@ -113,6 +113,7 @@ def _coverage(inputs, ctx, aligned, shape, steps, stats):
         raise EngineError(SEG, ErrorCode.MISSING_MODEL, "Missing automatic CTD prior")
     if failure or aligned.route in CTD_ROUTES:
         dilated = cv2.dilate(prior, np.ones((11, 11), np.uint8))
+        dilated = mask.adjust_mask_pixels(dilated, cfg.mask_expand_px, aligned.valid_mask)
         if failure or aligned.route == "ctd_fallback":
             reason = failure[2] if failure else getattr(aligned.report, "fallback_reason", None)
             return dilated, None, "ctd_fallback", ("segment.koharu_fallback_ctd",), reason
@@ -122,7 +123,7 @@ def _coverage(inputs, ctx, aligned, shape, steps, stats):
         raise EngineError(SEG, ErrorCode.INVALID_SHAPE, "Missing layout groups")
     cover, text, counters = mask.compose_result(inputs["base_rgb"], aligned.aligned_top, raw, translated, prior,
                                valid_bounds=aligned.valid_mask, mask_expand=cfg.mask_expand,
-                               mask_coverage=cfg.mask_coverage, steps=steps)
+                               mask_coverage=cfg.mask_coverage, steps=steps, mask_expand_px=cfg.mask_expand_px)
     stats.update(counters)
     warnings = () if any(map(len, raw)) and any(map(len, translated)) else ("overlay.no_layout",)
     return cover, text, "koharu_highres+hybrid", warnings, None
@@ -200,7 +201,8 @@ class MaskEngine:
                 inputs.get("raw_layout"), inputs.get("translated"), aligned.valid_mask
             )
         report = _report(ctx, SEG, start, source, warnings=warnings, reason=reason,
-                         coverage=int(ctx.config.mask.mask_coverage), expand=int(ctx.config.mask.mask_expand),
+                          coverage=int(ctx.config.mask.mask_coverage), expand=int(ctx.config.mask.mask_expand),
+                          expand_px=ctx.config.mask.mask_expand_px,
                          mask_px=mask_px, oob_px=oob_px,
                          operations=steps.records, **stats, **diag)
         result = MaskResult(cover, text, oob, source, shape, report)

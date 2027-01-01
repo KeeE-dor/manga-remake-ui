@@ -53,7 +53,7 @@ def window(tmp_path: Path, app):
     win.match()
     _wait(win)
     yield win
-    win.stash()
+    win.clear_preview()
     for task, _, _ in list(win.saves.pending.values()):
         task.result(timeout=5)
     win.saves.poll(win.say)
@@ -92,6 +92,7 @@ def test_overwrite_toggle_defaults_persists_and_preserved_by_live_paths(window: 
 
         window.save()
         _wait(window)
+        assert window._finish_settings_write()
         assert Preferences(window.prefs.path).cfg.output.overwrite_existing_remake is target
 
         reopened = Window(window.prefs.path, window.tasks.models)
@@ -188,8 +189,11 @@ def test_format_eta_and_status_bar_states(app):
     sb.show()
     app.processEvents()
 
-    # Idle: completely empty footer bar.
-    for widget in (sb.progress, sb.pace_label, sb.pause_btn, sb.stop, sb.badge, sb.info, sb.retry_btn, sb.details_btn):
+    # Environment status remains visible while idle.
+    assert sb.pace_label.text() == "正在检查运行环境…"
+    sb.set_environment(([], [], None))
+    assert sb.pace_label.isVisible() and sb.pace_label.text() == "就绪"
+    for widget in (sb.progress, sb.pause_btn, sb.stop, sb.badge, sb.info, sb.retry_btn, sb.details_btn):
         assert widget.isHidden()
     assert not sb.stop.isEnabled()
 
@@ -220,16 +224,17 @@ def test_format_eta_and_status_bar_states(app):
     assert "FIFO" not in text and "mask." not in text
     assert sb.pause_btn.kind == "play" and sb.pause_btn.accessibleName() == "继续"
 
-    # Non-export task: only stop button visible & enabled.
+    # Non-export tasks show a busy message and a stop button.
     sb.set_running(True, remaking=False)
     assert sb.progress.isHidden()
-    assert sb.pace_label.isHidden()
+    assert sb.pace_label.isVisible() and sb.pace_label.text() == "处理中…"
     assert sb.pause_btn.isHidden()
     assert not sb.stop.isHidden() and sb.stop.isEnabled()
 
     # Back to idle.
     sb.set_running(False)
-    for widget in (sb.progress, sb.pace_label, sb.pause_btn, sb.stop):
+    assert sb.pace_label.isVisible() and sb.pace_label.text() == "就绪"
+    for widget in (sb.progress, sb.pause_btn, sb.stop):
         assert widget.isHidden()
     assert not sb.stop.isEnabled()
     sb.deleteLater()

@@ -64,21 +64,6 @@ def _draw_rounded(
     painter.drawRoundedRect(rf, radius, radius)
 
 
-def _draw_pill(
-    painter: QPainter,
-    rect: QRect,
-    bg: QColor,
-    fg: QColor,
-    text: str,
-    font: QFont,
-    radius: float = 6.0,
-) -> None:
-    _draw_rounded(painter, rect, radius, fill=bg)
-    painter.setFont(font)
-    painter.setPen(fg)
-    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
-
-
 def _draw_contained_pixmap(painter: QPainter, slot: QRect, pixmap: QPixmap, accent=None) -> None:
     if pixmap.isNull() or slot.width() <= 2 or slot.height() <= 2:
         return
@@ -388,7 +373,7 @@ class MatchRowDelegate(QStyledItemDelegate):
         if state == "failed":
             scale = .7 + .3*t + .18*4*t*(1-t)
             painter.scale(scale, scale)
-        color = {"done":"#62e9ab","failed":"#ff666d","paused":"#ffd161"}[state]
+        color = {"done":"#62e9ab","review":"#ffd161","failed":"#ff666d","paused":"#ffd161"}[state]
         painter.setPen(QPen(QColor(color), 2.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         if state == "done":
             step = min(1., t*3)
@@ -617,7 +602,6 @@ class CandidateCardDelegate(QStyledItemDelegate):
         try:
             p = self.palette
             card = option.rect.adjusted(4, 3, -4, -3)
-            usage = index.data(ROLE_CAND_USAGE) or "available"
             if option.state & QStyle.StateFlag.State_Selected:
                 _draw_rounded(painter, card, 8, fill=QColor(116,174,255,34),
                               border=QColor("#76a8eb"), border_width=1)
@@ -700,7 +684,7 @@ class EditorQueueDelegate(QStyledItemDelegate):
                 title = QRect(x, r.top()+15, r.right()-x-8, 21)
                 painter.drawText(title, Qt.AlignmentFlag.AlignVCenter,
                                  _elide(font, index.data(Role.DisplayRole), title.width()))
-            if compact and tone in ("high", "low", "mid", "loading"):
+            if compact and tone in ("high", "low", "mid", "review", "loading"):
                 point = QPoint(slot.right()-4, slot.top()+5)
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(_color(p.bg_card))
@@ -720,14 +704,18 @@ class EditorQueueDelegate(QStyledItemDelegate):
                     painter.setBrush(Qt.BrushStyle.NoBrush)
                     painter.setPen(pen)
                     painter.drawEllipse(point, 5, 5)
-            elif tone in ("low", "mid"):
+            elif tone in ("low", "review"):
                 color = _color(p.danger if tone == "low" else p.heat_mid_text)
-                painter.setBrush(Qt.BrushStyle.NoBrush if tone == "low" else color)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawEllipse(point, 6, 6)
+                painter.drawLine(point+QPoint(0,-3), point)
+                painter.drawPoint(point+QPoint(0,3))
+            elif tone == "mid":
+                color = _color(p.heat_mid_text)
+                painter.setBrush(color)
                 painter.setPen(QPen(color, 1.6))
-                painter.drawEllipse(point, 6 if tone == "low" else 3, 6 if tone == "low" else 3)
-                if tone == "low":
-                    painter.drawLine(point+QPoint(0,-3), point)
-                    painter.drawPoint(point+QPoint(0,3))
+                painter.drawEllipse(point, 3, 3)
             elif not compact:
                 painter.setFont(_ui_font(11))
                 painter.setPen(_color(p.text_muted))

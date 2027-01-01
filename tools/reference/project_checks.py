@@ -1,5 +1,4 @@
 """Independent readback with the frozen manga-core project and PSD readers."""
-from pathlib import Path
 import subprocess
 import numpy as np
 from PIL import Image

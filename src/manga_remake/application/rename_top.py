@@ -12,7 +12,7 @@ from ..storage.files import digest, log
 if TYPE_CHECKING:
     from .workflow import Pair
 
-_FIXTURE_ROOT = Path(__file__).resolve().parents[4] / 'manga-remake-rs' / '测试图集'
+_FIXTURE_ROOT = Path(__file__).resolve().parents[4] / '测试图集'
 
 
 class _RenamePlan(dict[Path, Path]):
@@ -25,7 +25,9 @@ class _RenamePlan(dict[Path, Path]):
 def _check_paths(moves):
     protected = _FIXTURE_ROOT.resolve()
     for src, dst in moves.items():
-        if src.absolute().is_relative_to(_FIXTURE_ROOT) or src.resolve().is_relative_to(protected):
+        absolute, resolved = src.absolute(), src.resolve()
+        if (absolute.is_relative_to(_FIXTURE_ROOT) or resolved.is_relative_to(protected)
+                or '测试图集' in absolute.parts or '测试图集' in resolved.parts):
             raise ValueError("测试图集为只读，请先复制到其他目录再进行重命名")
         if src.is_symlink() or not src.is_file() or src.stat().st_nlink > 1:
             raise ValueError(f"顶图不存在或为链接，不能重命名：{src}")

@@ -30,6 +30,7 @@ class Job:
     renderer: object = None
     writer: object = None
     snapshot: object = None
+    editor_base_key: str = ""
 
 
 def _paths(pair, root, cfg, action, suffix):
@@ -83,6 +84,11 @@ def _key(pair, signature):
     return sha256(json_bytes([signature, inputs])).hexdigest()
 
 
+def edited_key(key, layers):
+    stamp = sha256(layers.mask).hexdigest() + sha256(layers.top).hexdigest()
+    return sha256((key + stamp).encode()).hexdigest()
+
+
 def _input_roots(pairs):
     roots = set()
     for pair in pairs:
@@ -114,7 +120,11 @@ def _inspect(job, overwrite):
             record = read_json(job.paths["receipt"])
         except ValueError:
             log("warning", "invalid_checkpoint", reason="invalid_json")
-    expected = record.get("files", {}) if record.get("key") == job.key else {}
+    matches = record.get("key") == job.key
+    if job.edited is None and record.get("complete") and record.get("editor_base_key") == job.key:
+        # Preserve manual edits on a subsequent batch with unchanged inputs/settings.
+        matches = all(k in job.previous for k in job.paths)
+    expected = record.get("files", {}) if matches else {}
     present = {k: v for k, v in job.previous.items() if k != "receipt"}
     if isinstance(expected, dict) and expected and all(expected.get(k) == v for k, v in present.items()):
         complete = len(present) == len(job.paths)-1 and record.get("complete")
@@ -163,8 +173,7 @@ def preflight(work, pairs, root, action="render", policy="fail", token=None, edi
         job = Job(pair, paths, key=_key(pair, signature), snapshot=(cfg, action))
         job.edited = (edits or {}).get(pair.raw.page_id)
         if job.edited is not None:
-            stamp = sha256(job.edited.mask).hexdigest()+sha256(job.edited.top).hexdigest()
-            job.key = sha256((job.key+stamp).encode()).hexdigest()
+            job.key = edited_key(job.key, job.edited)
             if "manifest.json" in paths and "mask.png" not in paths:
                 paths["mask.png"] = paths["manifest.json"].with_name("mask.png")
         for path in paths.values():
@@ -200,7 +209,10 @@ def _artifacts(job, layers, cfg, action):
 
 
 def _receipt(job, complete):
-    data = json_bytes(dict(key=job.key, files=job.done, complete=complete, version=VERSION))
+    record = dict(key=job.key, files=job.done, complete=complete, version=VERSION)
+    if job.editor_base_key:
+        record["editor_base_key"] = job.editor_base_key
+    data = json_bytes(record)
     atomic(job.paths["receipt"], data, job.previous.get("receipt"))
     job.previous["receipt"] = sha256(data).hexdigest()
 
@@ -256,7 +268,7 @@ def prepare_write_args(work, job, layers, token, action="render"):
 def outcome_info(outcome):
     if not outcome:
         return dict(status="completed")
-    return dict(
+    info = dict(
         status=outcome.status.value,
         warnings=outcome.warnings,
         stages=[
@@ -272,6 +284,15 @@ def outcome_info(outcome):
             for r in outcome.reports
         ],
     )
+    align = next((r for r in outcome.reports if r.stage == PipelineStage.ALIGN), None)
+    if align is not None:
+        mae = align.details.get("mae_after")
+        threshold = align.details.get("review_threshold")
+        if isinstance(mae, (int, float)):
+            info["align_mae"] = float(mae)
+        if isinstance(threshold, (int, float)):
+            info["review_threshold"] = float(threshold)
+    return info
 
 
 def fail_row(row, exc, index):

@@ -87,9 +87,6 @@ class StatusBarWidget(QFrame):
         self._avg_sec: float | None = None
         self._eta_sec: float | None = None
         self._retry_count = 0
-        self._status_text = ""
-        self._status_tone = "high"
-        self._status_tooltip = ""
 
         self.setObjectName("statusBar")
         self.setFixedHeight(36)
@@ -167,9 +164,6 @@ class StatusBarWidget(QFrame):
         return btn
 
     def set_status(self, text: str, tone: str = "high", tooltip: str = "") -> None:
-        self._status_text = text
-        self._status_tone = tone
-        self._status_tooltip = tooltip
         self.badge.setText(text)
         self.badge.set_tone(tone, self._palette)
         self.badge.setToolTip(tooltip)
@@ -345,9 +339,9 @@ class StatusBarWidget(QFrame):
         if self._failure_summary and not self._running:
             self.result_banner(*self._failure_summary)
 
-    def result_banner(self, ok, bad, elapsed, cancelled, conflicts=0, skipped=0, pending=0):
-        warn = bad or conflicts or skipped or pending
-        self._failure_summary = (ok, bad, elapsed, cancelled, conflicts, skipped, pending) if warn else None
+    def result_banner(self, ok, bad, elapsed, cancelled, conflicts=0, skipped=0, pending=0, review=0):
+        warn = bad or conflicts or skipped or pending or review
+        self._failure_summary = (ok, bad, elapsed, cancelled, conflicts, skipped, pending, review) if warn else None
         self.set_running(True)
         self._running = False
         self.stop.hide()
@@ -359,6 +353,8 @@ class StatusBarWidget(QFrame):
             self.progress.show()
         title = self._tr("已取消", "Cancelled") if cancelled else self._tr("重嵌完成", "Finished")
         note = ""
+        if review:
+            note += self._tr(f" · {review} 张需复核", f" · {review} need review")
         if conflicts:
             note += self._tr(f" · {conflicts} 张输出冲突，已保留原文件", f" · {conflicts} output conflicts, originals kept")
         if pending:

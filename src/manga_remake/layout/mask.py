@@ -190,16 +190,6 @@ def _solidify_and_merge_bubbles_roi(raw_bubbles, top_bubbles, h, w):
     ]
 
 
-def _solidify_and_merge_bubbles(raw_bubbles, top_bubbles):
-    shape = next((b.shape[:2] for b in raw_bubbles + top_bubbles if b is not None), (0, 0))
-    out = []
-    for sub, bb in _solidify_and_merge_bubbles_roi(raw_bubbles, top_bubbles, shape[0], shape[1]):
-        full = np.zeros(shape, dtype=bool)
-        _write_roi_or(full, sub, bb)
-        out.append((full, bb))
-    return out
-
-
 def _split_touching_bubble(bubble, bbox, sub_cores, h=None, w=None):
     """对腐蚀后分裂出多个内芯的粘连气泡，按到各内芯的 L2 距离场做 Voronoi 分室。"""
     if len(sub_cores) == 1:
@@ -904,8 +894,22 @@ def _rooms(raw, translated, r, h, w):
     return _extract_bubble_rooms(bubbles, r, h, w)
 
 
+def adjust_mask_pixels(mask, pixels, valid_bounds):
+    """Adjust binary coverage in base-image pixels; preserve existing OOB coverage."""
+    if not pixels:
+        return mask
+    binary = np.where(mask >= 128, 255, 0).astype(np.uint8)
+    radius = abs(pixels)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    operation = cv2.dilate if pixels > 0 else cv2.erode
+    result = operation(binary, kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    if pixels > 0:
+        result[~valid_bounds & (binary == 0)] = 0
+    return result
+
+
 def compose_result(base, top, raw, translated, prior, valid_bounds=None, mask_expand=MASK_STANDARD,
-                   mask_coverage=MASK_COVERAGE_TEXT_ONLY, *, steps=None):
+                   mask_coverage=MASK_COVERAGE_TEXT_ONLY, *, steps=None, mask_expand_px=0):
     """蒙版合成总流水线：
 
     1. 按分辨率与 `mask_expand` 计算膨胀半径，并确定有效区 `valid_top`（或自动探测白边）。
@@ -941,4 +945,9 @@ def compose_result(base, top, raw, translated, prior, valid_bounds=None, mask_ex
     else:
         result = np.where(valid_top, prior, 0).astype(np.uint8)
         result[protected_shared] = 0
+    if mask_expand_px:
+        result = adjust_mask_pixels(result, mask_expand_px, valid_top)
+        protected = _protect_external_lineart(result > 0, active_plain_cores, base_gray, top_gray, glyph_shield=glyph_shield)
+        result[protected] = 0
+        text &= result > 0
     return result, text.astype(np.uint8) * 255, stats

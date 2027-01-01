@@ -570,12 +570,6 @@ class ReferenceCanvas(_PageCanvas):
         self.offset = QPointF()
         self.update()
 
-    def set_mode(self, mode: str):
-        if mode not in ("base", "top"):
-            raise ValueError(f"Unsupported reference mode: {mode}")
-        self.mode = mode
-        self.update()
-
     def toggle_mode(self) -> str:
         self.mode = "top" if self.mode == "base" else "base"
         self.update()

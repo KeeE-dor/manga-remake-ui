@@ -377,13 +377,6 @@ class BrushSlider(QWidget):
             return
         super().wheelEvent(event)
 
-    def set_compact(self, compact: bool):
-        show_btns = self._show_steppers and not compact
-        self._dec_btn.setVisible(show_btns)
-        self._inc_btn.setVisible(show_btns)
-        self.track.setMinimumWidth(28 if compact else 52)
-        self.layout().setSpacing(4 if compact else 6)
-
     def _on_track_changed(self, value: int) -> None:
         self._readout.setValue(value)
         self.valueChanged.emit(value)

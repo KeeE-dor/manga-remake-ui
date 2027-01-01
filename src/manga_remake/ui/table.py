@@ -496,6 +496,7 @@ class EditorQueueModel(QAbstractListModel):
         self._order = range(0)
         self._saved_ids: set = set()
         self._load_failures = {}
+        self._review_reasons: dict = {}
         self.filter_mode = None
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
@@ -553,6 +554,7 @@ class EditorQueueModel(QAbstractListModel):
 
     def mark_unavailable(self, pair, *, failed):
         page_id = pair.raw.page_id
+        self._review_reasons.pop(page_id, None)
         if failed:
             self._load_failures[page_id] = pair
         else:
@@ -561,9 +563,27 @@ class EditorQueueModel(QAbstractListModel):
             self.owner.saved_pages.discard(page_id)
         self._notify_status(page_id)
 
-    def mark_saved(self, page_id) -> None:
+    def set_review(self, page_id, reason: str | None) -> None:
+        if reason:
+            if self._review_reasons.get(page_id) == reason:
+                return
+            self._review_reasons[page_id] = reason
+        elif self._review_reasons.pop(page_id, None) is None:
+            return
+        self._notify_status(page_id)
+
+    def mark_saved(self, page_id, *, review_reason: str | None = None) -> None:
         previous = self._load_failures.pop(page_id, None)
-        if page_id in self._saved_ids and previous is None:
+        prev_review = self._review_reasons.get(page_id)
+        if review_reason:
+            self._review_reasons[page_id] = review_reason
+        else:
+            self._review_reasons.pop(page_id, None)
+        if (
+            page_id in self._saved_ids
+            and previous is None
+            and self._review_reasons.get(page_id) == prev_review
+        ):
             return
         self._saved_ids.add(page_id)
         self._notify_status(page_id)
@@ -582,6 +602,7 @@ class EditorQueueModel(QAbstractListModel):
         files = self.owner.files
         files.cancel("project_index")
         self._load_failures.clear()
+        self._review_reasons.clear()
         self._install_saved(set())
         output = self.owner.paths[2].text().strip()
         pages = tuple(self.owner.pairs.pages)
@@ -625,6 +646,8 @@ class EditorQueueModel(QAbstractListModel):
             return "excluded"
         if self.load_failed(pair):
             return "failed"
+        if pid in self._review_reasons:
+            return "review"
         if pid in self._saved_ids or pid in owner.saved_pages:
             return "saved"
         return "pending"
@@ -646,6 +669,8 @@ class EditorQueueModel(QAbstractListModel):
             if self.owner.flow.paused.is_set():
                 return self._tr("暂停", "Paused"), "mid"
             return self._tr("处理中", "Processing"), "loading"
+        if kind == "review":
+            return self._tr("需复核", "Needs review"), "review"
         if kind == "saved":
             return self._tr("已保存", "Saved"), "high"
         if kind == "excluded":
@@ -678,5 +703,8 @@ class EditorQueueModel(QAbstractListModel):
             for item in self.owner.saves.failed.values():
                 if item.raw.page_id == pair.raw.page_id:
                     return self._tr("保存失败，可在更多菜单重试", "Save failed. Retry from More.")
+            reason = self._review_reasons.get(pair.raw.page_id)
+            if reason:
+                return f"{pair.raw.relative_path} · {reason}"
             return f"{pair.raw.relative_path} · {self._queue_status(pair)[0]}"
         return None

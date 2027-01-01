@@ -325,13 +325,14 @@ class AlignConfig:
 @dataclass(frozen=True)
 class MaskConfig:
     model_id: str = AlgorithmId.MASK_HYBRID_TEXT_BUBBLE
-    tiled_inference: bool = False
+    tiled_inference: bool = True
     tile_size: int = 1024
     tile_overlap: int = 128
     roma_refine: bool = True
     koharu_layout: bool = True
     manual_mode: bool = False
     mask_expand: MaskExpandLevel = MaskExpandLevel.STANDARD
+    mask_expand_px: int = 0
     mask_coverage: MaskCoverageMode = MaskCoverageMode.TEXT_ONLY
     coverage_impl: str = ""
     coverage_version: str = ""
@@ -410,6 +411,8 @@ class ConfigV2:
                 f"align.align_review_mae_threshold must be finite and >= 0, got {a.align_review_mae_threshold}",
             )
         mk = self.mask
+        if type(mk.mask_expand_px) is not int or not -64 <= mk.mask_expand_px <= 64:
+            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "mask_expand_px must be an integer from -64 to 64")
         if self.resource.koharu_percent not in KOHARU_PERCENTAGES:
             raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "CPU layout percentage must be 25–100 in steps of 5")
         if mk.tile_size < 64:
@@ -558,12 +561,13 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
             warnings,
         ),
         small_text_enhancement=bool(mk.get("small_text_enhancement", True)),
-        tiled_inference=bool(mk.get("tiled_inference", False)),
+        tiled_inference=bool(mk.get("tiled_inference", True)),
         tile_size=int(mk.get("tile_size", 1024)),
         tile_overlap=int(mk.get("tile_overlap", 128)),
         roma_refine=bool(mk.get("roma_refine", True)),
         manual_mode=bool(mk.get("manual_mode", False)),
         mask_expand=_parse_wire_enum(mk.get("mask_expand", MaskExpandLevel.STANDARD), MaskExpandLevel, "mask.mask_expand"),
+        mask_expand_px=mk.get("mask_expand_px", 0),
         mask_coverage=_parse_wire_enum(mk.get("mask_coverage", MaskCoverageMode.TEXT_ONLY), MaskCoverageMode, "mask.mask_coverage"),
     )
     output = OutputConfig(
@@ -673,7 +677,7 @@ def _build_from_v1(raw: dict[str, Any], warnings: list[str]) -> ConfigV2:
         ),
         mask=MaskConfig(
             model_id=AlgorithmId.MASK_HYBRID_TEXT_BUBBLE,
-            tiled_inference=bool(raw.get("tiled_inference", False)),
+            tiled_inference=bool(raw.get("tiled_inference", True)),
             tile_size=int(raw.get("tile_size", 1024)),
             tile_overlap=int(raw.get("tile_overlap", 128)),
             roma_refine=bool(raw.get("roma_refine", True)),

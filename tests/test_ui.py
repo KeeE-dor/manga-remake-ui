@@ -55,7 +55,7 @@ def window(tmp_path, app, monkeypatch):
 
 def wait(window):
     stop = monotonic()+8
-    while window.tasks.current:
+    while window.tasks.current or window._settings_write is not None:
         assert monotonic()<stop
         QTest.qWait(20)
     assert not window.last
@@ -104,31 +104,31 @@ def test_filter_and_epoch(window):
 
 def test_settings_restart(window):
     fields = window.controls.desktop
-    for key, value in (("language", "en"), ("zoom", 125), ("color", "iris")):
+    for key, value in (("language", "en"), ("color", "iris")):
         index = fields[key].findData(value)
         assert index >= 0, key
         fields[key].setCurrentIndex(index)
-    fields["match"].setKeySequence(QKeySequence("Ctrl+K"))
+    fields["fit"].setKeySequence(QKeySequence("Ctrl+K"))
     window.controls.fields["output","conflict_policy"].setCurrentIndex(1)
     window.save()
     wait(window)
+    assert window._finish_settings_write()
     reopened = Preferences(window.prefs.path)
-    assert reopened.ui["match"]=="Ctrl+K"
-    assert reopened.ui["language"]=="en" and reopened.ui["zoom"]==125 and reopened.ui["color"]=="iris"
+    assert reopened.ui["fit"]=="Ctrl+K"
+    assert reopened.ui["language"]=="en" and reopened.ui["color"]=="iris"
     assert reopened.cfg.output.conflict_policy.value=="SaveNewVersion"
     assert reopened.cfg.matching.raw_dir==window.paths[0].text()
 
 
-def test_bad_config(window):
-    window.controls.fields["mask","tile_overlap"].setValue(1000)
-    with pytest.raises(EngineError):
-        window.values()
-    window.save()
-    assert not window.tasks.current and not window.prefs.path.exists()
+def test_overlap_clamped_before_save(window):
+    field = window.controls.fields["mask","tile_overlap"]
+    field.setValue(1000)
+    assert field.value() == window.values()[0].mask.tile_size // 2 - 1
+    assert window.values()[0].mask.tile_overlap == field.value()
 
 
 def test_duplicate_keys(window):
-    window.controls.desktop["preview"].setKeySequence(QKeySequence("Ctrl+S"))
+    window.controls.desktop["fit"].setKeySequence(QKeySequence("Ctrl+Z"))
     with pytest.raises(ValueError):
         window.values()
 
@@ -141,6 +141,7 @@ def test_import_copy(window,tmp_path):
     window.imported(settings(source))
     window.save()
     wait(window)
+    assert window._finish_settings_write()
     assert digest(source)==before
     assert read_json(window.prefs.path)["future"]==54
     assert Preferences(window.prefs.path).cfg.output.jpeg_quality==82
@@ -172,7 +173,7 @@ def test_header_strategy_and_transport(window, monkeypatch):
     assert window.strategy.isVisible()
     combo = window.strategy
     arrow = QPoint(combo.width() - 16, combo.height() // 2)
-    assert combo.childAt(arrow) is None and combo.childAt(combo.rect().center()) is view.match_btn
+    assert view.match_btn.isVisible() and not combo.isAncestorOf(view.match_btn)
     QTest.mouseClick(combo, Qt.MouseButton.LeftButton, pos=arrow)
     assert combo.view().isVisible() and not calls
     combo.hidePopup()
@@ -195,7 +196,7 @@ def test_header_strategy_and_transport(window, monkeypatch):
         assert not view.strategy.isEnabled() and not view.rename_btn.isEnabled()
         QTest.qWait(200)  # Allow the stop button to finish expanding.
         for button in (view.batch_btn, view.stop_btn):
-            assert button.width() == button.height() == view.rename_btn.height()
+            assert button.width() == 36 and button.height() == view.rename_btn.height()
         assert view.batch_btn.geometry().right() < view.stop_btn.geometry().left()
         view.batch_btn.click()
         assert window.flow.paused.is_set() and view.batch_btn.kind == 'play'
@@ -426,15 +427,15 @@ def test_force_cpu_reaches_onnx_and_layout_options(tmp_path, monkeypatch):
 
 
 def test_regular_ui_typography(window):
-    for theme, zoom in (("dark", 100), ("light", 150)):
-        window.apply_theme(theme=theme, zoom=zoom)
+    for theme in ("dark", "light"):
+        window.apply_theme(theme=theme)
         title = window.remake_view.candidate._title
         setting = window.controls._cards[0]._rows[0]._title
-        for widget in (title, setting, window.controls.save_btn, window.controls.tab_bar._tabs[0],
+        for widget in (title, setting, window.controls.reset_btn, window.controls.tab_bar._tabs[0],
                        window.controls._section_labels[0], window.remake_view._page_title):
             widget.ensurePolished()
             assert widget.font().weight() == 400
-        assert title.font().pixelSize() == setting.font().pixelSize() == round(13 * zoom / 100)
+        assert title.font().pixelSize() == setting.font().pixelSize() == 13
 
 
 def test_live_theme_switch_and_palette(window, app):
@@ -552,7 +553,7 @@ def test_toolbar_selection_scope(window, monkeypatch):
     assert not window.pairs.rows[1].decision.locked
     assert tools["lock"]._style_key == lock_style
     plans = []
-    monkeypatch.setattr(window, "confirm", lambda planned: plans.append([j.pair for j in planned[0]]))
+    monkeypatch.setattr(window, "confirm", lambda planned, *, retry=False: plans.append([j.pair for j in planned[0]]))
     tools["selected"].click()
     assert not tools["selected"].isEnabled()
     assert "部分重嵌 1/2" in view.stats_label.toolTip()
@@ -560,14 +561,14 @@ def test_toolbar_selection_scope(window, monkeypatch):
     assert plans[-1] == [window.pairs.rows[1]]
     assert tools["selected"].isEnabled()
     view.threshold_stepper.setValue(0.75)
-    window.model.pair_scores.scores.update({0: 0.9, 1: 0.75})
+    window.model.pair_scores.scores.update({0: 0.9, 1: 0.74})
     view.batch_btn.click()
     wait(window)
     assert plans[-1] == [window.pairs.rows[0]]
     tools["clear"].click()
     assert not window._selected_rows() and view._bulk_badge.isHidden()
     assert not tools["selected"].isEnabled()
-    window.model.pair_scores.scores[1] = 0.85
+    window.model.pair_scores.scores[1] = 0.75  # Equality meets the threshold.
     view.batch_btn.click()
     wait(window)
     assert plans[-1] == window.pairs.rows
@@ -795,10 +796,7 @@ def test_candidate_drawer_swap_and_transfer(window):
     click_candidate_for(top1)
     assert window.candidate._conflict_banner.isVisible()
     assert window.candidate._swap_btn.isVisible()
-    other_pid = window.pairs.rows[1].raw.page_id
-    window._page_reports[other_pid] = ()
     window.candidate._swap_btn.click()
-    assert other_pid not in window._page_reports
 
     assert window.pairs.rows[0].top.page_id == top1
     assert window.pairs.rows[1].top.page_id == top0
@@ -827,7 +825,8 @@ def test_editor_dual_canvas_overlay_hardness_and_queue(window):
     def fake_render(pair, _token):
         base = np.asarray(Image.open(pair.raw.path))
         layers = PageLayers(base, 255 - base, np.zeros(base.shape[:2], np.uint8), None, base)
-        return SimpleNamespace(layers=layers, status=SimpleNamespace(value="completed"), reports=())
+        from manga_remake.domain.types import PageBusinessStatus
+        return SimpleNamespace(layers=layers, status=PageBusinessStatus.COMPLETED, reports=(), warnings=())
 
     window.tasks.work.render = fake_render
     window.table.selectRow(0)
@@ -873,6 +872,11 @@ def test_editor_dual_canvas_overlay_hardness_and_queue(window):
     assert doc.mask[70, 45] == 255
     assert np.any((doc.mask > 0) & (doc.mask < 255))
 
+    from manga_remake.application import batch
+    work = window.tasks.work
+    work.runner.config = window.values()[0]
+    job, = batch.preflight(work, [window.pairs.rows[1]], window.paths[2].text())
+    assert batch.execute(work, [job])["ok"]
     q_idx = window.editor_queue_model.index(1, 0)
     q_rect = window.editor_queue_view.visualRect(q_idx)
     QTest.mouseClick(window.editor_queue_view.viewport(), Qt.MouseButton.LeftButton, pos=q_rect.center())
@@ -885,32 +889,23 @@ def test_editor_dual_canvas_overlay_hardness_and_queue(window):
     window.saves.poll(window.say)
 
 
-def test_settings_five_tabs_and_controls_roundtrip(window):
+def test_settings_six_tabs_and_controls_roundtrip(window):
     window.stack.setCurrentIndex(2)
-    assert window.controls.stack.count() == 5
-    for idx in range(5):
+    assert window.controls.stack.count() == 6
+    for idx in range(6):
         window.controls.tab_bar._tabs[idx].click()
         assert window.controls.tab_bar.current_index() == idx
         assert window.controls.stack.currentIndex() == idx
-    assert window.controls.stack.currentWidget() is window.pipeline_panel
-    assert window.pipeline_panel.isVisibleTo(window.controls)
 
-    tiled = window.controls.fields["mask", "tiled_inference"]
-    before_tiled = tiled.isChecked()
-    tiled.setChecked(not before_tiled)
-    assert window.values()[0].mask.tiled_inference is (not before_tiled)
-
-    window.split.setChecked(True)
-    assert window.values()[1]["split"] is True
+    window.controls.desktop["auto_save"].setChecked(False)
+    assert window.values()[1]["auto_save"] is False
 
     jpeg_stepper = window.controls.fields["output", "jpeg_quality"]
     jpeg_stepper.setValue(88)
     assert window.values()[0].output.jpeg_quality == 88
 
     window.remake_view.threshold_stepper.setValue(0.60)
-    assert window.controls.fields["matching", "similar_threshold"].value() == pytest.approx(0.60)
-    window.controls.fields["matching", "similar_threshold"].setValue(0.85)
-    assert window.remake_view.threshold_stepper.value() == pytest.approx(0.85)
+    assert window.values()[0].matching.similar_threshold == pytest.approx(0.60)
 
     window.resize(690, 540)
     QTest.qWait(30)
@@ -923,9 +918,10 @@ def test_int_enum_labels_do_not_alias_each_other(window):
     assert fields["align", "top_tone_match"].itemText(0) == "关闭"
     assert fields["align", "top_sharpen"].itemText(2) == "中度"
     assert fields["align", "align_resample_filter"].itemText(0).startswith("Lanczos4")
-    assert fields["align", "roma_warp_mode"].itemText(0) == "自动选择"
-    assert fields["mask", "mask_coverage"].itemText(0) == "仅文字区域"
-    assert fields["mask", "mask_expand"].itemText(0) == "紧凑"
+    assert fields["align", "roma_warp_mode"].itemText(0) == "自动"
+    assert fields["mask", "mask_coverage"].itemText(0) == "仅覆盖文字"
+    fields["mask", "mask_expand_px"].setValue(-3)
+    assert window.values()[0].mask.mask_expand_px == -3
 
 
 def test_narrow_window_controls_stay_accessible(window):
@@ -945,17 +941,21 @@ def test_narrow_window_controls_stay_accessible(window):
     window.stack.setCurrentIndex(1)
     QTest.qWait(30)
     for item in (window.ed_save_btn, window.ed_mask_btn, window.ed_layer_btn, window.ed_zoom_reset_btn,
-                 window.ed_queue_order_btn, window.ed_brush_btn, window.ed_brush_reset_btn):
+                 window.ed_queue_order_btn, window.ed_brush_btn, window.ed_brush_tune_btn):
         visible(item)
-    for slider in window.ed_toolbar.sliders:
-        visible(slider.track)
-        assert slider.track.width() >= 28
-        assert not slider.track.geometry().intersects(slider._readout.geometry())
+    for button, sliders in ((window.ed_brush_tune_btn, window.ed_toolbar.sliders[:2]),
+                            (window.ed_opacity_btn, window.ed_toolbar.sliders[2:])):
+        button.click()
+        QTest.qWait(100)
+        for slider in sliders:
+            assert slider.track.isVisible() and slider.track.width() >= 28
+            assert not slider.track.geometry().intersects(slider._readout.geometry())
+        button.click()
     window.stack.setCurrentIndex(2)
-    for i in range(4):
+    for i in range(6):
         window.controls.tab_bar.set_current_index(i)
         QTest.qWait(30)
-        visible(window.controls.save_btn)
+        visible(window.controls.reset_btn)
         assert window.controls.stack.currentWidget().horizontalScrollBar().maximum() == 0
 
 
@@ -982,7 +982,7 @@ def test_space_tap_and_drag_preserve_edited_preview(window):
     with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel):
         window.step(1)
     assert c.doc is doc and window.current() == 0
-    window.stash()
+    assert window._auto_save_on_page_switch(doc)
     for task, _, _ in list(window.saves.pending.values()):
         task.result(timeout=5)
     window.tick()
@@ -1000,9 +1000,7 @@ def test_shortcut_validation_rebinding_and_invalid_settings(window):
     controls.desktop["overlay"].setKeySequence(QKeySequence("Ctrl+L"))
     assert not controls.validation.isVisible()
     controls.fields["mask", "tile_overlap"].setValue(1000)
-    window.save()
-    assert controls.validation.isVisible()
-    assert controls.fields["mask", "tile_overlap"].value() == 1000
+    assert controls.fields["mask", "tile_overlap"].value() < window.values()[0].mask.tile_size // 2
     controls.fields["mask", "tile_overlap"].setValue(32)
     window.save()
     wait(window)
