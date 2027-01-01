@@ -418,6 +418,32 @@ def _grad_cosine(a, b):
     return dot / (float(np.sqrt(na * nb)) + 1e-6)
 
 
+def _is_halftone_contrast_unchanged(bp, tw, offset, bh, bw, bp_std, tw_std):
+    """去网点平滑尺度的未改动校验：兼容压暗/非线性色调压黑的网点背景，并排除擦白/涂黑真实改字。"""
+    if min(bh, bw) < 16 or max(bp_std, tw_std) < 12.0:
+        return False
+    sigma = min(2.5, min(bh, bw) / 10.0)
+    bp_h = cv2.GaussianBlur(bp, (0, 0), sigma)
+    tw_h = cv2.GaussianBlur(tw, (0, 0), sigma)
+    bh_std, th_std = float(bp_h.std()), float(tw_h.std())
+    if bh_std >= 8.0 and th_std >= 8.0:
+        _, ncc_h, _, loc_h = cv2.minMaxLoc(cv2.matchTemplate(tw_h, bp_h, cv2.TM_CCOEFF_NORMED))
+        if ncc_h >= 0.55:
+            tp_h = tw_h[loc_h[1]:loc_h[1] + bh, loc_h[0]:loc_h[0] + bw]
+            gcos_h = _grad_cosine(bp_h, tp_h)
+            if (ncc_h >= 0.80 and gcos_h >= 0.82) or gcos_h >= 0.88:
+                return True
+    if bh_std < 10.0 and th_std < 10.0 and max(bp_std, tw_std) >= 28.0:
+        dy, dx = offset
+        tp_c = tw[dy:dy + bh, dx:dx + bw]
+        bp_mean = float(bp_h.mean())
+        tp_mean = float(cv2.GaussianBlur(tp_c, (0, 0), sigma).mean())
+        # 仅当双图均处于非白纸/非纯黑的灰阶网点区间时才视为纯网点压暗，防止漏掉擦成纯白的网点字
+        if 25.0 < bp_mean < 210.0 and 20.0 < tp_mean < 210.0:
+            return True
+    return False
+
+
 def _is_contrast_only_unchanged(bbox, base_gray, top_gray, pad=3):
     """检测仅亮度/对比度或网点压暗导致的伪差异（未改动线稿防误杀）：含原始与去网点平滑两尺度校验。"""
     y0, y1, x0, x1 = bbox
@@ -438,24 +464,7 @@ def _is_contrast_only_unchanged(bbox, base_gray, top_gray, pad=3):
             bs, ts = cv2.GaussianBlur(bp, (3, 3), 0.9), cv2.GaussianBlur(tp, (3, 3), 0.9)
             if _grad_cosine(bs, ts) >= 0.72:
                 return True
-    if min(bh, bw) < 16 or max(bp_std, tw_std) < 12.0:
-        return False
-    sigma = min(2.5, min(bh, bw) / 10.0)
-    bp_h = cv2.GaussianBlur(bp, (0, 0), sigma)
-    tw_h = cv2.GaussianBlur(tw, (0, 0), sigma)
-    bh_std, th_std = float(bp_h.std()), float(tw_h.std())
-    if bh_std >= 8.0 and th_std >= 8.0:
-        _, ncc_h, _, loc_h = cv2.minMaxLoc(cv2.matchTemplate(tw_h, bp_h, cv2.TM_CCOEFF_NORMED))
-        if ncc_h >= 0.55:
-            tp_h = tw_h[loc_h[1]:loc_h[1] + bh, loc_h[0]:loc_h[0] + bw]
-            gcos_h = _grad_cosine(bp_h, tp_h)
-            if (ncc_h >= 0.80 and gcos_h >= 0.82) or gcos_h >= 0.88:
-                return True
-    if bh_std < 10.0 and th_std < 10.0 and max(bp_std, tw_std) >= 28.0:
-        tp_c = tw[y0 - sy0:y1 - sy0, x0 - sx0:x1 - sx0]
-        if float(bp_h.mean()) > 30.0 and float(cv2.GaussianBlur(tp_c, (0, 0), sigma).mean()) > 20.0:
-            return True
-    return False
+    return _is_halftone_contrast_unchanged(bp, tw, (y0 - sy0, x0 - sx0), bh, bw, bp_std, tw_std)
 
 
 def _rescue_changed_prior_subclusters(sub_comp, comp_bbox, strong, base_gray, top_gray, r):
@@ -659,7 +668,7 @@ def _grow_clip_wall(seed_s, rad, wall_s, strong_s):
 
 
 def _filter_room_changed_components(changed, real_seed, exp_bbox, base_gray, top_gray):
-    """过滤白气泡内仅因 1-2px 偏移/毛刺触发零星种子的未改动小图标或装饰元素。"""
+    """过滤白气泡内仅因 1-2px 偏移/毛刺触发极低密度种子的未改动小图标或装饰元素。"""
     y0, _y1, x0, _x1 = exp_bbox
     n_lbl, lbl, stats, _ = cv2.connectedComponentsWithStats(changed.astype(np.uint8), connectivity=8)
     kept = np.zeros_like(changed)
@@ -668,7 +677,8 @@ def _filter_room_changed_components(changed, real_seed, exp_bbox, base_gray, top
         sx, sy, rw, rh = (int(stats[i, k]) for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
         sub = lbl[sy:sy + rh, sx:sx + rw] == i
         sc = int(np.count_nonzero(real_seed[sy:sy + rh, sx:sx + rw] & sub))
-        if sc < max(4, int(area * 0.03)):
+        # 按占比门控：小标点/浊音点种子占比高（> 3%），不受 sc < 4 误删
+        if sc < int(area * 0.03):
             gb = (y0 + sy, y0 + sy + rh, x0 + sx, x0 + sx + rw)
             if sc < 4 or _is_contrast_only_unchanged(gb, base_gray, top_gray):
                 continue
@@ -704,7 +714,7 @@ def _room_changed_text_cover(exp_sub, exp_bbox, base_gray, top_gray, diff, stron
     if inner.any():
         k7 = np.ones((7, 7), np.uint8)
         shifted_rim = (~inner) & (cv2.erode(bg_s, k7) < 165) & (cv2.erode(tg_s, k7) < 165)
-        changed = select_connected(changed & (~shifted_rim), inner & real_seed, connectivity=8)
+        changed = select_connected(changed & (~shifted_rim), inner, connectivity=8)
     if not changed.any():
         return changed
     kept = _filter_room_changed_components(changed, real_seed, exp_bbox, base_gray, top_gray)
@@ -751,10 +761,6 @@ def _trace_local_changed_ink(non_plain_cover, plain_cover, base_gray, top_gray, 
     dark_changed = ((base_gray < cd) & (t_min5 > cb)) | ((top_gray < cd) & (b_min5 > cb))
     light_b = (base_gray > cb) & (t_max5 < cl)
     light_t = (top_gray > cb) & (b_max5 < cl)
-    if light_b.any():
-        light_b &= _non_halftone_light(base_gray)
-    if light_t.any():
-        light_t &= _non_halftone_light(top_gray)
     light_changed = light_b | light_t
     changed_ink = (dark_changed | light_changed) & valid_top & (~plain_cover)
     if not changed_ink.any():
@@ -765,7 +771,13 @@ def _trace_local_changed_ink(non_plain_cover, plain_cover, base_gray, top_gray, 
     dark_seed = seed & ((b_max5 < cl) | (t_max5 < cl))
     if dark_seed.any() and light_changed.any():
         d_dark = cv2.distanceTransform((~dark_seed).astype(np.uint8), cv2.DIST_L2, 3)
-        cand_light = (d_dark <= float(max(16, r * 4))) & light_changed & (~non_plain_cover) & valid_top
+        near_dark = (d_dark <= float(max(16, r * 4))) & (~non_plain_cover) & valid_top
+        cand_b, cand_t = near_dark & light_b, near_dark & light_t
+        if cand_b.any():
+            cand_b &= _non_halftone_light(base_gray)
+        if cand_t.any():
+            cand_t &= _non_halftone_light(top_gray)
+        cand_light = cand_b | cand_t
     else:
         cand_light = np.zeros_like(cand_dark)
     if not (cand_dark.any() or cand_light.any()):
@@ -902,8 +914,12 @@ def _collect_changed_glyph_cover(raw, translated, rooms, room_parents, ev, r, ws
             eval_bbox = _clip_bbox_to_valid(g_sub, g_bbox, ev.valid_top)
             if eval_bbox is None:
                 continue
-            sl_bbox = (sl[0].start, sl[0].stop, sl[1].start, sl[1].stop)
-            if _is_shifted_unchanged_art(nearby_s & ev.valid_top[sl], sl_bbox, ev.base_gray, ev.top_gray, strong_cnt):
+            if eval_bbox == g_bbox:
+                s_mask, s_bbox = nearby_s, (sl[0].start, sl[0].stop, sl[1].start, sl[1].stop)
+            else:
+                s_sl = (slice(eval_bbox[0], eval_bbox[1]), slice(eval_bbox[2], eval_bbox[3]))
+                s_mask, s_bbox = _roi_to_window(g_sub, g_bbox, s_sl) & ev.valid_top[s_sl], eval_bbox
+            if _is_shifted_unchanged_art(s_mask, s_bbox, ev.base_gray, ev.top_gray, strong_cnt):
                 continue
             if _is_contrast_only_unchanged(eval_bbox, ev.base_gray, ev.top_gray):
                 continue

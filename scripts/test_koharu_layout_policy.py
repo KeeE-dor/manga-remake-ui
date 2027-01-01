@@ -2360,6 +2360,39 @@ class LayoutBoundaryFixTests(unittest.TestCase):
         self.assertEqual(int(np.count_nonzero(mask[110:150, 38:78] >= 128)), 0)
         self.assertTrue((mask[120:132, 98:142] == 255).all())
 
+    def test_erased_halftone_sfx_on_white_paper_and_tiny_bubble_punctuation_preserved(self):
+        # (a) Halftone-filled SFX erased to solid white paper must NOT be treated as contrast-only unchanged
+        h, w = 160, 160
+        yy, xx = np.indices((h, w))
+        base = np.full((h, w, 3), 252, dtype=np.uint8)
+        top = base.copy()
+        dots = np.where(((yy // 2) + (xx // 2)) % 2 == 0, 235, 18).astype(np.uint8)
+        base[40:120, 48:112] = dots[40:120, 48:112, None]
+        bg = kl.cv2.cvtColor(base, kl.cv2.COLOR_RGB2GRAY)
+        tg = kl.cv2.cvtColor(top, kl.cv2.COLOR_RGB2GRAY)
+        self.assertFalse(kl._is_contrast_only_unchanged((44, 116, 52, 108), bg, tg))
+
+        # (b) Tiny 2x2 changed punctuation mark (sc=3..4, high seed ratio) inside plain bubble is preserved
+        b_mask = np.zeros((h, w), dtype=bool)
+        b_mask[12:148, 12:148] = True
+        b2 = np.full((h, w, 3), 252, dtype=np.uint8)
+        t2 = b2.copy()
+        for img in (b2, t2):
+            kl.cv2.rectangle(img, (12, 12), (148, 148), (15, 15, 15), 3)
+        kl.cv2.rectangle(b2, (60, 40), (70, 100), (15, 15, 15), -1)
+        kl.cv2.rectangle(t2, (48, 62), (82, 74), (15, 15, 15), -1)
+        # Tiny 2x2 dark punctuation dot (only 3 strong pixels) removed in top
+        b2[112:114, 96:98] = 15
+        b2[112, 96] = 252  # 3 dark pixels total (< 4)
+        g = np.zeros((h, w), dtype=bool)
+        g[40:100, 60:70] = True
+        mask, _ = kl.compose(
+            b2, t2, [[g], [], [b_mask], []], [[], [], [b_mask], []],
+            np.zeros((h, w), dtype=np.uint8), valid_bounds=np.ones((h, w), dtype=bool),
+            mask_coverage=kl.MASK_COVERAGE_TEXT_ONLY,
+        )
+        self.assertEqual(int(mask[113, 97]), 255)
+
 
 if __name__ == '__main__':
     unittest.main()
