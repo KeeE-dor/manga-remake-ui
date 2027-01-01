@@ -8,11 +8,10 @@ from uuid import uuid4
 from .workflow import PlanFailure
 from ..domain.config import AlgorithmId as Id
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
-from ..engines.match import load_rgb
 from ..pipeline.plan import BUILTINS, compile_plan
 from ..inference.manifest import compute_sha256_cached, load_models_manifest
 from ..pipeline import CancelToken
-from ..storage.files import atomic, config_dict, digest, image_bytes, json_bytes, log, project_bytes, read_json
+from ..storage.files import atomic, config_dict, digest, json_bytes, log, project_bytes, read_json
 
 VERSION = "p6.1"
 
@@ -40,7 +39,7 @@ def _paths(pair, root, cfg, action, suffix):
     rel = Path(a.relative_path).parent
     stem = a.display_name + suffix
     if action != "render":
-        ext = b.path.suffix if b.region.value == "full" else ".png"
+        ext = b.path.suffix
         outputs = {"copy": root / rel / (stem + ext)}
     else:
         outputs = _render_paths(root / "remake", rel, stem, cfg)
@@ -219,8 +218,7 @@ def _artifacts(job, layers, cfg, action):
     a, b = job.pair.raw, job.pair.top
     if action != "render":
         source = a if action == "reverse" else b
-        yield "copy", (source.path.read_bytes() if source.region.value == "full"
-                       else image_bytes(load_rgb(source)))
+        yield "copy", source.path.read_bytes()
         return
     encoder = BUILTINS.resolve("export", cfg.output.exporter_id)
     yield from encoder.factory(layers, cfg.output)

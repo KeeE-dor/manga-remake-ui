@@ -19,7 +19,7 @@ from ..engines.match import load_rgb
 from ..inference.device import emit_inference_log as log
 
 LIMIT = 256 * 1024 * 1024
-REGION = {CropRegion.FULL: "full", CropRegion.LEFT_HALF: "left", CropRegion.RIGHT_HALF: "right"}
+REGION = {CropRegion.FULL: "full"}
 
 
 def digest(path):
@@ -205,6 +205,8 @@ def open_project(path, *, expected_digest=None, expected_raw=None):
         if stream.read(1):
             raise ValueError("Trailing MRP bytes")
     meta = dict(line.split("=", 1) for line in header.decode().splitlines() if "=" in line)
+    if meta.get("raw_region", "full") != "full":
+        raise ValueError("不支持非整页工程，请使用原版本打开")
     raw = Path(meta.get("raw_path", ""))
     if expected_raw is not None and (
         raw != expected_raw.path.resolve()
@@ -216,9 +218,6 @@ def open_project(path, *, expected_digest=None, expected_raw=None):
         raw = path.parent / raw
     if not raw.is_file():
         raise FileNotFoundError(f"缺少工程原图 {raw.name}")
-    region = {v: k for k, v in REGION.items()}.get(meta.get("raw_region", "full"))
-    if not region:
-        raise ValueError("Unknown crop region")
     # load_rgb validates the exact bytes it decodes. Keep legacy standalone checks.
     fingerprint = digest(raw) if expected_raw is None else expected_raw.content_fingerprint
     if "raw_sha256" not in meta:
@@ -226,7 +225,7 @@ def open_project(path, *, expected_digest=None, expected_raw=None):
     elif meta["raw_sha256"] != fingerprint:
         log("error", "project_original_changed", reason="fingerprint_mismatch")
         raise ValueError("工程原图内容已改变 / Project original changed")
-    page = PageRef("raw", raw.name, raw.stem, fingerprint, region, raw)
+    page = PageRef("raw", raw.name, raw.stem, fingerprint, path=raw)
     size = (int(meta.get("width", 0)), int(meta.get("height", 0)))
 
     def read_base():

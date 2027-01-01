@@ -133,17 +133,37 @@ def test_settings_and_plan(setup):
     for directory in (raw,top):
         (directory/"子").mkdir()
         (directory/"子"/"一.png").write_bytes((directory/"一.png").read_bytes())
-    pages, _ = work.match(raw, top, "order", True)
+    pages, _ = work.match(raw, top, "order")
     plan = root/"remake"/"match_state.json"
     save_state(plan, match_state(pages, raw, top))
     loaded = read_plan(plan)
-    assert len(loaded) == 4
+    assert len(loaded) == 2
     jobs = batch.preflight(work, loaded, root, "copy")
-    assert len({j.paths["copy"] for j in jobs}) == 4
+    assert len({j.paths["copy"] for j in jobs}) == 2
     assert batch.execute(work, jobs, "copy")["ok"]
     pairs[0].raw.path.write_bytes(b"changed")
     with pytest.raises(EngineError):
         read_plan(plan)
+
+
+@pytest.mark.parametrize("key", ["raw_region", "matched_region"])
+def test_reject_partial_page_plan(setup, key):
+    _, pairs, root = setup
+    state = match_state(pairs, pairs[0].raw.path.parent, pairs[0].top.path.parent)
+    state["items"][0][key] = "RightHalf"
+    path = root / "match_state.json"
+    save_state(path, state)
+    with pytest.raises(ValueError, match="非整页"):
+        read_plan(path, isolate=True)
+
+
+def test_reject_partial_page_project(setup):
+    work, pairs, root = setup
+    data = files.project_bytes(work.render.return_value.layers, pairs[0].raw)
+    path = root / "old.mrp"
+    files.atomic(path, data.replace(b"raw_region=full", b"raw_region=left", 1))
+    with pytest.raises(ValueError, match="非整页"):
+        files.open_project(path)
 
 
 def test_legacy_and_corrupt(setup):

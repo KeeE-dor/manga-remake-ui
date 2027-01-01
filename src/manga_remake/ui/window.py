@@ -1863,7 +1863,7 @@ class Window(Editor, QMainWindow):
             if not all(p[:2]):
                 raise ValueError("请选择底图和顶图 / Choose both input folders")
             n("match")
-            return w.match(*p[:2], u["strategy"], False, pins, t, excluded_raw=removed,
+            return w.match(*p[:2], u["strategy"], manual=pins, token=t, excluded_raw=removed,
                            preview=lambda rows: self.pairingPreview.emit(t, rows), feature_folder=folder,
                            with_matrix=True)
 

@@ -608,8 +608,8 @@ def _load_baseline_real_samples(
         for f in real.get("target_availability", {}).get("files", [])
         if isinstance(f, dict) and f.get("anon_id")
     }
-    raw_idx = {p.content_fingerprint: p for p in scan_pages(raw_dir, "raw", split_spreads=False)}
-    top_idx = {p.content_fingerprint: p for p in scan_pages(top_dir, "top", split_spreads=False)}
+    raw_idx = {p.content_fingerprint: p for p in scan_pages(raw_dir, "raw")}
+    top_idx = {p.content_fingerprint: p for p in scan_pages(top_dir, "top")}
     loaded: list[BenchmarkSample] = []
     unverified: list[dict[str, str]] = []
     for entry in pages:

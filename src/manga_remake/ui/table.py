@@ -53,21 +53,15 @@ def thumb(page, size):
     return scaled.copy() if scaled.size() == source.size() else scaled
 
 
-def _page_label(page):
-    if page.region.value == "full":
-        return page.relative_path
-    return f"{page.relative_path} · {page.display_name}"
-
-
 def _table_display(owner, row, col, pair):
     if col == 0:
         return f"{row + 1:02d}"
     if col == 1:
-        return _page_label(pair.raw)
+        return pair.raw.relative_path
     if col == 3:
         if pair.decision.excluded:
             return owner.trx("已排除", "Excluded")
-        return _page_label(pair.top) if pair.top else owner.trx("未匹配", "Unmatched")
+        return pair.top.relative_path if pair.top else owner.trx("未匹配", "Unmatched")
     return ""
 
 

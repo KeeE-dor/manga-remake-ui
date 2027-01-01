@@ -8,13 +8,11 @@ from PIL import Image
 from PyQt6.QtCore import QModelIndex, QPersistentModelIndex
 
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
-from ..domain.types import CropRegion
 from ..engines.match import load_rgb
 
 
 def thumbnail_rgb(page, size):
-    # Keep the full-resolution decoder and original split point for spreads.
-    if page.region != CropRegion.FULL or page.path.suffix.lower() not in (".jpg", ".jpeg"):
+    if page.path.suffix.lower() not in (".jpg", ".jpeg"):
         return load_rgb(page)
     data = page.path.read_bytes()
     if sha256(data).hexdigest() != page.content_fingerprint:

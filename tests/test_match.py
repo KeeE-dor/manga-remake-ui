@@ -9,8 +9,8 @@ from PIL import Image
 
 from manga_remake.domain.config import ConfigV2, AlgorithmId
 from manga_remake.domain.errors import EngineError
-from manga_remake.domain.types import PageRef, MatchStatus, CropRegion, ReadingDirection
-from manga_remake.engines.match import (assign, simple_match, hungarian, scan_pages, regions,
+from manga_remake.domain.types import PageRef, MatchStatus
+from manga_remake.engines.match import (assign, simple_match, hungarian, scan_pages,
                                          load_rgb, MatchEngine, ManualPairs, changed_pages)
 from manga_remake.pipeline.cache import BoundedMemoryCache
 from manga_remake.pipeline.runner import SerialPipelineRunner
@@ -28,21 +28,17 @@ def image(path, w=5, h=3, x=1):
     return rgb
 
 
-def test_scan_split_and_recombine(tmp_path):
+def test_scan_keeps_landscape_pages_intact(tmp_path):
     base = tmp_path / "[日本 語] 底图"
     for name in ("第10.png", "第02.png", "第2.png", "remake_output/1.png", "export/1.png",
                  "__MACOSX/1.png", ".hidden.png", "A/1.png"):
         original = image(base / name)
-    opts = dict(output_dirs=[base/"export"], split_spreads=False)
+    opts = dict(output_dirs=[base/"export"])
     raw = scan_pages(base, "a", **opts)
     assert [p.display_name for p in raw] == ["第2","第02","第10"]
     assert len(scan_pages(base, "a", recursive=True, **opts)) == 4
-    split = scan_pages(base, "a", preserve_single_cover=True)
-    first, right, left = split[:3]
-    assert first == raw[0] and right.page_id != left.page_id
-    assert regions(right, False) == (raw[1],)
-    assert regions(raw[1], direction=ReadingDirection.LEFT_TO_RIGHT)[0].region == CropRegion.LEFT_HALF
-    assert np.array_equal(np.hstack([load_rgb(left),load_rgb(right)]),original)
+    first = raw[0]
+    assert np.array_equal(load_rgb(first), original)
     image(first.path,x=9)
     with pytest.raises(EngineError):
         load_rgb(first)
@@ -130,6 +126,7 @@ class Manager:
 
 def test_recompute_invalidates_only_changed_features(tmp_path):
     image(tmp_path/"a.png")
+    image(tmp_path/"b.png", x=2)
     raw = scan_pages(tmp_path,"a")
     top = scan_pages(tmp_path,"b")
     engine = MatchEngine(Manager())
@@ -148,7 +145,7 @@ def test_recompute_invalidates_only_changed_features(tmp_path):
     raw = scan_pages(tmp_path,"a")
     top = scan_pages(tmp_path,"b")
     run(cfg)
-    assert engine.extracted==6
+    assert engine.extracted==5
     token = CancelToken()
     token.cancel()
     with pytest.raises(EngineError):
@@ -195,15 +192,13 @@ def _rt_pair(root, raw_name='001.png', top_name='汉化.JPG'):
 def test_rename_top_plan_apply_safety_and_rollback(tmp_path, monkeypatch):
     from manga_remake.application import rename_top
     from manga_remake.application.rename_top import apply_renames, plan_renames
-    from manga_remake.domain.types import CropRegion, MatchStatus
+    from manga_remake.domain.types import MatchStatus
     from manga_remake.storage.files import digest
 
     pair = _rt_pair(tmp_path, '卷.01.png')
-    other = replace(pair, raw=replace(pair.raw, region=CropRegion.LEFT_HALF),
-                    top=replace(pair.top, region=CropRegion.LEFT_HALF))
     src = pair.top.path
     dst = src.with_name('卷.01.JPG')
-    plan = plan_renames([pair, other])
+    plan = plan_renames([pair, pair])
     assert plan == {src: dst} and not dst.exists()
     apply_renames(plan)
     assert not src.exists() and digest(dst) == pair.top.content_fingerprint

@@ -72,13 +72,6 @@ def _require_bool_2d(
 
 class CropRegion(str, Enum):
     FULL = "full"
-    RIGHT_HALF = "right_half"
-    LEFT_HALF = "left_half"
-
-
-class ReadingDirection(str, Enum):
-    RIGHT_TO_LEFT = "right_to_left"
-    LEFT_TO_RIGHT = "left_to_right"
 
 
 class CoordinateSpace(str, Enum):

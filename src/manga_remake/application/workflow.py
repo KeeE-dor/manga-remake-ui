@@ -16,7 +16,7 @@ from ..inference.manifest import resolve_models_dir
 from ..pipeline import BoundedMemoryCache, CancelToken, SerialPipelineRunner
 from ..storage.files import atomic, digest, json_bytes, read_json, log
 
-REGIONS = {CropRegion.FULL: "Full", CropRegion.RIGHT_HALF: "RightHalf", CropRegion.LEFT_HALF: "LeftHalf"}
+REGIONS = {CropRegion.FULL: "Full"}
 
 
 def _match_progress(callback):
@@ -101,17 +101,15 @@ def _plan_pair(row, raws, candidates, excluded):
 def read_plan(path, *, isolate=False):
     path = Path(path).resolve()
     state = read_json(path)
+    regions = [r.get(k) for r in state["items"] for k in ("raw_region", "matched_region")]
+    regions.extend(e["region"] for e in state.get("excluded", []))
+    if any(region not in (None, "Full") for region in regions):
+        raise ValueError("匹配方案包含非整页记录，请重新匹配")
     raw = Path(state.get("raw_dir", path.parent.parent))
     tops = Path(state["candidate_dir"])
     def index(root, side):
-        pages = scan_pages(root, side, recursive=True, split_spreads=False, skip_unreadable=isolate)
-        from ..engines.match import regions
-        rows = {}
-        for p in pages:
-            rows[p.relative_path, "Full"] = p
-            for half in regions(p):
-                rows[p.relative_path, REGIONS[half.region]] = half
-        return rows
+        pages = scan_pages(root, side, recursive=True, skip_unreadable=isolate)
+        return {(p.relative_path, "Full"): p for p in pages}
     raws, candidates = index(raw, "raw"), index(tops, "top")
     excluded = {(Path(e["relative_path"]).as_posix(), e["region"]) for e in state.get("excluded", [])}
     pairs = []
@@ -162,10 +160,10 @@ class Workspace:
         self.manager = self.layout = self.graph = None
         self.match_cache = BoundedMemoryCache(max_entries=4096)
 
-    def match(self, raw, top, strategy, split=False, manual=None, token=None, outputs=(), *,
+    def match(self, raw, top, strategy, *, manual=None, token=None, outputs=(),
               excluded_raw=(), preview=None, feature_folder=None, with_matrix=False):
         m = self.runner.config.matching
-        opts = dict(split_spreads=split, output_dirs=outputs, cancel_token=token)
+        opts = dict(output_dirs=outputs, cancel_token=token)
         steps = Steps(self.runner.config, token, PipelineStage.SCAN)
         report = _match_progress(self.runner.progress)
         early = (preview is not None and strategy in ("name", "order")
@@ -193,7 +191,7 @@ class Workspace:
             labels = {page.page_id: page.display_name for page in candidates}
             preview(tuple((page.display_name, labels.get(d.matched_page, ""))
                           for page, d in zip(pages, decisions, strict=True)))
-            pages, candidates = fingerprint_pages(pages, candidates, token, split)
+            pages, candidates = fingerprint_pages(pages, candidates, token)
         lookup = {p.page_id: p for p in candidates}
         pairs = [Pair(a, lookup.get(d.matched_page), d) for a, d in zip(pages, decisions, strict=True)]
         if with_matrix:

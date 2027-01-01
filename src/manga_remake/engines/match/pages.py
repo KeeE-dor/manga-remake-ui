@@ -1,4 +1,4 @@
-"""Stable page identities, natural file ordering and reversible spread views."""
+"""Stable page identities, natural file ordering."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import file_digest, sha256
@@ -8,10 +8,9 @@ import re
 import unicodedata
 
 import numpy as np
-from PIL import Image
 
 from ...domain.errors import EngineError, ErrorCode, PipelineStage
-from ...domain.types import CropRegion, PageRef, ReadingDirection
+from ...domain.types import PageRef
 from ...inference.device import emit_inference_log
 
 EXCLUDED = frozenset(("remake", "remake_projects", "remake_output", "remake_psd",
@@ -39,17 +38,7 @@ def _paths(directory, recursive, outputs):
             yield path
 
 
-def regions(page, split=True, direction=ReadingDirection.RIGHT_TO_LEFT):
-    stem = Path(page.relative_path).stem
-    if not split:
-        return (replace(page, region=CropRegion.FULL, display_name=stem),)
-    order = [CropRegion.RIGHT_HALF, CropRegion.LEFT_HALF]
-    if ReadingDirection(direction) == ReadingDirection.LEFT_TO_RIGHT:
-        order.reverse()
-    return tuple(replace(page, region=r, display_name=f"{stem}_{n}") for n, r in enumerate(order, 1))
-
-
-def _scan_one(idx, path, split_candidate, cancel_token, skip_unreadable, metadata_only=False):
+def _scan_one(idx, path, cancel_token, skip_unreadable, metadata_only=False):
     if cancel_token:
         cancel_token.check_cancelled(PipelineStage.SCAN)
     try:
@@ -61,23 +50,17 @@ def _scan_one(idx, path, split_candidate, cancel_token, skip_unreadable, metadat
         if not skip_unreadable:
             raise
         emit_inference_log("warning", "plan_file_unreadable", reason=type(exc).__name__)
-        return idx, None, False
-    split = split_candidate
-    if split:
-        with Image.open(path) as img:
-            split = img.width > img.height
-    return idx, digest, split
+        return idx, None
+    return idx, digest
 
 
-def _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, skip_unreadable, report, metadata_only):
-    total = len(paths)
+def _scan_parallel(paths, cancel_token, skip_unreadable, report, metadata_only):
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
         futures = [
             pool.submit(
                 _scan_one,
                 idx,
                 path,
-                split_spreads and not (preserve_single_cover and idx == 0 and total > 1),
                 cancel_token,
                 skip_unreadable,
                 metadata_only,
@@ -98,8 +81,7 @@ def _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token, sk
             raise
 
 
-def scan_pages(directory, root_id, *, recursive=False, split_spreads=True,
-               preserve_single_cover=False, direction=ReadingDirection.RIGHT_TO_LEFT,
+def scan_pages(directory, root_id, *, recursive=False,
                output_dirs=(), cancel_token=None, skip_unreadable=False, progress=None, metadata_only=False):
     root = Path(directory).resolve(strict=True)
     outputs = {Path(p).resolve() for p in output_dirs}
@@ -116,41 +98,36 @@ def scan_pages(directory, root_id, *, recursive=False, split_spreads=True,
     if total >= 4:
         if cancel_token:
             cancel_token.check_cancelled(PipelineStage.SCAN)
-        entries = _scan_parallel(paths, split_spreads, preserve_single_cover, cancel_token,
+        entries = _scan_parallel(paths, cancel_token,
                                  skip_unreadable, report, metadata_only)
     else:
         entries = []
         for idx, path in enumerate(paths):
             report(idx)
-            split = split_spreads and not (preserve_single_cover and idx == 0 and total > 1)
-            entries.append(_scan_one(idx, path, split, cancel_token, skip_unreadable, metadata_only))
+            entries.append(_scan_one(idx, path, cancel_token, skip_unreadable, metadata_only))
     result = []
-    for idx, digest, split in entries:
+    for idx, digest in entries:
         if digest is None:
             continue
         path = paths[idx]
         page = PageRef(root_id, path.relative_to(root).as_posix(), path.stem, digest, path=path)
-        result.extend(regions(page, split, direction))
+        result.append(page)
     emit_inference_log("info", "pages_scanned", files=total, regions=len(result))
     return tuple(result)
 
 
-def fingerprint_pages(pages, candidates, token, split):
+def fingerprint_pages(pages, candidates, token):
     """Finish the read-only name preview before publishing usable PageRefs."""
     paths = dict.fromkeys(p.path for p in (*pages, *candidates))
 
     def fingerprint(path):
-        _, digest, spread = _scan_one(0, path, split, token, False)
-        return digest, spread
+        return _scan_one(0, path, token, False)[1]
 
     with ThreadPoolExecutor(max_workers=4, thread_name_prefix="page-digest") as pool:
         results = dict(zip(paths, pool.map(fingerprint, paths), strict=True))
 
     def verified(page):
-        digest, spread = results[page.path]
-        if spread != (page.region != CropRegion.FULL):
-            raise EngineError(PipelineStage.SCAN, ErrorCode.INPUT_CHANGED, "Spread changed during scan")
-        return replace(page, content_fingerprint=digest)
+        return replace(page, content_fingerprint=results[page.path])
 
     return tuple(map(verified, pages)), tuple(map(verified, candidates))
 
@@ -163,11 +140,6 @@ def load_rgb(page):
     rgb = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
     if rgb is None:
         raise EngineError(PipelineStage.MATCH, ErrorCode.IO, "Page decode failed")
-    mid = rgb.shape[1] // 2
-    if page.region == CropRegion.LEFT_HALF:
-        rgb = rgb[:, :mid]
-    elif page.region == CropRegion.RIGHT_HALF:
-        rgb = rgb[:, mid:]
     return cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
 
 
@@ -179,5 +151,4 @@ def _normalize(text):
 
 def name_key(page):
     rel = Path(page.relative_path)
-    suffix = {CropRegion.FULL: "", CropRegion.RIGHT_HALF: "_1", CropRegion.LEFT_HALF: "_2"}
-    return _normalize(rel.stem + suffix[page.region]), _normalize("/".join(rel.parts[:-1]))
+    return _normalize(rel.stem), _normalize("/".join(rel.parts[:-1]))

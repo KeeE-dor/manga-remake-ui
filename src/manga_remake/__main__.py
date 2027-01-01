@@ -45,7 +45,6 @@ def parser():
             p.add_argument("--raw", required=True, type=Path)
             p.add_argument("--top", required=True, type=Path)
             p.add_argument("--strategy", choices=("name", "order", "model"), default="model")
-            p.add_argument("--split", action="store_true")
             p.add_argument("--plan", type=Path, required=True)
         if name == "render":
             p.add_argument("--plan", type=Path, required=True)
@@ -128,7 +127,7 @@ def run(args):
         if args.cmd == "match":
             if args.plan.exists():
                 raise FileExistsError(args.plan.name)
-            pairs, _ = work.match(args.raw, args.top, args.strategy, args.split)
+            pairs, _ = work.match(args.raw, args.top, args.strategy)
             plan = match_state(pairs, args.raw, args.top)
             save_state(args.plan, plan)
             return dict(ok=True, pages=len(pairs), paired=sum(p.top is not None for p in pairs))

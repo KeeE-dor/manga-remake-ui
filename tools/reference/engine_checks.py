@@ -19,7 +19,7 @@ def inventory(root, raw_dir, top_dir, baseline_path):
     if not rust["pages"] or _git_head_sha(root) != rust["rs_git_head"]:
         raise ValueError("Rust version or fixture manifest mismatch")
     def ordered(directory, side):
-        pages = scan_pages(directory, side, split_spreads=False)
+        pages = scan_pages(directory, side)
         index = {p.content_fingerprint:p for p in pages}
         if len(index) != len(pages):
             raise ValueError("Duplicate input fingerprints need explicit disambiguation")
