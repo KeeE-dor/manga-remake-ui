@@ -234,3 +234,53 @@ def test_imagenet_letterbox_black_pad_lanczos_half_up_and_dinov2_l2() -> None:
         l2_normalize_embeddings(np.zeros((1, 4), dtype=np.float32))
     with pytest.raises(ValueError, match="non-finite"):
         l2_normalize_embeddings(np.array([[1.0, np.nan]], dtype=np.float32))
+
+
+# --- Consolidated from test_cpu_runtime.py ---
+
+def test_cpu_runtime_hybrid_cores_padded_buffer_and_cache():
+    from dataclasses import replace
+    import struct
+    from manga_remake.domain.config import ConfigV2
+    from manga_remake.domain.errors import EngineError, PipelineStage
+    from manga_remake.inference.cpu_policy import _performance_cores
+    from manga_remake.inference.preprocess import preprocess_ctd_1024_rgb
+    from manga_remake.pipeline.cache import BoundedMemoryCache
+    from manga_remake.pipeline.operations import ImageSteps
+    from manga_remake.pipeline.stage import StageContext, StageSpec
+
+    def entry(core, efficiency):
+        return struct.pack("<II4xHxB2xBB12x", 32, 0, 0, core, efficiency, 0)
+
+    assert _performance_cores(entry(0, 1) * 2 + entry(1, 1) + entry(2, 0)) == 2
+    assert _performance_cores(bytes(32)) == 0
+
+    out = np.full((1, 3, 32, 32), np.nan, np.float32)
+    for shape in ((32, 32), (16, 32), (64, 15)):
+        image = np.full((*shape, 3), 73, np.uint8)
+        actual, meta = preprocess_ctd_1024_rgb(image, 32, out=out)
+        assert actual is out
+        _, _, h, w = meta[0]
+        assert not actual[:, :, h:, :].any() and not actual[:, :, :, w:].any()
+
+    cfg = replace(ConfigV2(), resource=replace(ConfigV2().resource, use_gpu_directml=False))
+    ctx = StageContext(cfg, cache=BoundedMemoryCache())
+    spec = StageSpec("align.geometry", "model-v1", PipelineStage.ALIGN, (), ())
+    image = np.zeros((4, 4, 3), np.uint8)
+    calls = []
+
+    def run(params=(32,), stage=spec):
+        steps = ImageSteps(ctx, stage)
+        res = steps.run_image("ctd.base", image, params, lambda: (calls.append(1) or image[:, :, 0].copy()))
+        steps.commit()
+        return res
+
+    run()[:] = 9
+    assert not run().any() and len(calls) == 1
+    run((64,))
+    ctx.refresh = True
+    run()
+    assert len(calls) == 3
+    ctx.cancel_token.cancel()
+    with pytest.raises(EngineError):
+        run()

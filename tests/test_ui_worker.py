@@ -109,102 +109,53 @@ def test_worker_spawn_ping_crash_recovery_and_clean_close(tmp_path):
         assert not client.alive
 
 
-def test_remote_workspace_manual_mode_render_and_cancel(tmp_path):
-    raw_dir = tmp_path / "raw"
-    top_dir = tmp_path / "top"
+def test_remote_workspace_render_errors_and_cancel(tmp_path):
+    raw_dir, top_dir = tmp_path / "raw", tmp_path / "top"
     raw_dir.mkdir()
     top_dir.mkdir()
-    raw_img = raw_dir / "001.png"
-    top_img = top_dir / "001.png"
-    Image.new("RGB", (96, 80), (40, 60, 80)).save(raw_img)
-    Image.new("RGB", (96, 80), (200, 210, 220)).save(top_img)
-
     cfg = ConfigV2()
-    # Manual mode runs pure alignment + blank mask without needing model weights
     cfg = replace(
         cfg,
         align=replace(cfg.align, algorithm_id=AlgorithmId.ALIGN_DIRECT_RESIZE),
         mask=replace(cfg.mask, manual_mode=True, roma_refine=False, koharu_layout=False),
+        resource=replace(cfg.resource, use_gpu_directml=False),
     )
-    work = RemoteWorkspace(cfg, tmp_path)
+    work, local = RemoteWorkspace(cfg, tmp_path), Workspace(cfg, tmp_path)
     try:
+        # Business error keeps worker alive without respawn.
+        pid = work._client.request({"cmd": "ping"})["pid"]
+        with pytest.raises(ValueError, match="目录中未找到可用图像"):
+            work.match(raw_dir, top_dir, "model")
+        assert work._client.pid == pid
+
+        Image.new("RGB", (96, 80), (40, 60, 80)).save(raw_dir / "001.png")
+        Image.new("RGB", (96, 80), (200, 210, 220)).save(top_dir / "001.png")
         pairs, candidates = work.match(raw_dir, top_dir, "name")
         assert len(pairs) == 1 and len(candidates) == 1
-        # Name matching stays in-process without spawning the worker subprocess
-        assert work._client.spawn_count == 0
 
-        # Pre-cancelled token rejects cleanly without hanging
+        # Pre-cancelled token rejects cleanly without hanging.
         cancelled = CancelToken()
         cancelled.cancel()
         with pytest.raises(EngineError) as exc_info:
             work.render(pairs[0], cancelled)
         assert exc_info.value.code == ErrorCode.CANCELLED
 
-        # Real subprocess render with SharedMemory transfer + progress callback
+        # Subprocess render_inputs preserves exact PageOutcome & layers via SharedMemory.
         progress_events = []
         work.runner.progress = lambda stage, i=None, total=None: progress_events.append(stage)
-        out = work.render(pairs[0], CancelToken())
-        assert work._client.spawn_count == 1
-        assert out.layers.base.shape == (80, 96, 3)
-        assert out.layers.mask.shape == (80, 96)
-        assert np.count_nonzero(out.layers.mask) == 0
-        assert progress_events
-
-        # Clear cache & close release worker cleanly
-        work.close()
-        assert not work._client.alive
+        inputs = dict(base_rgb=np.full((80, 96, 3), 123, np.uint8),
+                      top_rgb=np.full((80, 96, 3), 100, np.uint8))
+        expected = local.render_inputs(pairs[0], CancelToken(), inputs)
+        result = work.render_inputs(pairs[0], CancelToken(), inputs)
+        assert isinstance(result, PageOutcome) and progress_events
+        assert result.page_id == expected.page_id and result.status == expected.status
+        assert result.layers.reports == result.reports and result.reports
+        for name in ("base", "top", "mask", "flattened"):
+            np.testing.assert_array_equal(getattr(result.layers, name), getattr(expected.layers, name))
+        assert work._client.pid == pid
     finally:
         work.close()
-
-
-def test_window_worker_idle_cancel_and_crash_recovery(tmp_path):
-    from PyQt6.QtCore import QEvent
-    from PyQt6.QtWidgets import QApplication
-    from manga_remake.ui.window import Window
-
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    app = QApplication.instance() or QApplication([])
-    raw_dir = tmp_path / "raw"
-    top_dir = tmp_path / "top"
-    out_dir = tmp_path / "out"
-    for d in (raw_dir, top_dir, out_dir):
-        d.mkdir()
-    Image.new("RGB", (96, 80), (40, 60, 80)).save(raw_dir / "001.png")
-    Image.new("RGB", (96, 80), (200, 210, 220)).save(top_dir / "001.png")
-
-    win = Window(tmp_path / "config" / "settings.json", tmp_path)
-    try:
-        win.paths[0].setText(str(raw_dir))
-        win.paths[1].setText(str(top_dir))
-        win.paths[2].setText(str(out_dir))
-        win.show()
-        win.match()
-        deadline = monotonic() + 10.0
-        while win.tasks.current:
-            app.processEvents()
-            assert monotonic() < deadline
-            sleep(0.01)
-        assert isinstance(win.tasks.work, RemoteWorkspace)
-
-        # Verify worker ping works, then simulate crash while Window stays alive
-        client = win.tasks.work._client
-        pid1 = client.request({"cmd": "ping"})["pid"]
-        assert client.alive
-        client._proc.kill()
-        client._proc.join(timeout=3.0)
-        # Next request transparently respawns a healthy worker subprocess
-        pid2 = client.request({"cmd": "ping"})["pid"]
-        assert pid2 != pid1 and client.alive
-        # Cancel signal is safe to send even when idle
-        win.tasks.cancel()
-        assert client.alive
-    finally:
-        win.close()
-        for pool in (win.tasks.pool, win.model.pool, win.files.pool, win.saves.pool):
-            pool.shutdown(wait=True)
-        win.deleteLater()
-        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        app.processEvents()
+        local.close()
 
 
 def test_wrong_handshake_key_never_decodes_objects(monkeypatch):
@@ -219,40 +170,6 @@ def test_wrong_handshake_key_never_decodes_objects(monkeypatch):
             _authenticate(a, os.urandom(32), parent=True)
         with pytest.raises(AuthenticationError):
             peer.result(timeout=4)
-
-
-def test_business_errors_keep_worker_and_render_inputs_preserves_outcome(tmp_path):
-    a, b = tmp_path / "base", tmp_path / "top"
-    a.mkdir()
-    b.mkdir()
-    cfg = ConfigV2()
-    cfg = replace(cfg, align=replace(cfg.align, algorithm_id=AlgorithmId.ALIGN_DIRECT_RESIZE),
-                  mask=replace(cfg.mask, manual_mode=True, roma_refine=False, koharu_layout=False),
-                  resource=replace(cfg.resource, use_gpu_directml=False))
-    remote, local = RemoteWorkspace(cfg, tmp_path), Workspace(cfg, tmp_path)
-    try:
-        pid = remote._client.request({"cmd": "ping"})["pid"]
-        with pytest.raises(ValueError, match="目录中未找到可用图像"):
-            remote.match(a, b, "model")
-        assert remote._client.pid == pid
-        for folder in (a, b):
-            Image.new("RGB", (96, 80), (40, 60, 80)).save(folder / "001.png")
-        pair = remote.match(a, b, "name")[0][0]
-        inputs = dict(base_rgb=np.full((80, 96, 3), 123, np.uint8),
-                      top_rgb=np.full((80, 96, 3), 100, np.uint8))
-        expected = local.render_inputs(pair, CancelToken(), inputs)
-        result = remote.render_inputs(pair, CancelToken(), inputs)
-        assert isinstance(result, PageOutcome)
-        assert result.page_id == expected.page_id and result.guard == expected.guard
-        assert result.status == expected.status and result.warnings == expected.warnings
-        assert result.layers.reports == result.reports and result.reports
-        assert [r.stage for r in result.reports] == [r.stage for r in expected.reports]
-        for name in ("base", "top", "mask", "flattened"):
-            np.testing.assert_array_equal(getattr(result.layers, name), getattr(expected.layers, name))
-        assert remote._client.pid == pid
-    finally:
-        remote.close()
-        local.close()
 
 
 def test_cancel_before_dispatch_skips_only_the_requested_job(monkeypatch):

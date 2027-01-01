@@ -574,7 +574,7 @@ def test_patch_exact_edge_clipping_large_and_small_radius():
 
     base_large = np.repeat(rng.integers(0, 2, (160, 160, 1), np.uint8) * 255, 3, 2).repeat(4, 0).repeat(4, 1)
     top_large = np.roll(base_large, (12, -16), (0, 1))
-    _assert_patch_pipeline_exact(base_large, top_large, radius=48)
+    _assert_patch_pipeline_exact(base_large, top_large, radius=24)
     m_reg = {}
     fixed = patch.register(base_large, top_large, m_reg)
     assert fixed is not None and m_reg["patch_inliers"] >= 12

@@ -231,3 +231,131 @@ def test_sharpen_then_clean_follows_reference(level, legacy):
     cfg = ConfigV2(align=replace(ConfigV2().align, top_sharpen=level))
     metrics = compare_case(legacy, fixed(sample), cfg, {"valid": sample.valid_bounds})
     assert metrics["passed"]
+
+
+# --- Consolidated from test_blend.py, test_mask_ctd.py, test_always_tiled.py, test_mask_pixels.py ---
+
+def test_blend_soft_alpha_rounding_bounds_and_manual_mask():
+    from manga_remake.domain.errors import EngineError
+    from manga_remake.domain.types import MaskResult, PageLayers
+    from manga_remake.engines.blend import BlendEngine, apply_manual_mask, blend_soft_alpha
+
+    alpha = np.arange(256, dtype=np.uint8)[None, :]
+    base = np.full((1, 256, 3), [0, 100, 255], np.uint8)
+    top = np.full_like(base, [255, 200, 0])
+    expected = [[[(x * (255 - a) + y * a + 127) // 255 for x, y in ((0, 255), (100, 200), (255, 0))]
+                 for a in range(256)]]
+    np.testing.assert_array_equal(blend_soft_alpha(base, top, alpha), expected)
+
+    # Mismatched bounds and invalid dtype.
+    b4 = np.full((4, 4, 3), [0, 100, 200], np.uint8)
+    t3 = np.full((3, 2, 3), [255, 200, 0], np.uint8)
+    m2 = np.full((2, 3), 128, np.uint8)
+    m2[0, :2] = 0, 255
+    out = blend_soft_alpha(b4, t3, m2)
+    assert out[0, 0].tolist() == [0, 100, 200] and out[0, 1].tolist() == [255, 200, 0]
+    np.testing.assert_array_equal(out[2:], b4[2:])
+    with pytest.raises(EngineError):
+        blend_soft_alpha(b4, t3, m2.astype(float))
+
+    # Manual soft mask preserves snapshot immutability; absent automatic mask rejected.
+    old = PageLayers(np.zeros((1, 6, 3), np.uint8), np.full((1, 6, 3), 255, np.uint8), np.zeros((1, 6), np.uint8))
+    soft = np.array([[0, 1, 127, 128, 254, 255]], np.uint8)
+    edited = apply_manual_mask(old, soft)
+    np.testing.assert_array_equal(edited.flattened[..., 0], soft)
+    soft.fill(0)
+    assert edited.edit_version == 1 and edited.mask[0, 2] == 127 and old.edit_version == 0
+    with pytest.raises(EngineError):
+        BlendEngine().run(dict(base_rgb=b4[:2, :2], processed_top=255 - b4[:2, :2],
+                               mask_result=MaskResult(None, None, None, "auto", (2, 2))),
+                          StageContext(ConfigV2()))
+
+
+@pytest.mark.parametrize("shape", [(32, 48), (640, 800), (1024, 1024), (1100, 1400)])
+def test_ctd_always_tiled_and_prob_contracts(monkeypatch, shape):
+    from manga_remake.inference import ctd
+
+    image = np.zeros((*shape, 3), np.uint8)
+    local = np.full(shape, 123, np.uint8)
+    tiled = Mock(return_value=local)
+    whole = Mock(return_value=np.zeros(shape, np.uint8))
+    monkeypatch.setattr(ctd, "_tiled", tiled)
+    monkeypatch.setattr(ctd, "_predict", whole)
+    result = ctd.predict_prob_map(None, image, small_text_enhancement=False,
+                                  tiled_inference=False, tile_size=64, tile_overlap=0)
+    tiled.assert_called_once_with(None, image, tile_size=1024, tile_overlap=192)
+    np.testing.assert_array_equal(result, local)
+    assert whole.call_count == int(max(shape) > 1024)
+
+
+def test_ctd_overlap_ramp_and_malformed_channels():
+    from manga_remake.inference.ctd import _tiled, predict_prob_map
+
+    class _Session:
+        def __init__(self, levels):
+            self.levels = iter(levels)
+            self.calls = 0
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="rgb")]
+
+        def run(self, names, inputs):
+            assert names == ["seg"] and inputs["rgb"].shape == (1, 3, 1024, 1024)
+            self.calls += 1
+            return [np.full((1, 1, 1024, 1024), next(self.levels), np.float32)]
+
+    s = _Session([0, 1])
+    actual = _tiled(s, np.zeros((64, 112, 3), np.uint8), tile_size=64, tile_overlap=16)
+    expected = np.repeat([0, *range(15, 241, 15), 255], [48, *([1] * 16), 48])
+    assert s.calls == 2
+    np.testing.assert_array_equal(actual, np.broadcast_to(expected, actual.shape))
+
+    bad = _Session([])
+    bad.run = lambda *_: [np.zeros((1, 2, 1024, 1024), np.float32)]
+    with pytest.raises(ValueError, match="Invalid CTD"):
+        predict_prob_map(bad, np.zeros((12, 10, 3), np.uint8), tiled_inference=False)
+
+
+def test_mask_expand_px_morphology_config_and_fallback():
+    from manga_remake.domain.config import load_config_dict
+    from manga_remake.domain.errors import EngineError
+    from manga_remake.engines.mask.engine import _coverage
+    from manga_remake.layout.mask import adjust_mask_pixels, compose_result
+    from manga_remake.pipeline.cache import align_params_fingerprint, mask_params_fingerprint
+    from manga_remake.pipeline.operations import Steps
+    from manga_remake.storage.files import config_dict
+
+    mask = np.zeros((31, 31), np.uint8)
+    mask[10:21, 10:21] = 255
+    valid = np.ones(mask.shape, bool)
+    assert adjust_mask_pixels(mask, 0, valid) is mask
+    grow = adjust_mask_pixels(mask, 3, valid)
+    shrink = adjust_mask_pixels(mask, -3, valid)
+    assert np.count_nonzero(grow) > np.count_nonzero(mask) > np.count_nonzero(shrink)
+    valid[:, :10] = False
+    assert not adjust_mask_pixels(mask, 3, valid)[:, :10].any()
+
+    cfg = ConfigV2()
+    changed = replace(cfg, mask=replace(cfg.mask, mask_expand_px=-3))
+    assert load_config_dict(config_dict(changed)).mask.mask_expand_px == -3
+    assert align_params_fingerprint(changed) == align_params_fingerprint(cfg)
+    assert mask_params_fingerprint(changed) != mask_params_fingerprint(cfg)
+    for bad in (True, 1.5, "3", -65, 65):
+        with pytest.raises(EngineError):
+            load_config_dict({"version": 2, "mask": {"mask_expand_px": bad}})
+
+    s = build_synthetic_scenarios()["text_shift"]
+    old = compose_result(s.base, s.top, s.raw_objs, s.top_objs, s.prior, s.valid_bounds, 1)[0]
+    small = compose_result(s.base, s.top, s.raw_objs, s.top_objs, s.prior, s.valid_bounds, 1, mask_expand_px=-3)[0]
+    assert np.count_nonzero(small) < np.count_nonzero(old)
+
+    prior = np.zeros((41, 41), np.uint8)
+    prior[20, 20] = 255
+    aligned = SimpleNamespace(warped_prior=prior, route="ctd_direct", valid_mask=np.ones(prior.shape, bool))
+    areas = [
+        np.count_nonzero(_coverage({"detection_failure": None},
+                                   StageContext(replace(cfg, mask=replace(cfg.mask, mask_expand_px=px))),
+                                   aligned, prior.shape, Steps(cfg), {})[0])
+        for px in (-8, 0, 3)
+    ]
+    assert areas[0] == 0 < areas[1] < areas[2]

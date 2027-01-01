@@ -171,3 +171,99 @@ def test_workspace_reuses_features_across_thresholds(tmp_path):
     image(tmp_path/"a.png", x=5)
     work.match(tmp_path, tmp_path, "model")
     assert manager.run_batch.call_count == 2
+
+
+# --- Consolidated from test_rename_top.py and test_match_progress.py ---
+
+def _rt_page(path, role):
+    from manga_remake.domain.types import PageRef
+    from manga_remake.storage.files import digest
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        path.write_bytes(path.name.encode())
+    return PageRef(role, path.name, path.stem, digest(path), path=path)
+
+
+def _rt_pair(root, raw_name='001.png', top_name='汉化.JPG'):
+    from manga_remake.application.workflow import Pair
+    from manga_remake.domain.types import MatchSource, MatchStatus, PairDecision
+    raw = _rt_page(root / 'base' / raw_name, 'raw')
+    top = _rt_page(root / 'top' / top_name, 'top')
+    return Pair(raw, top, PairDecision(raw.page_id, top.page_id, MatchSource.BY_ORDER, MatchStatus.CONFIRMED))
+
+
+def test_rename_top_plan_apply_safety_and_rollback(tmp_path, monkeypatch):
+    from manga_remake.application import rename_top
+    from manga_remake.application.rename_top import apply_renames, plan_renames
+    from manga_remake.domain.types import CropRegion, MatchStatus
+    from manga_remake.storage.files import digest
+
+    pair = _rt_pair(tmp_path, '卷.01.png')
+    other = replace(pair, raw=replace(pair.raw, region=CropRegion.LEFT_HALF),
+                    top=replace(pair.top, region=CropRegion.LEFT_HALF))
+    src = pair.top.path
+    dst = src.with_name('卷.01.JPG')
+    plan = plan_renames([pair, other])
+    assert plan == {src: dst} and not dst.exists()
+    apply_renames(plan)
+    assert not src.exists() and digest(dst) == pair.top.content_fingerprint
+
+    # Skip unpaired/excluded/rejected/unchanged; reject collisions and overwrites.
+    p2 = _rt_pair(tmp_path, '003.png', 'other.JPG')
+    assert not plan_renames([
+        replace(p2, top=None),
+        replace(p2, decision=replace(p2.decision, excluded=True)),
+        replace(p2, decision=replace(p2.decision, status=MatchStatus.REJECTED)),
+        _rt_pair(tmp_path, '002.png', '002.jpg'),
+    ])
+    with pytest.raises(ValueError, match='多张底图'):
+        plan_renames([p2, _rt_pair(tmp_path, '004.png', 'other.JPG')])
+    with pytest.raises(ValueError, match='不能修改底图'):
+        plan_renames([p2, replace(p2, raw=p2.top, top=None)])
+
+    # Swap with rollback on mid-flight error.
+    swap_root = tmp_path / 'swap'
+    a, b = _rt_pair(swap_root, 'a.png', 'b.jpg'), _rt_pair(swap_root, 'b.png', 'a.jpg')
+    swap_plan = plan_renames([a, b])
+    orig_move = rename_top._move
+    calls = 0
+
+    def fail_second(s, d):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError('busy')
+        orig_move(s, d)
+
+    monkeypatch.setattr(rename_top, '_move', fail_second)
+    with pytest.raises(OSError, match='已还原'):
+        apply_renames(swap_plan)
+    assert digest(a.top.path) == a.top.content_fingerprint and digest(b.top.path) == b.top.content_fingerprint
+
+
+def test_match_progress_batches_and_cache(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PIL import Image
+    from manga_remake.application.workflow import Workspace
+    from manga_remake.engines.match import engine as match_engine
+
+    raw, top = tmp_path / 'raw', tmp_path / 'top'
+    for side, folder in enumerate((raw, top)):
+        folder.mkdir()
+        for i in range(5):
+            Image.new('RGB', (12, 16), (side, i, 50)).save(folder / f'{i}.png')
+    work = Workspace(ConfigV2(), tmp_path)
+    session = SimpleNamespace(actual_device='cpu', key='test')
+    monkeypatch.setattr(work, 'sessions', lambda: SimpleNamespace(get_session=lambda _: session))
+    monkeypatch.setattr(match_engine, 'check_provider_policy', lambda *_: None)
+    monkeypatch.setattr(match_engine, '_infer_batch', lambda _, t, *_a: np.ones((len(t), 4), np.float32))
+    events = []
+    work.runner.progress = lambda *event: events.append(event)
+    work.match(raw, top, 'model')
+    assert events[0] == ('match:扫描底图:0.png', 1, 5)
+    assert [e[1] for e in events if e[0].startswith('match:提取特征:')] == [1, 8, 9, 10]
+    assert events[-1] == ('match:算法匹配:4.png', 5, 5)
+    events.clear()
+    work.match(raw, top, 'model')
+    assert not any(e[0].startswith('match:提取特征:') for e in events)
+    work.close()
