@@ -7,6 +7,8 @@ from PyQt6.QtWidgets import QWidget
 from . import TILE
 
 _OVERLAY_COLORS = [qRgba(239, 68, 68, i * 115 // 255) for i in range(256)]
+_PAN_BUTTONS = Qt.MouseButton.LeftButton | Qt.MouseButton.MiddleButton | Qt.MouseButton.RightButton
+_REF_PAN_BUTTONS = Qt.MouseButton.LeftButton | Qt.MouseButton.MiddleButton
 
 
 def _image_scale(widget, doc, zoom):
@@ -524,7 +526,36 @@ class Canvas(_PageCanvas):
                 and not event.modifiers() and self.doc and self.preview_on_space):
             event.accept()
             return True
+        if event.type() in (QEvent.Type.WindowDeactivate, QEvent.Type.UngrabMouse, QEvent.Type.Hide):
+            self._end_interaction()
         return super().event(event)
+
+    def _finish_stroke(self, pos=None) -> None:
+        if self.pen is None:
+            return
+        if pos is not None and self.doc is not None and self.position(pos) != self.pen:
+            self.segment(pos)
+        prev_ver = self._stroke_base_version
+        dirty_tiles = tuple(self._stroke_dirty)
+        self.pen = None
+        self._stroke_button = None
+        self._stroke_dirty.clear()
+        self._stroke_base_version = None
+        if self.doc is not None:
+            self.doc.finish()
+            self._sync_result_levels(dirty_tiles, prev_ver)
+            self.edited.emit()
+
+    def _end_interaction(self) -> None:
+        old_rect = self._cursor_rect()
+        was_dragging = self.drag is not None
+        self._finish_stroke()
+        self.drag = None
+        self._space_pan = False
+        if was_dragging:
+            self._finish_interaction()
+        self._sync_cursor()
+        self._update_cursor_region(old_rect)
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Space and not e.isAutoRepeat():
@@ -548,14 +579,15 @@ class Canvas(_PageCanvas):
         super().keyReleaseEvent(e)
 
     def focusOutEvent(self, e):
-        self._space_pan = False
-        self._sync_cursor()
+        self._end_interaction()
         super().focusOutEvent(e)
 
     def mousePressEvent(self, e):
         self._stop_zoom()
         if not self.doc:
             return
+        if self.pen is not None:
+            self._finish_stroke()
         self._cursor_pos = e.position()
         btn = e.button()
         can_draw = self.layer in (0, 3) and not self._space_pan
@@ -578,8 +610,14 @@ class Canvas(_PageCanvas):
     def mouseMoveEvent(self, e):
         old_rect = self._cursor_rect()
         self._cursor_pos = e.position()
-        self._sync_cursor()
         if self.drag is not None:
+            if not (e.buttons() & _PAN_BUTTONS):
+                self.drag = None
+                self._finish_interaction()
+                self._sync_cursor()
+                self._update_cursor_region(old_rect)
+                return
+            self._sync_cursor()
             self._begin_interaction(120)
             self.offset += e.position() - self.drag
             self.drag = e.position()
@@ -587,25 +625,27 @@ class Canvas(_PageCanvas):
             self.update()
             return
         if self.pen is not None:
+            if self._stroke_button is not None and not (e.buttons() & self._stroke_button):
+                self._finish_stroke()
+                self._sync_cursor()
+                self._update_cursor_region(old_rect)
+                return
             if self.position(e.position()) != self.pen:
                 self.segment(e.position())
+        self._sync_cursor()
         self._update_cursor_region(old_rect)
 
     def mouseReleaseEvent(self, e):
         old_rect = self._cursor_rect()
         was_dragging = self.drag is not None
-        if self.pen is not None:
-            if self.position(e.position()) != self.pen:
-                self.segment(e.position())
-            prev_ver = self._stroke_base_version
-            dirty_tiles = tuple(self._stroke_dirty)
-            self._stroke_dirty.clear()
-            self._stroke_base_version = None
-            self.doc.finish()
-            self._sync_result_levels(dirty_tiles, prev_ver)
-            self.edited.emit()
-        self.pen = self.drag = self._stroke_button = None
-        if was_dragging:
+        if self.pen is not None and (
+            self._stroke_button is None
+            or e.button() == self._stroke_button
+            or not (e.buttons() & self._stroke_button)
+        ):
+            self._finish_stroke(e.position())
+        if was_dragging and not (e.buttons() & _PAN_BUTTONS):
+            self.drag = None
             self._finish_interaction()
         self._sync_cursor()
         self._update_cursor_region(old_rect)
@@ -683,6 +723,20 @@ class ReferenceCanvas(_PageCanvas):
     def wheelEvent(self, e):
         self._wheel_zoom(e)
 
+    def _end_drag(self) -> None:
+        if self.drag is not None:
+            self.drag = None
+            self._finish_interaction()
+
+    def event(self, event):
+        if event.type() in (QEvent.Type.WindowDeactivate, QEvent.Type.UngrabMouse, QEvent.Type.Hide):
+            self._end_drag()
+        return super().event(event)
+
+    def focusOutEvent(self, e):
+        self._end_drag()
+        super().focusOutEvent(e)
+
     def mousePressEvent(self, e):
         self._stop_zoom()
         if self.doc and e.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
@@ -692,6 +746,9 @@ class ReferenceCanvas(_PageCanvas):
     def mouseMoveEvent(self, e):
         if self.drag is None:
             return
+        if not (e.buttons() & _REF_PAN_BUTTONS):
+            self._end_drag()
+            return
         self._begin_interaction(120)
         self.offset += e.position() - self.drag
         self.drag = e.position()
@@ -699,9 +756,11 @@ class ReferenceCanvas(_PageCanvas):
         self.update()
 
     def mouseReleaseEvent(self, e):
-        if self.drag is not None:
-            self.drag = None
-            self._finish_interaction()
+        if self.drag is not None and (
+            e.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton)
+            or not (e.buttons() & _REF_PAN_BUTTONS)
+        ):
+            self._end_drag()
 
     def _frame_layers(self):
         return [(self._level(self.mode, self._images[self.mode]), 1.)]

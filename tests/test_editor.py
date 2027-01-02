@@ -720,3 +720,129 @@ def test_dirty_rects_and_disjoint_sync_result_levels(tmp_path, qt_app):
     assert doc_inc._result_levels_version == doc_inc.version
     for lvl_inc, lvl_full in zip(doc_inc.display_levels["result"], doc_full.display_levels["result"]):
         assert lvl_inc == lvl_full
+
+
+def _mouse_event(kind, pos, button, buttons):
+    from PyQt6.QtCore import QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent
+
+    pt = QPointF(pos[0], pos[1])
+    return QMouseEvent(kind, pt, pt, button, buttons, Qt.KeyboardModifier.NoModifier)
+
+
+def test_canvas_focus_out_finalizes_stroke_and_blocks_hover_paint(doc, qt_app):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QFocusEvent
+    from manga_remake.editor.canvas import Canvas
+
+    canvas = Canvas()
+    canvas.resize(525, 515)
+    canvas.attach(doc)
+    edited_calls = []
+    canvas.edited.connect(lambda: edited_calls.append(1))
+
+    canvas.mousePressEvent(_mouse_event(
+        QEvent.Type.MouseButtonPress, (100, 100), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+    ))
+    assert canvas.pen is not None and bool(doc.before)
+
+    qt_app.sendEvent(canvas, QFocusEvent(QEvent.Type.FocusOut))
+    assert canvas.pen is None
+    assert canvas._stroke_button is None
+    assert doc.before == {}
+    assert len(edited_calls) == 1
+
+    mask_snap = doc.mask.copy()
+    ver = doc.version
+    canvas.mouseMoveEvent(_mouse_event(
+        QEvent.Type.MouseMove, (300, 300), Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
+    ))
+    np.testing.assert_array_equal(doc.mask, mask_snap)
+    assert doc.version == ver
+
+
+@pytest.mark.parametrize("event_type", [QEvent.Type.WindowDeactivate, QEvent.Type.UngrabMouse])
+def test_canvas_window_deactivate_and_ungrab_finalize_stroke(doc, qt_app, event_type):
+    from PyQt6.QtCore import Qt
+    from manga_remake.editor.canvas import Canvas
+
+    canvas = Canvas()
+    canvas.resize(525, 515)
+    canvas.attach(doc)
+
+    canvas.mousePressEvent(_mouse_event(
+        QEvent.Type.MouseButtonPress, (120, 120), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+    ))
+    assert canvas.pen is not None and bool(doc.before)
+
+    qt_app.sendEvent(canvas, QEvent(event_type))
+    assert canvas.pen is None
+    assert doc.before == {}
+
+    mask_snap = doc.mask.copy()
+    ver = doc.version
+    canvas.mouseMoveEvent(_mouse_event(
+        QEvent.Type.MouseMove, (320, 320), Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
+    ))
+    np.testing.assert_array_equal(doc.mask, mask_snap)
+    assert doc.version == ver
+
+
+def test_canvas_hover_move_without_button_finalizes_dangling_stroke(doc, qt_app):
+    from PyQt6.QtCore import Qt
+    from manga_remake.editor.canvas import Canvas
+
+    canvas = Canvas()
+    canvas.resize(525, 515)
+    canvas.attach(doc)
+    edited_calls = []
+    canvas.edited.connect(lambda: edited_calls.append(1))
+
+    canvas.mousePressEvent(_mouse_event(
+        QEvent.Type.MouseButtonPress, (100, 100), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+    ))
+    assert canvas.pen is not None and bool(doc.before)
+    assert doc.mask[100, 100] == 255
+
+    # Missed mouseReleaseEvent: next hover MouseMove has NoButton held.
+    canvas.mouseMoveEvent(_mouse_event(
+        QEvent.Type.MouseMove, (350, 350), Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
+    ))
+    assert canvas.pen is None
+    assert canvas._stroke_button is None
+    assert doc.before == {}
+    assert len(edited_calls) == 1
+    assert doc.mask[350, 350] == 0
+
+
+def test_reference_canvas_focus_out_and_hover_clears_drag(doc, qt_app):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QFocusEvent
+    from manga_remake.editor.canvas import ReferenceCanvas
+
+    ref = ReferenceCanvas()
+    ref.resize(525, 515)
+    ref.attach(doc)
+
+    ref.mousePressEvent(_mouse_event(
+        QEvent.Type.MouseButtonPress, (100, 100), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+    ))
+    assert ref.drag is not None
+    qt_app.sendEvent(ref, QFocusEvent(QEvent.Type.FocusOut))
+    assert ref.drag is None
+    before_offset = ref.offset
+    ref.mouseMoveEvent(_mouse_event(
+        QEvent.Type.MouseMove, (220, 220), Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
+    ))
+    assert ref.offset == before_offset
+
+    # Missed mouseReleaseEvent followed by NoButton hover move.
+    ref.mousePressEvent(_mouse_event(
+        QEvent.Type.MouseButtonPress, (100, 100), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+    ))
+    assert ref.drag is not None
+    ref.mouseMoveEvent(_mouse_event(
+        QEvent.Type.MouseMove, (240, 240), Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
+    ))
+    assert ref.drag is None
+    assert ref.offset == before_offset
