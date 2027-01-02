@@ -29,6 +29,7 @@ build/
 *.jpg
 *.jpeg
 *.webp
+!/docs/assets/*.jpg
 *.psd
 *.mrp
 *.onnx

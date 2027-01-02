@@ -1,0 +1,65 @@
+name: 问题反馈 / Bug Report
+description: 反馈程序崩溃、匹配/对齐/蒙版异常或打包运行问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请尽量填写以下信息以便快速定位，避免重复排查。
+
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本 / Version
+      description: 请运行 `start.cmd --version`（源码运行执行 `python -m manga_remake --version`）后粘贴输出。
+      placeholder: "manga-remake 2.0.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: distribution
+    attributes:
+      label: 发行包类型 / Distribution
+      options:
+        - Windows x64 便携版 (CUDA 13.0 / cu130)
+        - Windows x64 便携版 (CPU)
+        - 源码运行 (Source)
+    validations:
+      required: true
+
+  - type: input
+    id: os_gpu
+    attributes:
+      label: 操作系统与显卡驱动 / OS & GPU Driver
+      description: 请填写 Windows 版本、CPU/显卡型号及 NVIDIA 驱动版本（如适用）。
+      placeholder: "Windows 11 24H2 · RTX 4070 · Driver 572.xx"
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: "`start.cmd doctor` 输出 / Doctor Output"
+      description: 请在解压目录运行 `start.cmd doctor` 并粘贴完整 JSON 输出（如有脱敏需要可隐去本地目录名）。
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro_steps
+    attributes:
+      label: 复现步骤与预期/实际表现 / Reproduction Steps
+      description: |
+        1. 触发操作（例如：选择目录 -> 匹配 -> 生成蒙版 / 导出 PSD）
+        2. 预期结果
+        3. 实际表现或错误提示
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志内容 / Logs (`logs/app.log` & `logs/events.jsonl`)
+      description: 请粘贴 `logs/app.log` 与 `logs/events.jsonl` 中的相关报错片段，或将文件压缩上传。
+      render: text
