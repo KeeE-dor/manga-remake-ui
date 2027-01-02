@@ -2,11 +2,17 @@
 
 This document distinguishes between original code authored in this repository and third-party source code, Python runtimes, native libraries, and model weights bundled or referenced by the standalone Python 2.0 distribution.
 
+## Licensing Summary
+
+- **Repository-authored source code**: MIT License (`LICENSE`).
+- **Standalone Windows binary bundles (with PyQt6)**: Redistributed as a whole under **GPL-3.0** (unless a commercial PyQt6/Qt license is obtained).
+- **Public releases**: Distributed **without model weights**; users obtain the 6 required weights independently under their respective upstream license terms.
+
 ## 1. Repository-Owned Code
 
 All original Python source code, packaging scripts, Windows launchers, verification tooling, and documentation authored in **Manga Remake 2.0** (`python-modular`) are licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
 
-- Copyright (c) 2026 KeeE-dor / manga-remake-ui contributors
+- Copyright (c) 2026-2027 KeeE-dor / manga-remake-ui contributors
 - Scope: `src/manga_remake/` (excluding `src/manga_remake/vendor_vision/`), `packaging/`, `tools/`, `tests/`, and `docs/`.
 
 The MIT License does **not** cover any third-party inference code, pretrained/fine-tuned model weights, datasets, or binary runtimes listed below. Note that the legacy Rust binary (`manga-remake-ui.exe`), GPUI, and `DirectML.dll` are **retired** from the Python 2.0 runtime.
@@ -15,7 +21,7 @@ The MIT License does **not** cover any third-party inference code, pretrained/fi
 
 ## 2. Third-Party Python Runtime & Core Libraries
 
-Exact pinned versions for the Windows x64 portable package are recorded in `packaging/runtime-lock.json` (and copied into each distribution as `runtime-lock.json`).
+Exact pinned versions for the Windows x64 portable packages are recorded in `packaging/runtime-lock.json` (CUDA `cu130`) and `packaging/runtime-lock.cpu.json` (CPU), and the active lock file is copied into each distribution as `runtime-lock.json`.
 
 | Component | License | Role in Python 2.0 Distribution | Redistribution Notes |
 |---|---|---|---|
@@ -33,16 +39,16 @@ Exact pinned versions for the Windows x64 portable package are recorded in `pack
 
 ## 3. Third-Party Vision Code & Model Weights
 
-The model hashes below match `src/manga_remake/inference/models_manifest.json`. Distributions are built in two explicit variants: **without-models** (recommended for public release) and **with-models** (offline complete candidate; requires independent compliance review for every model below).
+The model hashes below match `src/manga_remake/inference/models_manifest.json`. **Public releases do not bundle any model weights** (`packaging/build.py` without `--models`); users obtain these files independently under upstream license terms and install them into `models/` (verified by size and SHA-256).
 
-| Component / Model | File(s) & Approx. Size | Upstream Version / Commit | License | Local Notice Path | SHA-256 | Redistribution Notes |
+| Component / Model | File(s) & Approx. Size | Upstream Version / Commit | Known Upstream License | Local Notice Path | SHA-256 | Distribution & Runtime Notes |
 |---|---|---|---|---|---|---|
-| **Koharu Layout 3 apexD1** | `models/apexD1.safetensors` (~1.11 GiB) | `mayocream/koharu-layout-3-rc` | Verify upstream code and weight terms | `src/manga_remake/layout/apex_model.py` | `540bcacd2f185a5427b02cb59c2652b2922eb27a81e6a45f5bc992c9070e54a6` | Verify the apexD1 release terms independently of the earlier HighRes model. |
-| **RoMa V2** | `models/roma.pt` (~1,045 MB) | `95c9968145c8906b7b59383258e9f73b02853d89` | Code: MIT; **Weights depend on DINOv3** | `src/manga_remake/vendor_vision/roma/LICENSE` | `1557dec0d21b62366465f7ff4d5fdf228cc695d0582e196ad2b80e05230828b7` | Confirm Meta DINOv3 License compliance before redistributing weights. |
-| **DINOv3** | `src/manga_remake/vendor_vision/dino/` | `adc254450203739c8149213a7a69d8d905b4fcfa` | **Meta DINOv3 License (custom, non-OSI)** | `src/manga_remake/vendor_vision/dino/LICENSE.md` | N/A (source code) | Must include full DINOv3 License text and comply with Trade Controls / prohibited end-use restrictions. |
-| **XFeat** | `models/xfeat_backbone.onnx` + `models/xfeat_backbone.onnx.data` (~2.7 MB) | Verlab XFeat | Apache-2.0 | Upstream project | `86d7d549b380405f208933efb5202e1584d9762f3a72e06e7ed81ca1436972e0` / `d4498528d37bf7c737cce9c135f9b0340d828bab7dc808339e50553ac8c1b7d9` | External data file `.onnx.data` MUST stay beside `.onnx`. |
-| **ResNet50 Matcher** | `models/matcher_resnet50.onnx` (~89.6 MB) | Exported ResNet50 feature extractor | Verify upstream checkpoint license | Upstream project | `5a3b21b18feffe13ab2e939c16eae694236e9699e64046f3ea606ee017214bdb` | Verify upstream weights license before public redistribution. |
-| **DINOv2 ViT-S/14** | `models/dinov2_vits14.onnx` (~84.4 MB) | Meta DINOv2 | Apache-2.0 | Upstream project | `6266c3cd72db6953cecdcbfeab9422a9f783d96f1a4e296ba70ffbac43b54a18` | Apache-2.0; retain attribution and license text. |
+| **Koharu Layout 3 apexD1** | `models/apexD1.safetensors` (~1.11 GiB) | `mayocream/koharu-layout-3-rc` | Adapted code: Apache-2.0 (`D-FINE-seg`, `DINOv3`/`ViTMatte` adapters) & MIT (`BiRefNet-V2`); weights subject to upstream Koharu / DINOv3 terms | `src/manga_remake/layout/apex_model.py` | `540bcacd2f185a5427b02cb59c2652b2922eb27a81e6a45f5bc992c9070e54a6` | Not bundled in public releases; user-obtained under upstream terms. |
+| **RoMa V2** | `models/roma.pt` (~1,045 MiB) | `95c9968145c8906b7b59383258e9f73b02853d89` | Code: MIT; weights depend on Meta DINOv3 | `src/manga_remake/vendor_vision/roma/LICENSE` | `1557dec0d21b62366465f7ff4d5fdf228cc695d0582e196ad2b80e05230828b7` | Not bundled in public releases; user-obtained under MIT + Meta DINOv3 terms. |
+| **DINOv3** | `src/manga_remake/vendor_vision/dino/` | `adc254450203739c8149213a7a69d8d905b4fcfa` | **Meta DINOv3 License (custom, non-OSI)** | `src/manga_remake/vendor_vision/dino/LICENSE.md` | N/A (source code) | Retain full DINOv3 License text and comply with Trade Controls / prohibited end-use restrictions. |
+| **XFeat** | `models/xfeat_backbone.onnx` + `models/xfeat_backbone.onnx.data` (~2.7 MiB) | Verlab XFeat | Apache-2.0 | Upstream project | `86d7d549b380405f208933efb5202e1584d9762f3a72e06e7ed81ca1436972e0` / `d4498528d37bf7c737cce9c135f9b0340d828bab7dc808339e50553ac8c1b7d9` | Not bundled in public releases; `.onnx.data` MUST stay beside `.onnx`. |
+| **ResNet50 Matcher** | `models/matcher_resnet50.onnx` (~89.6 MiB) | Exported TorchVision ResNet50 feature extractor | BSD-3-Clause (TorchVision ResNet50 model definition & upstream checkpoint) | Upstream project | `5a3b21b18feffe13ab2e939c16eae694236e9699e64046f3ea606ee017214bdb` | Not bundled in public releases; user-obtained under BSD-3-Clause terms. |
+| **DINOv2 ViT-S/14** | `models/dinov2_vits14.onnx` (~84.4 MiB) | Meta DINOv2 | Apache-2.0 | Upstream project | `6266c3cd72db6953cecdcbfeab9422a9f783d96f1a4e296ba70ffbac43b54a18` | Not bundled in public releases; Apache-2.0, retain attribution and license text. |
 
 ---
 

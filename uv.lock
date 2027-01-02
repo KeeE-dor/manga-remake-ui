@@ -79,7 +79,7 @@ wheels = [
 
 [[package]]
 name = "manga-remake"
-version = "2.0.0a0"
+version = "2.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "numpy" },

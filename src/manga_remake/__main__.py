@@ -6,12 +6,14 @@ import json
 from pathlib import Path
 import sys
 
+from . import __version__
 from .application.batch import execute, preflight, prepare_overwrite_jobs
 from .application.flow import Flow
 from .application.workflow import Workspace, match_state, read_plan, save_state
 from .domain.config import AlgorithmId as Id, OutputFormat
 from .domain.errors import EngineError
-from .inference.manifest import verify_all_models
+from .inference.downloader import install_models_from_dir, install_models_from_url
+from .inference.manifest import resolve_models_dir, verify_all_models
 from .paths import portable_config_dir
 from .pipeline import CancelToken
 from .pipeline.operations import SLOTS
@@ -25,8 +27,9 @@ EXPORTS = {"psd": Id.EXPORT_NATIVE_PSD, "layers": Id.EXPORT_LAYERED_DIR}
 
 def parser():
     root = argparse.ArgumentParser(prog="manga_remake")
+    root.add_argument("--version", action="version", version=f"manga-remake {__version__}")
     commands = root.add_subparsers(dest="cmd", required=True)
-    for name in ("plugin-scan", "plugin-preset", "export-project", "modules", "validate-preset", "show-plan", "gui", "doctor", "verify", "match", "render", "inspect-project"):
+    for name in ("plugin-scan", "plugin-preset", "export-project", "modules", "validate-preset", "show-plan", "gui", "doctor", "verify", "install-models", "match", "render", "inspect-project"):
         p = commands.add_parser(name)
         p.add_argument("--models", type=Path)
         default_cfg_dir = portable_config_dir() or (Path.cwd() / "config")
@@ -49,6 +52,13 @@ def parser():
             p.add_argument("--top", required=True, type=Path)
             p.add_argument("--strategy", choices=("name", "order", "model"), default="model")
             p.add_argument("--plan", type=Path, required=True)
+        if name == "install-models":
+            p.add_argument("--from", dest="source_dir", type=Path,
+                           help="Local directory containing the 6 model files")
+            p.add_argument("--url", dest="source_url", action="append", default=[],
+                           help="HTTPS base URL hosting the 6 model files")
+            p.add_argument("--force", action="store_true",
+                           help="Reinstall even if target model already passes SHA-256")
         if name == "render":
             p.add_argument("--plan", type=Path, required=True)
             p.add_argument("--out", type=Path, required=True)
@@ -111,7 +121,14 @@ def run(args):
         return dict(ok=True, metadata=meta, edited=bool(layers.edit_version), review=layers.review_text is not None)
     if args.cmd in ("doctor", "verify"):
         checks = verify_all_models(args.models)
-        return dict(ok=checks["all_ok"], python=sys.version.split()[0], models=checks)
+        return dict(ok=checks["all_ok"], version=__version__, python=sys.version.split()[0], models=checks)
+    if args.cmd == "install-models":
+        target_dir = resolve_models_dir(args.models)
+        if args.source_dir is not None:
+            return install_models_from_dir(args.source_dir, target_dir, force=args.force)
+        if args.source_url:
+            return install_models_from_url(target_dir, mirror_bases=args.source_url, force=args.force)
+        raise ValueError("Specify --from <dir> or --url <https_base_url> to install models")
     if args.cmd == "modules":
         return dict(ok=True, modules=BUILTINS.describe(), operations=SLOTS)
     cfg, _ = settings(args.settings)

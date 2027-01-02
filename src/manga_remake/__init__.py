@@ -12,7 +12,7 @@ from .paths import (
     portable_models_dir,
 )
 
-__version__ = "2.0.0-alpha.0"
+__version__ = "2.0.0"
 
 __all__ = [
     "__version__",

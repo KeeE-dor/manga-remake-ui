@@ -4,12 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "manga-remake"
-version = "2.0.0a0"
-description = "Manga Remake 2.0 pure-Python pipeline contracts and desktop application"
+version = "2.0.0"
+description = "Manga Remake 2.0 — Pure-Python desktop workbench for manga redraw alignment, layout segmentation, mask editing, and export"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "KeeE-dor" }]
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=2.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/KeeE-dor/manga-remake-ui"
+Repository = "https://github.com/KeeE-dor/manga-remake-ui"
+Issues = "https://github.com/KeeE-dor/manga-remake-ui/issues"
 
 [project.optional-dependencies]
 desktop = ["PyQt6==6.9.1"]
