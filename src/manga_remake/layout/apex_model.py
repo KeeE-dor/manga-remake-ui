@@ -994,6 +994,7 @@ class KoharuLayout(nn.Module):
         if (h, w) != shape:
             page = F.interpolate(page, (h, w), mode="bilinear", align_corners=False, antialias=True)
         x = (F.pad(page, (0, -w % 32, 0, -h % 32), value=1.0) - self.mean) / self.std
+        del page
 
         found = self.find(x)
         keep, texts, boxes, kinds, _scores = self.choose(x, found)
@@ -1005,40 +1006,82 @@ class KoharuLayout(nn.Module):
             t_idx = torch.where(sub & (k != EFFECT))[0]
             e_idx = torch.where(sub & (k == EFFECT))[0]
             extra_keep = torch.cat([t_idx, e_idx])
+            del s, k, sub, e_idx
 
-        low, vit, maps = self.config["low"], found["vit"], found["maps"]
+        low = self.config["low"]
+        boxes_t = found["boxes"]
+        queries_t = found["queries"]
+        vit = found["vit"]
+        maps = found["maps"]
+        middle_vit = found["middle"]
+        del found
+
         if self.late_vit is not None:
-            vit = self.late_vit(found["middle"], vit[0])
-        y = x.to(HALF)
-        ink, last, middle = self.ink(y, maps, vit)
-        ink_f, last_f, bias = ink.float(), last[0].float(), self.ink.conv_out1.bias.float()
-        size = last_f.shape[1:]
-        rows, columns = (torch.arange(v, device=x.device)[None] for v in size)
+            vit = self.late_vit(middle_vit, vit[0])
+        del middle_vit
 
+        y = x.to(HALF)
+        del x
+
+        ink, last, middle = self.ink(y, maps, vit)
         level = lambda m: F.layer_norm(m.movedim(1, 3).float(), (m.shape[1],)).movedim(3, 1)
         coarse = F.interpolate(vit[-1].float(), size=maps[2].shape[2:], mode="bilinear", align_corners=False)
         context = torch.cat([level(maps[2]), middle.float(), level(coarse)], 1).to(HALF)
+        del maps, vit, middle, coarse
 
-        def paint_subset(sub_keep, sub_texts, split=False):
+        ink_f = ink.float()
+        del ink
+        last_f = last[0].float()
+        del last
+        bias = self.ink.conv_out1.bias.float()
+        size = last_f.shape[1:]
+        rows, columns = (torch.arange(v, device=y.device)[None] for v in size)
+
+        def build_prior(sub_keep, sub_texts):
             n = len(sub_keep)
             if n == 0:
-                empty = np.zeros(shape, dtype=bool)
-                return (empty, empty.copy()) if split else empty
-            b = found["boxes"][sub_keep].floor()
+                return None
+            b = boxes_t[sub_keep].floor()
             near = lambda at, lo, hi: (at >= lo - 3) & (at <= hi + 3)
             live = near(rows, b[:, 1:2], b[:, 3:4])[:, :, None] & near(columns, b[:, 0:1], b[:, 2:3])[:, None]
             live[:, h:] = False
             live[:, :, w:] = False
-            read = self.letters(found["queries"][sub_keep])
+            del b
+            read = self.letters(queries_t[sub_keep])
             read = (read * read.shape[-1] ** -0.5).view(2 * n, len(last_f))
             z = torch.addmm(bias.repeat(n)[:, None], read, last_f.flatten(1)).view(n, 2, *size)
-            z = z.amax(1).clamp_min(low).masked_fill(~live, low)
-            none = z.new_full((1, *size), low)
-            halves = (slice(None, sub_texts), slice(sub_texts, None))
-            prior = torch.stack([torch.cat([z[sl], none]).amax(0) for sl in halves])
-            where = torch.stack([torch.cat([live[sl], none > 0]).any(0) for sl in halves])
+            del read
+            z = z.amax(1)
+            z.clamp_min_(low)
+            z.masked_fill_(~live, low)
+            priors = []
+            wheres = []
+            for sl in (slice(None, sub_texts), slice(sub_texts, None)):
+                if len(z[sl]) > 0:
+                    priors.append(z[sl].amax(0))
+                    wheres.append(live[sl].any(0))
+                else:
+                    priors.append(z.new_full(size, low))
+                    wheres.append(torch.full(size, low > 0, dtype=torch.bool, device=z.device))
+            prior = torch.stack(priors)
+            where = torch.stack(wheres)
+            del z, live
+            return prior, where
+
+        norm_prior = build_prior(keep, texts)
+        extra_prior = build_prior(extra_keep, len(t_idx)) if need_extra else None
+        del last_f, boxes_t, queries_t, bias, rows, columns
+        if need_extra:
+            del extra_keep, t_idx
+
+        def finish_detail(prior_pair, split=False):
+            if prior_pair is None:
+                empty = np.zeros(shape, dtype=bool)
+                return (empty, empty.copy()) if split else empty
+            prior, where = prior_pair
             more = self.detail(context, y, torch.cat([ink_f, prior.amax(0)[None, None]], 1).to(HALF))[0]
             out = (prior + more).masked_fill(~where, low)[:, :h, :w]
+            del more
             if split:
                 if (h, w) != shape:
                     out = F.interpolate(out[None], size=shape, mode="bilinear", align_corners=False)[0]
@@ -1049,8 +1092,10 @@ class KoharuLayout(nn.Module):
                 merged = F.interpolate(merged[None, None], size=shape, mode="bilinear", align_corners=False)[0, 0]
             return (merged >= 0).cpu().numpy().copy()
 
-        text_mask, effect_mask = paint_subset(keep, texts, split=True)
-        extra_mask = paint_subset(extra_keep, len(t_idx), split=False) if need_extra else np.zeros(shape, dtype=bool)
+        text_mask, effect_mask = finish_detail(norm_prior, split=True)
+        del norm_prior
+        extra_mask = finish_detail(extra_prior, split=False) if need_extra else np.zeros(shape, dtype=bool)
+        del extra_prior
         scale = max(shape) / max(h, w)
         return (
             text_mask,
