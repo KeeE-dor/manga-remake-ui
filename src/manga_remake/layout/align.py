@@ -278,7 +278,7 @@ def _build_nonrigid_maps(H_inv, rx_s, ry_s, w, h):
         map_y += (hi[1, 1] * s * ys + hi[1, 2] * s)[:, None]
         return map_x, map_y
     den = (hi[2, 0] * xs)[None, :] + (hi[2, 1] * ys + hi[2, 2])[:, None]
-    den = np.where(den == 0, np.nan, den)
+    den = np.where(np.abs(den) < 1e-12, np.nan, den)
     np.reciprocal(den, out=den)
     map_x = (hi[0, 0] * xs)[None, :] + (hi[0, 1] * ys + hi[0, 2])[:, None]
     map_x *= den

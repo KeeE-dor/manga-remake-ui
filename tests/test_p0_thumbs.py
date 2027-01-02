@@ -64,3 +64,17 @@ def test_busy_database_preserves_contents(tmp_path, monkeypatch):
     finally:
         blocker.close()
         cache.close()
+
+
+def test_lookup_after_close_skips_cache_without_warning(tmp_path, monkeypatch):
+    cache = Thumbnails(tmp_path)
+    cache.close()
+    warnings = []
+    monkeypatch.setattr(
+        "manga_remake.ui.cache.log",
+        lambda level, event, **kw: warnings.append((level, event, kw)),
+    )
+    result = cache.lookup(PAGE, 8, image)
+    assert result.width() == 8 and result.height() == 8
+    assert cache._db is None
+    assert not any(event == "thumbnail_cache_unavailable" for _, event, _ in warnings)

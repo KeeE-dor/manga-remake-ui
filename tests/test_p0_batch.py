@@ -86,3 +86,25 @@ def test_fatal_error_preserves_completed_page(tmp_path, monkeypatch, frontend, f
     assert report["rows"][1]["code"] == ErrorCode.MISSING_MODEL.value
     assert jobs[0].paths["image"].read_bytes() == b"page"
     assert not any(j.paths["image"].exists() for j in jobs[1:])
+
+
+def test_commit_preserves_original_atomic_error_when_post_check_fails(tmp_path, monkeypatch):
+    paths = {"image": tmp_path / "image.png", "receipt": tmp_path / "receipt.json"}
+    paths["image"].write_bytes(b"existing")
+    job = batch.Job(None, paths, key="test")
+    batch._inspect(job, overwrite=True)
+    real_atomic = batch.atomic
+
+    def failing_atomic(path, data, previous):
+        if path == paths["image"]:
+            raise OSError("original atomic error")
+        real_atomic(path, data, previous)
+
+    def failing_digest(path):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(batch, "atomic", failing_atomic)
+    monkeypatch.setattr(batch, "digest", failing_digest)
+    with pytest.raises(OSError, match="original atomic error") as exc_info:
+        batch.commit(job, [("image", b"new")], CancelToken())
+    assert type(exc_info.value) is OSError

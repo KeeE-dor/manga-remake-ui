@@ -101,3 +101,37 @@ def test_stale_failed_save_keeps_snapshot_without_current_alarm(tmp_path):
     finally:
         executor.shutdown(wait=True)
         saves.pool.shutdown(wait=True)
+
+
+def test_redirect_rescues_stale_failed_save(tmp_path):
+    doc = _doc(tmp_path)
+    target = tmp_path / "edit.mrp"
+    target.write_bytes(b"external project")
+    new_target = tmp_path / "rescued.mrp"
+    _brush(doc, 256)
+    saves = Saves()
+    notices = []
+    try:
+        saves.submit(doc, target, previous="0" * 64)
+        saves.generation += 1
+        for future, _, _ in list(saves.pending.values()):
+            try:
+                future.result(timeout=5)
+            except OSError:
+                pass
+        saves.poll(notices.append)
+        key = (doc.id, doc.version, target)
+        assert key in saves.failed
+        assert not notices
+
+        saves.redirect(key, new_target)
+        for future, _, _ in list(saves.pending.values()):
+            future.result(timeout=5)
+        saves.poll(notices.append)
+        assert new_target.is_file()
+        assert not saves.failed
+        assert saves.last_path == new_target
+        assert len(notices) == 1 and notices[0].startswith("已保存")
+        assert open_project(new_target)[1].mask[256, 256] == 255
+    finally:
+        saves.pool.shutdown(wait=True)

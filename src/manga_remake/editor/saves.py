@@ -46,6 +46,7 @@ class Saves:
             item = self.failed[key]
             if previous is not None:
                 item.previous = previous
+            item.generation = self.generation
             self.enqueue(key, item)
             del self.failed[key]
             return
@@ -79,7 +80,7 @@ class Saves:
             raise FileExistsError(target.name)
         item = self.failed[key]
         item = Save(item.owner, item.layers, item.raw, item.top, item.metadata,
-                    target, generation=getattr(item, "generation", self.generation), previous=previous)
+                    target, generation=self.generation, previous=previous)
         self.enqueue(new_key, item)
         del self.failed[key]
 

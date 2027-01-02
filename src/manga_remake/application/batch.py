@@ -288,8 +288,12 @@ def commit(job, artifacts, token):
             atomic(job.paths[key], data, job.previous.get(key))
         except OSError:
             # An atomic replacement can succeed before its cleanup reports failure.
-            if job.paths[key].is_file() and digest(job.paths[key]) == checksum:
-                job.done[key] = job.previous[key] = checksum
+            path = job.paths[key]
+            try:
+                if not path.is_symlink() and path.is_file() and digest(path) == checksum:
+                    job.done[key] = job.previous[key] = checksum
+            except OSError:
+                pass
             raise
         job.done[key] = checksum
         job.previous[key] = checksum

@@ -25,6 +25,18 @@ def test_projective_horizon_preserves_valid_coordinates_on_both_sides():
     np.testing.assert_allclose(np.stack((mx, my), axis=-1), expected, equal_nan=True)
 
 
+def test_projective_near_zero_denominator_masks_nan():
+    a = np.float32(2.5e-6)
+    c = np.nextafter(np.float32(-2) * a, np.float32(0))
+    matrix = np.array([[1., 0., 0.], [0., 1., 0.], [float(a), 0., float(c)]])
+    residual = np.zeros((3, 5), np.float32)
+    mx, my = _build_nonrigid_maps(matrix, residual, residual, 5, 3)
+    assert np.isnan(mx[0, 2]) and np.isnan(my[0, 2])
+    y, x = np.indices((3, 5))
+    expected = project(matrix, np.stack((x, y), axis=-1))
+    np.testing.assert_allclose(np.stack((mx, my), axis=-1), expected, rtol=1e-5, equal_nan=True)
+
+
 def test_homography_fit_rejects_degenerate_data_and_preserves_translation():
     points = np.array([[0., 0.], [16., 0.], [0., 8.], [16., 8.]])
     translated = points + [-3, 2]

@@ -89,25 +89,31 @@ class Thumbnails:
 
     def lookup(self, page, size, decode):
         key = sha256(repr((page.page_id, page.content_fingerprint, size)).encode()).hexdigest()
+        closed = False
         try:
             with self.lock:
-                db = self._conn()
-                generation = self.generation
-                try:
-                    hit = db.execute("SELECT png FROM thumbnails WHERE k=?", (key,)).fetchone()
-                except sqlite3.DatabaseError as exc:
-                    if not self._recover(exc):
-                        raise
+                if self._closed:
+                    closed = True
+                else:
                     db = self._conn()
                     generation = self.generation
-                    hit = None
-                if hit:
-                    self._pending_touches[key] = time_ns()
-                    if len(self._pending_touches) >= 64:
-                        with self._transaction(db):
-                            self._flush_touches(db)
+                    try:
+                        hit = db.execute("SELECT png FROM thumbnails WHERE k=?", (key,)).fetchone()
+                    except sqlite3.DatabaseError as exc:
+                        if not self._recover(exc):
+                            raise
+                        db = self._conn()
+                        generation = self.generation
+                        hit = None
+                    if hit:
+                        self._pending_touches[key] = time_ns()
+                        if len(self._pending_touches) >= 64:
+                            with self._transaction(db):
+                                self._flush_touches(db)
         except (sqlite3.Error, OSError) as exc:
             log("warning", "thumbnail_cache_unavailable", reason=type(exc).__name__)
+            return decode(page, size)
+        if closed:
             return decode(page, size)
         if hit:
             image = QImage.fromData(hit[0], "PNG")
