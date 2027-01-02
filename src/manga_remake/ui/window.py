@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .. import __version__
 from ..application import batch
 from ..application.batch import preflight
 from ..application.flow import Flow
@@ -212,7 +213,7 @@ class Window(Editor, QMainWindow):
         self.anim_driver = AnimationDriver(self, reduce_motion=False)
         self.tooltips = TooltipController(self, self.anim_driver, self.palette, self.zoom)
 
-        self.setWindowTitle("manga-remake-ui")
+        self.setWindowTitle(f"manga-remake-ui v{__version__}")
         self.setMinimumSize(690, 540)
         self.setWindowIcon(app_icon())
         self.resize(1440, 900)
@@ -1020,6 +1021,7 @@ class Window(Editor, QMainWindow):
                     break
         self.controls.themePreviewRequested.connect(lambda t, c: self.apply_theme(t, c))
         self.controls.fields["resource", "use_gpu_directml"].toggled.connect(self._restart_scores)
+        self.controls.models_btn.clicked.connect(self._open_model_manager)
         self.controls.openLogsRequested.connect(self._open_logs_dir)
         self.controls.clearCacheRequested.connect(self.clear_cache)
         self.controls.pickOutputRequested.connect(lambda: self.pick_folder_index(2))
@@ -1365,6 +1367,17 @@ class Window(Editor, QMainWindow):
             return
         self.clear_preview()
         self.refresh(i)
+
+    def _open_model_manager(self):
+        if self.tasks.current:
+            self.say(self.trx("请等待当前任务完成", "Wait for the current task to finish"))
+            return
+        from ..inference.manifest import resolve_models_dir
+        from .model_setup import ModelDialog
+
+        root = resolve_models_dir(self.tasks.models)
+        ModelDialog(root, self).exec()
+        self.files.submit("startup_check", lambda _: startup_check(root), self.status_bar.set_environment)
 
     def values(self):
         paths = tuple(f.text().strip() for f in self.paths)
@@ -2847,7 +2860,34 @@ class Window(Editor, QMainWindow):
 def launch(path, models, *, extensions=()):
     app = QApplication(sys.argv[:1])
     app.setApplicationName("manga-remake-ui")
-    app.setApplicationDisplayName("manga-remake-ui")
+    app.setApplicationDisplayName(f"manga-remake-ui v{__version__}")
+    app.setApplicationVersion(__version__)
+    import os
+
+    reason = ""
+    if os.environ.get("MANGA_PORTABLE_START") == "1":
+        from ..inference.device import emit_inference_log
+        from ..inference.manifest import load_models_manifest, resolve_models_dir
+        from ..inference.model_transfer import is_cached_ready
+        from ..inference.startup import probe_acceleration
+        from .model_setup import ModelDialog
+
+        models_root = resolve_models_dir(models)
+        if is_cached_ready(models_root, load_models_manifest()):
+            reason = probe_acceleration(models_root)
+        else:
+            dialog = ModelDialog(models_root, startup=True)
+            if not dialog.exec():
+                return 0
+            reason = dialog.cpu_reason
+        if reason:
+            os.environ["MANGA_LAYOUT_FORCE_CPU"] = "1"
+            emit_inference_log("info", "portable_cpu_selected", reason=reason)
     window = Window(path, models, extensions=extensions)
     window.show()
+    if reason:
+        gpu = window.controls.fields["resource", "use_gpu_directml"]
+        gpu.setEnabled(False)
+        gpu.setToolTip(reason)
+        window.status_bar.set_cpu_reason(reason)
     return app.exec()

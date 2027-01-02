@@ -80,6 +80,7 @@ class StatusBarWidget(QFrame):
         self._tr: Translator = tr or (lambda cn, _en: cn)
         self._palette = palette or DARK_PALETTE
         self._environment = None
+        self._cpu_reason = ""
         self._running = False
         self._remaking = False
         self._paused = False
@@ -310,6 +311,12 @@ class StatusBarWidget(QFrame):
         if not self._running and self.dismiss.isHidden() and self.details_btn.isHidden():
             self._show_idle_or_busy()
 
+    def set_cpu_reason(self, reason: str) -> None:
+        self._last_running_state = None
+        self._cpu_reason = (reason or "").strip()
+        if not self._running and self.dismiss.isHidden() and self.details_btn.isHidden():
+            self._show_idle_or_busy()
+
     def _show_idle_or_busy(self):
         tr = self._tr
         issues = []
@@ -325,6 +332,9 @@ class StatusBarWidget(QFrame):
                 issues.append(tr("缺少依赖", "Missing packages") + " · " + ", ".join(missing))
             if invalid:
                 issues.append(tr("模型缺失或大小异常", "Missing or wrong-size models") + " · " + ", ".join(invalid))
+            cpu_notice = f"CPU · {self._cpu_reason}" if self._cpu_reason else ""
+            if cpu_notice and cpu_notice not in issues:
+                issues.append(cpu_notice)
             text = "　".join(issues) or tr("就绪", "Ready")
         color = self._palette.heat_mid_text if issues else self._palette.text_muted
         self.pace_label.setStyleSheet(f"color: {color}; background: transparent;")

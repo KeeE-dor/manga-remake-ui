@@ -4,15 +4,24 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 from typing import Any, Sequence
 from urllib.parse import urlsplit
 
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
-from .manifest import ModelSpec, compute_sha256_cached, verify_all_models, verify_model_file
-
-DEFAULT_MIRROR_BASES: tuple[str, ...] = (
-    "https://huggingface.co/datasets/manga-remake/models/resolve/main",
+from .manifest import (
+    ModelSpec,
+    compute_sha256_cached,
+    load_models_manifest,
+    verify_all_models,
+    verify_model_file,
 )
+
+# Upstream names differ from our installed names. Never guess URLs for custom ONNX exports.
+UPSTREAM = {
+    "apexD1.safetensors": "https://huggingface.co/mayocream/koharu-layout-3-rc/resolve/main/apexD1.safetensors",
+    "roma.pt": "https://github.com/Parskatt/RoMaV2/releases/download/v2.0.1/romav2.0.1.pt",
+}
 
 
 def validate_model_filename(filename: str) -> str:
@@ -72,8 +81,6 @@ def build_mirror_candidates(
         ordered_bases.extend(b.strip() for b in mirror_bases if b and b.strip())
     if official_base and official_base.strip():
         ordered_bases.append(official_base.strip())
-    else:
-        ordered_bases.extend(DEFAULT_MIRROR_BASES)
     urls: list[str] = []
     seen: set[str] = set()
     for base in ordered_bases:
@@ -87,6 +94,8 @@ def build_mirror_candidates(
         if candidate not in seen:
             seen.add(candidate)
             urls.append(candidate)
+    if not official_base and safe_name in UPSTREAM and UPSTREAM[safe_name] not in seen:
+        urls.append(UPSTREAM[safe_name])
     return urls
 
 
@@ -188,4 +197,128 @@ def check_offline_readiness(
         "all_ok": len(failed) == 0,
         "failed_models": failed,
         "models": results,
+    }
+
+
+def _find_source_model(candidate_dirs: Sequence[Path], name: str) -> Path | None:
+    for directory in candidate_dirs:
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _stage_and_install(src_file: Path, dest: Path, spec: ModelSpec) -> tuple[bool, str | None]:
+    part = part_file_path(dest)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src_file, part)
+        atomic_install_file(
+            part,
+            dest,
+            expected_size=spec.size,
+            expected_sha256=spec.sha256,
+        )
+    except (EngineError, OSError) as exc:
+        part.unlink(missing_ok=True)
+        return False, str(exc)
+    return True, None
+
+
+def install_models_from_dir(
+    source_dir: Path | str,
+    models_dir: Path | str,
+    *,
+    manifest: dict[str, ModelSpec] | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Verify and atomically install required models from a local directory."""
+    src_root = Path(source_dir)
+    dst_root = Path(models_dir)
+    if not src_root.is_dir():
+        raise EngineError(
+            PipelineStage.CONFIG,
+            ErrorCode.IO,
+            f"model source directory does not exist: {src_root}",
+        )
+    specs = load_models_manifest() if manifest is None else manifest
+    candidate_dirs = [d for d in (src_root, src_root / "models") if d.is_dir()]
+    installed: list[str] = []
+    skipped: list[str] = []
+    failed: list[dict[str, Any]] = []
+    for name, spec in sorted(specs.items()):
+        safe_name = validate_model_filename(name)
+        dest = dst_root / safe_name
+        if not force and dest.is_file() and verify_model_file(
+            dst_root, safe_name, specs, strict=False, verify_hash=True
+        ).ok:
+            skipped.append(safe_name)
+            continue
+        src_file = _find_source_model(candidate_dirs, safe_name)
+        if src_file is None:
+            failed.append({"name": safe_name, "status": "missing_in_source", "reason": f"missing in {src_root}"})
+            continue
+        if src_file.resolve() == dest.resolve():
+            res = verify_model_file(dst_root, safe_name, specs, strict=False, verify_hash=True)
+            if res.ok:
+                skipped.append(safe_name)
+            else:
+                failed.append({"name": safe_name, "status": res.status, "reason": res.reason})
+            continue
+        ok, err = _stage_and_install(src_file, dest, spec)
+        if ok:
+            installed.append(safe_name)
+        else:
+            failed.append({"name": safe_name, "status": "install_failed", "reason": err})
+    checks = verify_all_models(dst_root, specs, strict=False, verify_hash=True)
+    return {
+        "ok": bool(checks["all_ok"]) and not failed,
+        "models_dir": str(dst_root),
+        "source_dir": str(src_root),
+        "installed": installed,
+        "skipped": skipped,
+        "failed": failed,
+        "models": checks,
+    }
+
+
+def install_models_from_url(
+    models_dir: Path | str,
+    *,
+    mirror_bases: Sequence[str] | None = None,
+    official_base: str | None = None,
+    manifest: dict[str, ModelSpec] | None = None,
+    force: bool = False,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    """Download, verify, and atomically install required models from HTTPS mirrors."""
+    from . import model_transfer
+
+    dst_root = Path(models_dir)
+    specs = load_models_manifest() if manifest is None else manifest
+    installed: list[str] = []
+    skipped: list[str] = []
+    failed: list[dict[str, Any]] = []
+    for name, spec in sorted(specs.items()):
+        safe_name = validate_model_filename(name)
+        dest = dst_root / safe_name
+        if not force and dest.is_file() and verify_model_file(
+            dst_root, safe_name, specs, strict=False, verify_hash=True
+        ).ok:
+            skipped.append(safe_name)
+            continue
+        urls = build_mirror_candidates(safe_name, mirror_bases=mirror_bases, official_base=official_base)
+        try:
+            model_transfer.transfer(dest, spec, urls, timeout=timeout)
+            installed.append(safe_name)
+        except (EngineError, OSError) as exc:
+            failed.append({"name": safe_name, "status": "download_failed", "reason": str(exc)})
+    checks = verify_all_models(dst_root, specs, strict=False, verify_hash=True)
+    return {
+        "ok": bool(checks["all_ok"]) and not failed,
+        "models_dir": str(dst_root),
+        "installed": installed,
+        "skipped": skipped,
+        "failed": failed,
+        "models": checks,
     }
