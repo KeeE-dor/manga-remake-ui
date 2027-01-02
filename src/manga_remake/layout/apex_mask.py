@@ -4,7 +4,8 @@ Pure NumPy/OpenCV implementation — no PyTorch import so domain/UI import isola
 Algorithm stages are modularized into:
   - `apex_evidence.py`: dark-on-light, solid light-on-dark, and chromatic change evidence
   - `apex_filter.py`: shift-aware unchanged rejection with separate dialogue/SFX policies
-  - `apex_recovery.py`: candidate rescue, padded active-box completion, and zoom windows
+  - `apex_recovery.py`: candidate rescue and padded active-box completion
+  - `apex_recheck.py`: optional 5b budgeted local zoom recheck with focus-scoped safe gating
 """
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
-from typing import Callable
 
 import cv2
 import numpy as np
@@ -24,11 +24,11 @@ from .apex_filter import (
     filter_initial_split,
     filter_unchanged_components,
 )
+from .apex_recheck import CropPredictor, apply_zoom_recheck
 from .apex_recovery import (
     build_active_box_mask,
     complete_active_boxes,
     rescue_candidates,
-    select_zoom_windows,
 )
 from .geometry import _mask_bbox
 from .mask import _detect_oob_border, adjust_mask_pixels
@@ -84,7 +84,7 @@ def compose_apex_result(
     *,
     valid_bounds: np.ndarray | None = None,
     zoom_recheck: bool = False,
-    zoom_predictor: Callable[[np.ndarray], np.ndarray] | None = None,
+    zoom_predictor: CropPredictor | None = None,
     mask_expand_px: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
     """Compose final binary replacement mask and review text mask from dual apexD1 detections."""
@@ -113,28 +113,22 @@ def compose_apex_result(
     c_extra = rescue_candidates(ev, u, extra)
     v_lo = u | c_extra
 
-    bmask = build_active_box_mask(
-        u.shape,
-        ((raw_det.kept_boxes, raw_det.kept_kinds), (top_det.kept_boxes, top_det.kept_kinds)),
-        u,
-        g,
-    )
+    box_pairs = ((raw_det.kept_boxes, raw_det.kept_kinds), (top_det.kept_boxes, top_det.kept_kinds))
+    bmask = build_active_box_mask(u.shape, box_pairs, u, g)
     c_box = complete_active_boxes(ev, v_lo, bmask) & valid_top
     v_cur = g | c_extra | c_box
 
-    zoom_calls = 0
-    zoom_added_px = 0
+    zoom_stats = {
+        "apex_zoom_calls": 0,
+        "apex_zoom_px": 0,
+        "apex_zoom_unmatched": 0,
+        "apex_zoom_rim": 0,
+    }
     if zoom_recheck and zoom_predictor is not None:
-        loc = np.zeros_like(u)
-        for rx, ry, rw, rh, hits in select_zoom_windows(ev.b_any & ~v_cur, ev.p_any & ~v_cur):
-            for idx, img in enumerate((base_rgb, top_rgb)):
-                if hits[idx] >= 20:
-                    zoom_calls += 1
-                    loc[ry:ry + rh, rx:rx + rw] |= np.asarray(zoom_predictor(img[ry:ry + rh, rx:rx + rw]), dtype=bool)
-        if zoom_calls > 0:
-            c_zoom = rescue_candidates(ev, v_cur, loc & valid_top)
-            zoom_added_px = int(np.count_nonzero(c_zoom & ~v_cur))
-            v_cur = v_cur | c_zoom
+        c_zoom, zoom_stats = apply_zoom_recheck(
+            base_rgb, top_rgb, ev, blur, u, g, v_cur, box_pairs, zoom_predictor
+        )
+        v_cur = v_cur | c_zoom
 
     cover_bool = filter_unchanged_components(v_cur, ev, blur, TEXT_FILTER_POLICY) & valid_top
     result = cover_bool.astype(np.uint8) * 255
@@ -144,7 +138,6 @@ def compose_apex_result(
     stats = {
         "apex_extra_px": int(np.count_nonzero(c_extra & ~u)),
         "apex_box_px": int(np.count_nonzero(c_box & ~v_lo)),
-        "apex_zoom_calls": zoom_calls,
-        "apex_zoom_px": zoom_added_px,
+        **zoom_stats,
     }
     return result, text, stats

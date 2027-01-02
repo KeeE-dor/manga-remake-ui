@@ -163,6 +163,9 @@ def test_pipeline_switches_cleanly_between_legacy_and_apex_d1(monkeypatch: pytes
         device="cpu",
         detect_detail=Mock(side_effect=[det_b, det_p]),
         predict_crop_mask=Mock(return_value=np.zeros((10, 10), dtype=bool)),
+        predict_crop_detail=Mock(
+            return_value=(np.zeros((10, 10), dtype=bool), np.zeros((10, 10), dtype=bool))
+        ),
     )
     legacy_det = SimpleNamespace(
         device="cpu",
@@ -432,3 +435,125 @@ def test_apex_color_text_recovery_and_unchanged_color_filtering() -> None:
     assert cover[145:165, 170:200].all()
     # 4. Unchanged blue SFX on black completely dropped
     assert not cover[126:188, 22:104].any()
+
+
+def test_apex_recheck_unmatched_box_recovers_extra_and_blocks_far_background() -> None:
+    """5b unmatched_box recheck (A39-like): base detects active box, top misses it completely.
+    Local shared-ink crop returns the whole white-on-black word in extra_mask (norm=empty)
+    plus an unrelated unchanged background mark far away inside the same crop ->
+    target word is fully recovered while far unchanged mark is strictly blocked."""
+    h, w = 320, 320
+    base = np.full((h, w, 3), 240, dtype=np.uint8)
+    top = np.full((h, w, 3), 240, dtype=np.uint8)
+    # Dark panel [70:210, 70:210] containing white-on-black lettering
+    base[70:210, 70:210] = 15
+    top[70:210, 70:210] = 15
+
+    # Target active box [85:165, 85:165]: erased JP white block in base, added CN white block + lower halftone part in top
+    base[92:118, 92:120] = 245  # erased white JP stroke
+    top[110:142, 108:142] = 245  # main white CN stroke on solid black (generates ev_light)
+    # Lower stroke connected to main CN block over mid-gray (150 -> not <145 dark ink and not <80 solid black; |B-P|=95 > 80)
+    base[142:160, 92:156] = 150
+    top[142:160, 92:156] = 245
+
+    # Far unchanged SFX inside the same ~108x135 zoom crop (must NOT be accepted)
+    for r in range(74, 96, 6):
+        base[r:r + 3, 175:205] = 240
+        top[r:r + 3, 175:205] = 240
+
+    eff_b = np.zeros((h, w), dtype=bool)
+    eff_b[90:120, 90:122] = True
+    empty = np.zeros((h, w), dtype=bool)
+
+    raw_det = ApexDetection(
+        norm_mask=eff_b,
+        extra_mask=empty,
+        kept_boxes=np.array([[85, 85, 165, 165]], dtype=np.float32),
+        kept_kinds=np.array([1], dtype=np.int64),
+        text_mask=empty,
+        effect_mask=eff_b,
+    )
+    top_det = ApexDetection(
+        norm_mask=empty,
+        extra_mask=empty,
+        kept_boxes=np.zeros((0, 4), dtype=np.float32),
+        kept_kinds=np.zeros((0,), dtype=np.int64),
+        text_mask=empty,
+        effect_mask=empty,
+    )
+
+    def fake_crop_detail(crop_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        gray = crop_rgb[..., 0]
+        # Model puts whole connected CN block (main + lower) + far unchanged SFX in extra_mask, norm is empty
+        return np.zeros_like(gray, dtype=bool), gray > 200
+
+    cover, _, stats = compose_apex_result(
+        base,
+        top,
+        raw_det,
+        top_det,
+        valid_bounds=np.ones((h, w), dtype=bool),
+        zoom_recheck=True,
+        zoom_predictor=fake_crop_detail,
+    )
+    assert 1 <= stats["apex_zoom_calls"] <= 2
+    assert stats["apex_zoom_unmatched"] == 1
+    assert cover[114:136, 112:138].all()
+    assert cover[144:160, 96:152].all()  # lower stroke rescued via local extra_mask!
+    assert not cover[74:96, 175:205].any()  # far unchanged SFX blocked!
+
+
+def test_apex_recheck_sfx_rim_extends_connected_norm_tips_only() -> None:
+    """5b sfx_rim recheck (A41-like): both sides have SFX box, but full-page norm truncated
+    a protruding tip into halftone/gray area. Local crop returns connected tip in norm_mask,
+    plus noisy extra_mask and a disconnected norm blob -> only connected norm tip is added."""
+    h, w = 320, 320
+    base = np.full((h, w, 3), 145, dtype=np.uint8)
+    top = np.full((h, w, 3), 145, dtype=np.uint8)
+
+    # Central black-background SFX body [110:190, 110:170] changed between base and top
+    base[110:190, 110:170] = 20
+    top[110:190, 110:170] = 20
+    base[120:180, 122:158] = 245  # erased JP white interior
+    # Protruding tips directly adjacent to eff_b [115:185, 118:162] extending into mid-gray (145) halftone background
+    base[96:116, 146:162] = 245  # top tip (20x16 = 320 px, within 12px rim of y=115)
+    top[96:116, 146:162] = 145
+    base[116:184, 162:174] = 245  # right tip directly touching x=162 (68x12 = 816 px, within 12px rim!)
+    top[116:184, 162:174] = 145
+
+    eff_b = np.zeros((h, w), dtype=bool)
+    eff_b[115:185, 118:162] = True  # truncated main body only
+    eff_p = np.zeros((h, w), dtype=bool)
+    eff_p[120:180, 120:160] = True
+    empty = np.zeros((h, w), dtype=bool)
+
+    boxes = np.array([[110, 110, 172, 190]], dtype=np.float32)
+    kinds = np.array([1], dtype=np.int64)
+    raw_det = ApexDetection(eff_b, empty, boxes, kinds, empty, eff_b)
+    top_det = ApexDetection(eff_p, empty, boxes, kinds, empty, eff_p)
+
+    def fake_crop_detail(crop_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        gray = crop_rgb[..., 0]
+        # High-conf norm catches main body + connected tips, PLUS a disconnected noise patch in corner
+        c_norm = gray > 200
+        c_norm[:12, :12] = True  # disconnected norm blob
+        # Low-conf extra returns whole crop (must be ignored by sfx_rim gate!)
+        c_extra = np.ones_like(c_norm, dtype=bool)
+        return c_norm, c_extra
+
+    cover, _, stats = compose_apex_result(
+        base,
+        top,
+        raw_det,
+        top_det,
+        valid_bounds=np.ones((h, w), dtype=bool),
+        zoom_recheck=True,
+        zoom_predictor=fake_crop_detail,
+    )
+    assert stats["apex_zoom_calls"] >= 1
+    assert stats["apex_zoom_rim"] >= 1
+    # Connected protruding tips in gray background recovered!
+    assert cover[98:114, 148:160].all()
+    assert cover[120:180, 163:172].all()
+    # Unrelated gray background (from extra_mask) and disconnected corner blob NOT added!
+    assert not cover[200:260, 200:260].any()

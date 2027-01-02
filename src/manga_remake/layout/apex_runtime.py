@@ -61,7 +61,13 @@ class ApexDetector:
             effect_mask=effect_mask,
         )
 
-    def predict_crop_mask(self, rgb_crop: np.ndarray) -> np.ndarray:
-        """Standard apexD1 forward pass on a local zoom crop (used when zoom recheck is enabled)."""
+    def predict_crop_detail(self, rgb_crop: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Shared-ink inference on a local zoom crop returning (norm_mask, extra_mask)."""
         self.move_to(self.device)
-        return self.net(rgb_crop).mask
+        text_mask, effect_mask, extra_mask, _boxes, _kinds = self.net.infer_shared(rgb_crop)
+        return np.ascontiguousarray(text_mask | effect_mask), extra_mask
+
+    def predict_crop_mask(self, rgb_crop: np.ndarray) -> np.ndarray:
+        """Backward-compatible single-mask crop predictor (union of norm and extra)."""
+        norm_mask, extra_mask = self.predict_crop_detail(rgb_crop)
+        return np.ascontiguousarray(norm_mask | extra_mask)

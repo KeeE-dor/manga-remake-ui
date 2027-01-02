@@ -63,6 +63,36 @@ def rescue_candidates(
     return take[labels]
 
 
+def iter_active_boxes(
+    shape: tuple[int, int],
+    boxes: np.ndarray,
+    kinds: np.ndarray,
+    u_base: np.ndarray,
+    g_base: np.ndarray,
+    *,
+    max_effect_area: int | None = MAX_EFFECT_BOX_AREA,
+) -> list[tuple[tuple[int, int, int, int], int]]:
+    """Return clipped active (changed) boxes `(x0, y0, x1, y1)` and their `kind`."""
+    h, w = shape
+    active: list[tuple[tuple[int, int, int, int], int]] = []
+    for box, kd in zip(boxes, kinds):
+        x0, y0, x1, y1 = (int(round(float(v))) for v in box)
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(w, x1), min(h, y1)
+        bw, bh = x1 - x0, y1 - y0
+        if bw <= 0 or bh <= 0:
+            continue
+        kind = int(kd)
+        if max_effect_area is not None and kind == 1 and bw * bh > max_effect_area:
+            continue
+        sl = np.s_[y0:y1, x0:x1]
+        u_in = int(np.count_nonzero(u_base[sl]))
+        if u_in >= 20 and int(np.count_nonzero(g_base[sl])) < 0.3 * u_in:
+            continue
+        active.append(((x0, y0, x1, y1), kind))
+    return active
+
+
 def build_active_box_mask(
     shape: tuple[int, int],
     box_pairs: tuple[tuple[np.ndarray, np.ndarray], ...],
@@ -76,19 +106,9 @@ def build_active_box_mask(
     h, w = shape
     bmask = np.zeros((h, w), dtype=bool)
     for boxes, kinds in box_pairs:
-        for box, kd in zip(boxes, kinds):
-            x0, y0, x1, y1 = (int(round(float(v))) for v in box)
-            x0, y0 = max(0, x0), max(0, y0)
-            x1, y1 = min(w, x1), min(h, y1)
-            bw, bh = x1 - x0, y1 - y0
-            if bw <= 0 or bh <= 0:
-                continue
-            if int(kd) == 1 and bw * bh > max_effect_area:
-                continue
-            sl = np.s_[y0:y1, x0:x1]
-            u_in = int(np.count_nonzero(u_base[sl]))
-            if u_in >= 20 and int(np.count_nonzero(g_base[sl])) < 0.3 * u_in:
-                continue
+        for (x0, y0, x1, y1), _ in iter_active_boxes(
+            shape, boxes, kinds, u_base, g_base, max_effect_area=max_effect_area
+        ):
             bmask[max(0, y0 - pad):min(h, y1 + pad), max(0, x0 - pad):min(w, x1 + pad)] = True
     return bmask
 

@@ -128,7 +128,7 @@ def _coverage(inputs, ctx, aligned, shape, steps, stats, *, layout=None):
             raise EngineError(SEG, ErrorCode.INVALID_SHAPE, "Missing apexD1 detections")
         zoom_predictor = None
         if cfg.apex_zoom_recheck and layout is not None:
-            zoom_predictor = layout.get_apex_detector().predict_crop_mask
+            zoom_predictor = layout.get_apex_detector().predict_crop_detail
         cover, text, counters = apex_mask.compose_apex_result(
             inputs["base_rgb"], aligned.aligned_top, raw, translated,
             valid_bounds=aligned.valid_mask, zoom_recheck=cfg.apex_zoom_recheck,
