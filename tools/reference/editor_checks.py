@@ -65,7 +65,7 @@ def check(w,root,wait,accept):
     np.testing.assert_array_equal(latest,open_project(w.saves.last_path)[1].mask)
     w.step(-1)
     wait(w)
-    w.controls.fields["mask","mask_coverage"].setCurrentIndex(0)
+    w.controls.fields["mask","mask_expand_px"].setValue(0)
     t = perf_counter()
     w.preview()
     wait(w)

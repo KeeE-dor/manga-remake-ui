@@ -318,9 +318,7 @@ def _wait_idle(win, app, timeout_s: float = 120.0) -> None:
 def _run_preview_case(win, app, hb: HeartbeatMonitor, stem: str, coverage_idx: int, *, browse: bool = False) -> dict:
     row = _find_page_row(win, stem)
     win.table.selectRow(row)
-    cov = win.controls.fields["mask", "mask_coverage"]
-    if cov.currentIndex() != coverage_idx:
-        cov.setCurrentIndex(coverage_idx)
+    win.controls.fields["mask", "mask_expand_px"].setValue(coverage_idx)
     app.processEvents()
 
     hb.reset()
@@ -338,7 +336,7 @@ def _run_preview_case(win, app, hb: HeartbeatMonitor, stem: str, coverage_idx: i
     devices = list(win.active_page.devices) if win.active_page else []
     return {
         "page": stem,
-        "coverage": "text" if coverage_idx == 0 else "bubble",
+        "coverage": f"expand_{coverage_idx}",
         "elapsed_s": elapsed_s,
         "nonzero_mask_px": nonzero,
         "status": state,
@@ -428,9 +426,10 @@ def run_single_cold(
                      lambda self, model_id, **kw: {"model_id": model_id})
         _wrap_method(OnnxSessionManager, "_create_session_with_policy", tracer, "onnx.create_session",
                      lambda self, path, spec, dev: {"model_id": spec.model_id})
-        _wrap_method(LayoutInferenceService, "get_detector", tracer, "layout.get_detector")
+        _wrap_method(LayoutInferenceService, "get_apex_detector", tracer, "layout.get_apex_detector")
         _wrap_method(LayoutInferenceService, "get_roma", tracer, "layout.get_roma")
-        _wrap_method(LayoutInferenceService, "detect_layout", tracer, "layout.detect_layout")
+        from manga_remake.layout.apex_runtime import ApexDetector
+        _wrap_method(ApexDetector, "detect_detail", tracer, "apex.detect_detail")
         _wrap_method(LayoutInferenceService, "predict_roma_correspondence", tracer, "layout.predict_roma")
         _wrap_method(Workspace, "match", tracer, "workspace.match")
         _wrap_method(Workspace, "render", tracer, "workspace.render",
@@ -474,10 +473,9 @@ def run_single_cold(
                 from manga_remake.engines.mask import build_page_graph
                 from manga_remake.inference.layout_service import LayoutInferenceService
 
-                w.sessions().get_session("ctd.onnx")
                 if w.layout is None:
                     w.layout = LayoutInferenceService(w.models, **w.options)
-                w.layout.get_detector()
+                w.layout.get_apex_detector()
                 w.layout.get_roma()
                 if w.graph is None:
                     w.graph = build_page_graph(w.sessions(), w.layout)

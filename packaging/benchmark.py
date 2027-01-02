@@ -3,7 +3,7 @@
 Synthetic pages only. Measures:
 - Cold startup (when invoked with `--cold-only` in a fresh process)
 - Warmup + N hot rounds separating decode, compute, and write times
-- Full-page cache hit and TextOnly <-> PlainBubble mode-switch cache latency
+- Full-page cache hit and apexD1 expansion cache latency
 - Process peak RSS and PyTorch peak GPU allocated/reserved bytes
 """
 
@@ -49,7 +49,7 @@ def main() -> int:
 
     from manga_remake.application.flow import decode
     from manga_remake.application.workflow import Workspace
-    from manga_remake.domain.config import ConfigV2, MaskCoverageMode
+    from manga_remake.domain.config import ConfigV2
     from manga_remake.pipeline import CancelToken
     from manga_remake.storage.files import image_bytes
     import torch
@@ -58,7 +58,6 @@ def main() -> int:
     cfg = replace(
         cfg,
         resource=replace(cfg.resource, use_gpu_directml=not force_cpu),
-        mask=replace(cfg.mask, koharu_layout=True, roma_refine=True, tiled_inference=False),
     )
     work = Workspace(cfg)
     pairs, _ = work.match(fixture / "base", fixture / "translation", "name")
@@ -119,15 +118,15 @@ def main() -> int:
             t0 = time.perf_counter()
             out = work.render_inputs(pair, CancelToken(), pixels)
             t1 = time.perf_counter()
-            assert all(r.cache_hit for r in out.reports), "Expected full cache hit"
+            assert all(r.cache_hit for r, spec in zip(out.reports, work.graph.ordered_specs, strict=True)
+                       if spec.enabled and spec.stage_id != "enhance.top"), "Expected all cacheable stages to hit"
             cache_hit_ms.append((t1 - t0) * 1000.0)
 
-    # Mode-switch cache latency (TextOnly <-> PlainBubble on page 0).
+    # Cache latency when switching apexD1 expansion on page 0.
     mode_switch_ms = []
     pixels0 = decode(pairs[0])
     for i in range(6):
-        mode = MaskCoverageMode.PLAIN_BUBBLE if i % 2 == 0 else MaskCoverageMode.TEXT_ONLY
-        work.runner.config = replace(work.runner.config, mask=replace(work.runner.config.mask, mask_coverage=mode))
+        work.runner.config = replace(work.runner.config, mask=replace(cfg.mask, mask_expand_px=1 - i % 2))
         t0 = time.perf_counter()
         out = work.render_inputs(pairs[0], CancelToken(), pixels0)
         t1 = time.perf_counter()

@@ -9,9 +9,10 @@ import time
 from unittest.mock import patch
 
 from manga_remake.application.workflow import Pair, Workspace
-from manga_remake.domain.config import ConfigV2, MaskCoverageMode, TopSharpenLevel
+from manga_remake.domain.config import ConfigV2, TopSharpenLevel
 from manga_remake.engines.match import pages
-from manga_remake.layout import align, runtime
+from manga_remake.layout import align
+from manga_remake.layout.apex_runtime import ApexDetector
 from manga_remake.pipeline import runner, BoundedMemoryCache
 from tools.reference import perf_algorithm as perf
 
@@ -79,7 +80,7 @@ def _instrument(stack, work, counts):
 
     current = [None]
     work.runner.progress = lambda stage: current.__setitem__(0, stage)
-    timed(runtime.Detector, "detect", None)
+    timed(ApexDetector, "detect_detail", None)
     timed(align, "_invoke_roma_on_device", "roma")
     timed(pages, "sha256", "file_hash")
     timed(runner, "sha256", "pixel_hash")
@@ -110,9 +111,9 @@ def _render(work, pair, counts, label):
 def _switches(work, pair, counts):
     cfg = work.runner.config
     rows = []
-    for mode in (MaskCoverageMode.TEXT_ONLY, MaskCoverageMode.PLAIN_BUBBLE, MaskCoverageMode.TEXT_ONLY):
-        work.runner.config = replace(cfg, mask=replace(cfg.mask, mask_coverage=mode))
-        rows.append(_render(work, pair, counts, mode.name))
+    for pixels in (0, 1, 0):
+        work.runner.config = replace(cfg, mask=replace(cfg.mask, mask_expand_px=pixels))
+        rows.append(_render(work, pair, counts, f"expand_{pixels}"))
     work.runner.config = replace(cfg, align=replace(cfg.align, top_sharpen=TopSharpenLevel.LIGHT))
     rows.append(_render(work, pair, counts, "sharpen"))
     for stage in ("blend.soft_alpha", "mask.coverage", "align.geometry"):
@@ -186,7 +187,7 @@ def _validate(report, reference=None):
     switches = report["switches"]
     rows = [report["warmup"], *switches]
     if [r["label"] for r in switches] != [
-        "TEXT_ONLY", "PLAIN_BUBBLE", "TEXT_ONLY", "sharpen", "blend.soft_alpha", "mask.coverage", "align.geometry"
+        "expand_0", "expand_1", "expand_0", "sharpen", "blend.soft_alpha", "mask.coverage", "align.geometry"
     ]:
         raise ValueError("Incomplete cache replay")
     if [r["force"] for r in switches] != [None] * 4 + [r["label"] for r in switches[4:]]:

@@ -11,11 +11,10 @@ from .cache import NoopCache, StageCacheKey
 
 SLOTS = {
     "match.pages": ("match.scan", "match.features", "match.score", "match.assign", "match.simple"),
-    "align.geometry": ("align.coarse", "align.patch", "ctd.base", "ctd.top", "layout.base",
-                       "align.warp", "align.tone", "align.rim", "align.prior"),
+    "align.geometry": ("align.coarse", "align.patch", "layout.base",
+                       "align.warp", "align.tone", "align.rim"),
     "mask.detect_top": ("layout.top",),
-    "mask.coverage": ("mask.rooms", "mask.evidence", "mask.regions", "mask.policy",
-                      "mask.extend", "mask.protect", "mask.prune", "mask.modify", "mask.observe"),
+    "mask.coverage": ("mask.modify", "mask.observe"),
     "enhance.sharpen": ("top.sharpen",),
     "enhance.clean_oob": ("top.bounds",),
     "blend.soft_alpha": ("blend.binary", "blend.full", "blend.blank"),

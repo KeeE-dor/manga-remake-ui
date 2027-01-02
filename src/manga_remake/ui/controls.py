@@ -145,11 +145,6 @@ _ENUM_CN_LABELS: dict[tuple[type[Enum], Enum], str] = {
     (schema.TopSharpenLevel, schema.TopSharpenLevel.LIGHT): "轻度",
     (schema.TopSharpenLevel, schema.TopSharpenLevel.MEDIUM): "中度",
     (schema.TopSharpenLevel, schema.TopSharpenLevel.STRONG): "强",
-    (schema.MaskExpandLevel, schema.MaskExpandLevel.COMPACT): "紧凑",
-    (schema.MaskExpandLevel, schema.MaskExpandLevel.STANDARD): "标准",
-    (schema.MaskExpandLevel, schema.MaskExpandLevel.WIDE): "宽松",
-    (schema.MaskCoverageMode, schema.MaskCoverageMode.TEXT_ONLY): "仅覆盖文字",
-    (schema.MaskCoverageMode, schema.MaskCoverageMode.PLAIN_BUBBLE): "覆盖整个纯色气泡",
     (schema.OutputFormat, schema.OutputFormat.PNG): "PNG",
     (schema.OutputFormat, schema.OutputFormat.JPG): "JPEG",
     (schema.OutputFormat, schema.OutputFormat.WEBP): "WebP",
@@ -373,7 +368,7 @@ def control(key: str, value, palette: Palette | None = None, tr: Translator | No
     field = StepperControl(pal, float_mode=False)
     field.setMinimumHeight(38)
     field.setMinimumWidth(164)
-    field.setRange({"tile_size": 64}.get(key, 0), 65536)
+    field.setRange(0, 65536)
     if key == "mask_expand_px":
         field.setRange(-64, 64)
     field.setValue(value)
@@ -823,7 +818,7 @@ class Controls(QWidget):
     def _build_mask_tab(self, tr: Translator) -> QWidget:
         page, layout = self._make_page_layout(
             tr("蒙版", "Mask"),
-            tr("蒙版内使用顶图，其他区域保留底图。", "Configure text/bubble segmentation, expansion, and tiled inference."),
+            tr("蒙版内使用顶图，其他区域保留底图。", "Use the translated image inside the mask and keep the original elsewhere."),
         )
         self._add_group(
             layout,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
 
 import numpy as np
@@ -33,7 +32,6 @@ from manga_remake.inference.preprocess import (
     IMAGENET_STD,
     extract_dinov2_cls_embedding,
     l2_normalize_embeddings,
-    preprocess_ctd_1024_rgb,
     preprocess_imagenet_letterbox_rgb,
     preprocess_xfeat_rgb,
 )
@@ -130,25 +128,25 @@ def test_downloader_safety_mirror_order_and_atomic_install(
 
     monkeypatch.setenv("MANGA_MODEL_BASE_URL", "https://custom.example/models")
     urls = build_mirror_candidates(
-        "ctd.onnx",
+        "matcher_resnet50.onnx",
         mirror_bases=("https://mirror.example/models",),
         official_base="https://official.example/models",
     )
     assert urls == [
-        "https://custom.example/models/ctd.onnx",
-        "https://mirror.example/models/ctd.onnx",
-        "https://official.example/models/ctd.onnx",
+        "https://custom.example/models/matcher_resnet50.onnx",
+        "https://mirror.example/models/matcher_resnet50.onnx",
+        "https://official.example/models/matcher_resnet50.onnx",
     ]
 
-    dest = tmp_path / "ctd.onnx"
+    dest = tmp_path / "matcher_resnet50.onnx"
     dest.write_bytes(b"old-content")
     part = part_file_path(dest)
-    assert part.name == "ctd.onnx.part"
+    assert part.name == "matcher_resnet50.onnx.part"
     part.write_bytes(b"new-content")
     atomic_install_file(part, dest)
     assert dest.read_bytes() == b"new-content"
     assert not part.exists()
-    assert not dest.with_name("ctd.onnx.bak").exists()
+    assert not dest.with_name("matcher_resnet50.onnx.bak").exists()
 
     # Rollback check when os.replace raises on second call.
     part.write_bytes(b"newer")
@@ -169,8 +167,8 @@ def test_downloader_safety_mirror_order_and_atomic_install(
 
     readiness = check_offline_readiness(
         tmp_path,
-        names=("ctd.onnx",),
-        manifest={"ctd.onnx": ModelSpec("ctd.onnx", len(b"new-content"), _sha256(b"new-content"))},
+        names=("matcher_resnet50.onnx",),
+        manifest={"matcher_resnet50.onnx": ModelSpec("matcher_resnet50.onnx", len(b"new-content"), _sha256(b"new-content"))},
     )
     assert readiness["all_ok"] is True
 
@@ -190,10 +188,6 @@ def test_onnx_model_specs_and_preprocessing_contracts() -> None:
     assert b_net.shape == (2, 3, 224, 224) and b_net.dtype == np.float32
     b_xf = preprocess_xfeat_rgb([img])
     assert b_xf.shape == (1, 3, 60, 80) and b_xf.dtype == np.float32
-    b_ctd, meta = preprocess_ctd_1024_rgb(img)
-    assert b_ctd.shape == (1, 3, 1024, 1024) and b_ctd.dtype == np.float32
-    assert meta[0][:2] == (60, 80)
-    assert meta[0][3] == 1024
 
 
 def test_imagenet_letterbox_black_pad_lanczos_half_up_and_dinov2_l2() -> None:
@@ -240,7 +234,6 @@ def test_cpu_runtime_hybrid_cores_padded_buffer_and_cache():
     from manga_remake.domain.config import ConfigV2
     from manga_remake.domain.errors import EngineError, PipelineStage
     from manga_remake.inference.cpu_policy import _performance_cores
-    from manga_remake.inference.preprocess import preprocess_ctd_1024_rgb
     from manga_remake.pipeline.cache import BoundedMemoryCache
     from manga_remake.pipeline.operations import ImageSteps
     from manga_remake.pipeline.stage import StageContext, StageSpec
@@ -251,14 +244,6 @@ def test_cpu_runtime_hybrid_cores_padded_buffer_and_cache():
     assert _performance_cores(entry(0, 1) * 2 + entry(1, 1) + entry(2, 0)) == 2
     assert _performance_cores(bytes(32)) == 0
 
-    out = np.full((1, 3, 32, 32), np.nan, np.float32)
-    for shape in ((32, 32), (16, 32), (64, 15)):
-        image = np.full((*shape, 3), 73, np.uint8)
-        actual, meta = preprocess_ctd_1024_rgb(image, 32, out=out)
-        assert actual is out
-        _, _, h, w = meta[0]
-        assert not actual[:, :, h:, :].any() and not actual[:, :, :, w:].any()
-
     cfg = replace(ConfigV2(), resource=replace(ConfigV2().resource, use_gpu_directml=False))
     ctx = StageContext(cfg, cache=BoundedMemoryCache())
     spec = StageSpec("align.geometry", "model-v1", PipelineStage.ALIGN, (), ())
@@ -267,7 +252,7 @@ def test_cpu_runtime_hybrid_cores_padded_buffer_and_cache():
 
     def run(params=(32,), stage=spec):
         steps = ImageSteps(ctx, stage)
-        res = steps.run_image("ctd.base", image, params, lambda: (calls.append(1) or image[:, :, 0].copy()))
+        res = steps.run_image("layout.base", image, params, lambda: (calls.append(1) or image[:, :, 0].copy()))
         steps.commit()
         return res
 

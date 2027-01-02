@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import QApplication
 from manga_remake.application.batch import preflight
 from manga_remake.application.flow import Flow
 from manga_remake.application.workflow import Workspace
-from manga_remake.domain.config import ConfigV2, MaskCoverageMode
+from manga_remake.domain.config import ConfigV2
 from manga_remake.domain.errors import PipelineStage
 from manga_remake.domain.types import (
     CropRegion,
@@ -24,7 +24,6 @@ from manga_remake.domain.types import (
     PageOutcome,
     PageRef,
     PairDecision,
-    StageReport,
     VersionGuard,
 )
 from manga_remake.editor import Document

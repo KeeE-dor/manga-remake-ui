@@ -21,12 +21,12 @@ Exact pinned versions for the Windows x64 portable package are recorded in `pack
 |---|---|---|---|
 | **CPython 3.12 (`python-build-standalone`)** | PSF-2.0 / MIT | Embedded standalone Windows x64 interpreter (`python/`) | Include PSF license terms; no dependency on host Python/Conda. |
 | **PyQt6 / PyQt6-Qt6 / PyQt6_sip** | **GPL-3.0** (or Riverbank / Qt Commercial) | Desktop GUI workbench, editor canvas, native file dialogs | **Important copyleft notice**: redistributing bundled PyQt6 binaries is governed by GPL-3.0 unless a commercial PyQt6/Qt license is obtained. |
-| **PyTorch & TorchVision** | BSD-3-Clause (plus NVIDIA CUDA Toolkit EULA for `cu130` wheels) | Koharu RF-DETR layout detection & RoMa V2 refinement | Follow BSD-3-Clause and NVIDIA CUDA redistribution terms for GPU builds. |
-| **ONNX Runtime (`onnxruntime-gpu` / `onnxruntime`)** | MIT | Local ONNX inference (DINOv2, ResNet50, XFeat, CTD) | MIT licensed; CUDA EP uses bundled PyTorch CUDA runtime DLLs on Windows. |
+| **PyTorch & TorchVision** | BSD-3-Clause (plus NVIDIA CUDA Toolkit EULA for `cu130` wheels) | Koharu Layout 3 apexD1 segmentation & RoMa V2 refinement | Follow BSD-3-Clause and NVIDIA CUDA redistribution terms for GPU builds. |
+| **ONNX Runtime (`onnxruntime-gpu` / `onnxruntime`)** | MIT | Local ONNX inference (DINOv2, ResNet50, XFeat) | MIT licensed; CUDA EP uses bundled PyTorch CUDA runtime DLLs on Windows. |
 | **OpenCV (`opencv-python-headless` 4.x)** | Apache-2.0 | Deterministic homography/warp/morphology/canvas stroke ops | Pinned to a **single** OpenCV 4.x distribution (`opencv-python-headless`) to keep `warpAffine` boundary parity. |
-| **Pillow** | MIT-CMU | Image decoding/encoding and `PIL.Image.Resampling.BILINEAR` CTD scaling | Retain Pillow license notice. |
+| **Pillow** | MIT-CMU | Image decoding and encoding | Retain Pillow license notice. |
 | **NumPy / SciPy** | BSD-3-Clause | Numerical arrays, Hungarian assignment (`linear_sum_assignment`), geometry | Retain BSD-3-Clause notices. |
-| **RF-DETR / Supervision / SafeTensors / Einops / Rich** | Apache-2.0 / MIT | Koharu layout detector backbone and weight loading | Retain upstream Apache-2.0 / MIT notices. |
+| **SafeTensors / Einops / Rich** | Apache-2.0 / MIT | apexD1 weight loading, tensor operations and diagnostics | Retain upstream Apache-2.0 / MIT notices. |
 | **MSVC App-Local CRT DLLs** | Microsoft Visual C++ Redistributable License | `vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll`, etc. | Bundled for clean-machine execution without separate VC++ install. |
 
 ---
@@ -37,11 +37,10 @@ The model hashes below match `src/manga_remake/inference/models_manifest.json`. 
 
 | Component / Model | File(s) & Approx. Size | Upstream Version / Commit | License | Local Notice Path | SHA-256 | Redistribution Notes |
 |---|---|---|---|---|---|---|
-| **Koharu Layout HighRes** | `models/koharu.safetensors` (~178 MB) | `68077eb09401a46e548190ff2786bd405113ea8b` (RF-DETR Seg 2XL fine-tune) | Apache-2.0 | `src/manga_remake/vendor_vision/koharu/LICENSE`, `NOTICE` | `03de2f77281974f5084cdd8652ace2b55dc15ac0378aed66654e62537cdda255` | Include Apache-2.0 license and NOTICE; trained on Manga109 (dataset not bundled). |
+| **Koharu Layout 3 apexD1** | `models/apexD1.safetensors` (~1.11 GiB) | `mayocream/koharu-layout-3-rc` | Verify upstream code and weight terms | `src/manga_remake/layout/apex_model.py` | `540bcacd2f185a5427b02cb59c2652b2922eb27a81e6a45f5bc992c9070e54a6` | Verify the apexD1 release terms independently of the earlier HighRes model. |
 | **RoMa V2** | `models/roma.pt` (~1,045 MB) | `95c9968145c8906b7b59383258e9f73b02853d89` | Code: MIT; **Weights depend on DINOv3** | `src/manga_remake/vendor_vision/roma/LICENSE` | `1557dec0d21b62366465f7ff4d5fdf228cc695d0582e196ad2b80e05230828b7` | Confirm Meta DINOv3 License compliance before redistributing weights. |
 | **DINOv3** | `src/manga_remake/vendor_vision/dino/` | `adc254450203739c8149213a7a69d8d905b4fcfa` | **Meta DINOv3 License (custom, non-OSI)** | `src/manga_remake/vendor_vision/dino/LICENSE.md` | N/A (source code) | Must include full DINOv3 License text and comply with Trade Controls / prohibited end-use restrictions. |
 | **XFeat** | `models/xfeat_backbone.onnx` + `models/xfeat_backbone.onnx.data` (~2.7 MB) | Verlab XFeat | Apache-2.0 | Upstream project | `86d7d549b380405f208933efb5202e1584d9762f3a72e06e7ed81ca1436972e0` / `d4498528d37bf7c737cce9c135f9b0340d828bab7dc808339e50553ac8c1b7d9` | External data file `.onnx.data` MUST stay beside `.onnx`. |
-| **Comic Text Detector (CTD)** | `models/ctd.onnx` (~90 MB) | Upstream `comic-text-detector` | GPL-3.0 (code) / verify weight origin | Upstream project | `1a86ace74961413cbd650002e7bb4dcec4980ffa21b2f19b86933372071d718f` | Strong copyleft (GPL-3.0); user-fetched recommended for public releases. |
 | **ResNet50 Matcher** | `models/matcher_resnet50.onnx` (~89.6 MB) | Exported ResNet50 feature extractor | Verify upstream checkpoint license | Upstream project | `5a3b21b18feffe13ab2e939c16eae694236e9699e64046f3ea606ee017214bdb` | Verify upstream weights license before public redistribution. |
 | **DINOv2 ViT-S/14** | `models/dinov2_vits14.onnx` (~84.4 MB) | Meta DINOv2 | Apache-2.0 | Upstream project | `6266c3cd72db6953cecdcbfeab9422a9f783d96f1a4e296ba70ffbac43b54a18` | Apache-2.0; retain attribution and license text. |
 
@@ -102,3 +101,13 @@ SOFTWARE.
 - Prefer distributing the **without-models** archive (`packaging/build.py` without `--models`) for public channels; instruct users to place verified weights in `models/` (SHA-256 checked automatically on startup and before inference).
 - Review **PyQt6 GPL-3.0** and **Meta DINOv3 License** obligations before publishing any binary bundle.
 - Verify `SHA256SUMS.txt` and `PACKAGE_MANIFEST.json` before release publication.
+
+
+### Historical model notices
+
+Earlier releases referenced the following models. The current manifest and portable builds exclude both.
+
+| Component / Model | File(s) & Approx. Size | Upstream Version / Commit | License | Local Notice Path | SHA-256 | Redistribution Notes |
+|---|---|---|---|---|---|---|
+| **Koharu Layout HighRes** | `models/koharu.safetensors` (~178 MB) | `68077eb09401a46e548190ff2786bd405113ea8b` (RF-DETR Seg 2XL fine-tune) | Apache-2.0 | `src/manga_remake/vendor_vision/koharu/LICENSE`, `NOTICE` | `03de2f77281974f5084cdd8652ace2b55dc15ac0378aed66654e62537cdda255` | Include Apache-2.0 license and NOTICE; trained on Manga109 (dataset not bundled). |
+| **Comic Text Detector (CTD)** | `models/ctd.onnx` (~90 MB) | Upstream `comic-text-detector` | GPL-3.0 (code) / verify weight origin | Upstream project | `1a86ace74961413cbd650002e7bb4dcec4980ffa21b2f19b86933372071d718f` | Strong copyleft (GPL-3.0); user-fetched recommended for public releases. |

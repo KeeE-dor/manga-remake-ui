@@ -30,7 +30,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "OnnxOutputSpec": (".onnx_service", "OnnxOutputSpec"),
     "OnnxSessionManager": (".onnx_service", "OnnxSessionManager"),
     "LayoutInferenceService": (".layout_service", "LayoutInferenceService"),
-    "LayoutPageResult": (".layout_service", "LayoutPageResult"),
 }
 
 __all__ = list(_LAZY_EXPORTS.keys())
@@ -45,4 +44,3 @@ def __getattr__(name: str) -> Any:
 
     module = import_module(mod_name, __name__)
     return getattr(module, attr_name)
-

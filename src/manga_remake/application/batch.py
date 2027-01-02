@@ -9,7 +9,7 @@ from .workflow import PlanFailure
 from ..domain.config import AlgorithmId as Id
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..pipeline.plan import BUILTINS, compile_plan
-from ..inference.manifest import compute_sha256_cached, load_models_manifest
+from ..inference.manifest import compute_sha256_cached, load_models_manifest, model_path
 from ..pipeline import CancelToken
 from ..storage.files import atomic, config_dict, digest, json_bytes, log, project_bytes, read_json
 
@@ -63,8 +63,22 @@ def _render_paths(root, rel, stem, cfg):
     return outputs
 
 
+def _checkpoint_config(config):
+    # p6.1 receipts hash ordered JSON. Keep the original positions and constants
+    # only here, so default apexD1 renders and manual edits keep their keys.
+    cfg = config_dict(config)
+    cfg["mask"] = {
+        "model_id": None, "tiled_inference": True, "tile_size": 1024, "tile_overlap": 128,
+        "roma_refine": None, "koharu_layout": True, "manual_mode": None, "mask_expand": 1,
+        "mask_expand_px": None, "mask_coverage": 0, "coverage_impl": None, "coverage_version": None,
+        "small_text_enhancement": True, **cfg["mask"],
+    }
+    cfg["resource"].update(koharu_light=False, koharu_percent=50)
+    return cfg
+
+
 def _signature(work, action):
-    cfg = config_dict(work.runner.config)
+    cfg = _checkpoint_config(work.runner.config)
     cfg.pop("desktop", None)
     cfg["output"].pop("conflict_policy")
     cfg["output"].pop("overwrite_existing_remake")
@@ -73,7 +87,7 @@ def _signature(work, action):
         cfg["page_plan_digest"] = compile_plan(work.runner.config).digest
         cfg["encoder_version"] = BUILTINS.resolve("export", work.runner.config.output.exporter_id).version
         for name in sorted(load_models_manifest()):
-            path = work.models / name
+            path = model_path(work.models, name)
             models[name] = compute_sha256_cached(path)[1] if path.is_file() else None
     return sha256(json_bytes([VERSION, action, cfg, models])).hexdigest()
 

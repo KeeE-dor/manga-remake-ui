@@ -58,11 +58,9 @@ from manga_remake.application.workflow import Pair, Workspace
 from manga_remake.domain.config import (
     AlgorithmId,
     ConfigV2,
-    MaskCoverageMode,
-    MaskExpandLevel,
     TopSharpenLevel,
 )
-from manga_remake.domain.errors import EngineError, PipelineStage
+from manga_remake.domain.errors import PipelineStage
 from manga_remake.domain.types import (
     AlignResult,
     CropRegion,
@@ -82,7 +80,7 @@ from manga_remake.engines.match import load_rgb, scan_pages
 from manga_remake.inference import layout_service as _layout_service_mod
 from manga_remake.inference.layout_service import LayoutInferenceService
 from manga_remake.inference.manifest import load_models_manifest
-from manga_remake.layout import mask as layout_mask
+from manga_remake.layout import apex_mask
 from manga_remake.pipeline import runner as _runner_mod
 from manga_remake.pipeline.cache import BoundedMemoryCache
 from manga_remake.pipeline.runner import _page_input_fingerprints
@@ -144,7 +142,6 @@ _SUBSTAGE_KEYS = (
     "ransac",
     "warp",
     "coarse_align",
-    "ctd",
     "detector",
     "roma",
     "mask_compose",
@@ -156,7 +153,6 @@ _TOP_LEVEL_SUBSTAGES = (
     "decode",
     "fingerprint",
     "coarse_align",
-    "ctd",
     "detector",
     "roma",
     "mask_compose",
@@ -364,10 +360,7 @@ def _config_summary(cfg: ConfigV2) -> dict[str, Any]:
     return {
         "align_algorithm": cfg.align.algorithm_id,
         "roma_refine": cfg.mask.roma_refine,
-        "koharu_layout": cfg.mask.koharu_layout,
         "mask_model": cfg.mask.model_id,
-        "mask_coverage": cfg.mask.mask_coverage.name,
-        "mask_expand": cfg.mask.mask_expand.name,
         "top_sharpen": cfg.align.top_sharpen.name,
         "use_gpu": cfg.resource.use_gpu_directml,
         "allow_cpu_fallback": cfg.resource.allow_cpu_fallback,
@@ -1127,7 +1120,7 @@ def _repeat_hits(graph, reports):
 def validate_effective_render(
     result: Any,
     *,
-    expected_mode: MaskCoverageMode | str,
+    expected_mode: str,
     expect_all_miss: bool = False,
     allow_full_top: bool = False,
     require_non_empty: bool = True,
@@ -1165,13 +1158,13 @@ def validate_effective_render(
         ]
         if hit_stages:
             reasons.append(f"unexpected_cache_hit:{','.join(hit_stages)}")
-    mode_name = expected_mode.name if isinstance(expected_mode, MaskCoverageMode) else str(expected_mode)
-    for rep in reports:
-        details = rep.get("details", {}) if isinstance(rep, dict) else rep.details
-        actual = (details or {}).get("coverage")
-        if actual is not None and MaskCoverageMode(actual).name != mode_name:
-            reasons.append("unexpected_coverage_mode")
-    return {"passed": not reasons, "expected_mode": mode_name, "reasons": reasons}
+    expected_route = "apex_d1+zoom" if expected_mode == AlgorithmId.MASK_APEX_D1 else expected_mode
+    for key, rep in zip(stage_ids, reports):
+        if key == "mask.coverage":
+            actual = rep.get("actual_algorithm") if isinstance(rep, dict) else rep.actual_algorithm
+            if actual != expected_route:
+                reasons.append("unexpected_mask_route")
+    return {"passed": not reasons, "expected_mode": expected_mode, "reasons": reasons}
 
 
 def digest_render_result(result: Any, *, graph: Any = None) -> dict[str, Any]:
@@ -1258,9 +1251,7 @@ def missing_evidence(digest):
     required = ["aligned_top", "valid_mask", "flattened"]
     if route != AlgorithmId.MASK_FULL_TOP:
         required.append("coverage_mask")
-        if digest.get("refine_route") != "align_only":
-            required.append("warped_prior")
-        if route not in (AlgorithmId.MASK_BLANK_PROJECT, "ctd_fallback", "ctd_dual"):
+        if route != AlgorithmId.MASK_BLANK_PROJECT:
             required.extend(("text_mask", "oob_mask"))
     arrays = digest.get("arrays", {})
     missing = ["arrays." + k for k in required if not (arrays.get(k) or {}).get("sha256")]
@@ -1455,26 +1446,27 @@ def _micro_a2_patch(shape: tuple[int, int], iters: int) -> dict[str, Any]:
     }
 
 
+def _synthetic_detection(groups, shape):
+    """Adapt synthetic lettering planes to apexD1 without loading model weights."""
+    text, effect = (np.logical_or.reduce(group) if group else np.zeros(shape, bool)
+                    for group in groups[:2])
+    return apex_mask.ApexDetection(
+        text | effect, np.zeros(shape, bool), np.empty((0, 4), np.float32),
+        np.empty(0, np.int64), text, effect,
+    )
+
+
+def _synthetic_mask(sample, top):
+    shape = sample.base_rgb.shape[:2]
+    return apex_mask.compose_apex_result(
+        sample.base_rgb, top, _synthetic_detection(sample.raw_objs, shape),
+        _synthetic_detection(sample.top_objs, shape), valid_bounds=sample.valid_bounds,
+    )
+
+
 def _micro_a5_and_io(iters: int) -> dict[str, Any]:
     sample = build_synthetic_benchmark_samples(include_large=False)[0]
-    cfg_t = MaskCoverageMode.TEXT_ONLY
-    cfg_p = MaskCoverageMode.PLAIN_BUBBLE
-    compose_text, (m_text, _) = _time_callable(
-        lambda: layout_mask.compose(
-            sample.base_rgb, sample.top_rgb, sample.raw_objs, sample.top_objs,
-            sample.prior, valid_bounds=sample.valid_bounds,
-            mask_expand=MaskExpandLevel.STANDARD, mask_coverage=cfg_t,
-        ),
-        iters,
-    )
-    compose_plain, _ = _time_callable(
-        lambda: layout_mask.compose(
-            sample.base_rgb, sample.top_rgb, sample.raw_objs, sample.top_objs,
-            sample.prior, valid_bounds=sample.valid_bounds,
-            mask_expand=MaskExpandLevel.STANDARD, mask_coverage=cfg_p,
-        ),
-        iters,
-    )
+    compose, (m_text, _, _) = _time_callable(lambda: _synthetic_mask(sample, sample.top_rgb), iters)
     blend_stats, _ = _time_callable(
         lambda: blend_soft_alpha(sample.base_rgb, sample.top_rgb, m_text), iters
     )
@@ -1489,8 +1481,7 @@ def _micro_a5_and_io(iters: int) -> dict[str, Any]:
         iters,
     )
     return {
-        "mask_compose_text_only": compose_text,
-        "mask_compose_plain_bubble": compose_plain,
+        "mask_compose_apex": compose,
         "blend_soft_alpha": blend_stats,
         "png_decode_in_memory": decode_stats,
         "page_input_fingerprints": fp_stats,
@@ -1654,14 +1645,14 @@ class SubstageTimer:
         return _wrapped
 
     def _wrap_detector_instance(self, detector: Any) -> None:
-        if detector is None or not hasattr(detector, "detect"):
+        if detector is None or not hasattr(detector, "detect_detail"):
             return
         det_id = id(detector)
         if det_id in self._wrapped_detectors:
             return
-        orig_detect = getattr(detector, "detect")
+        orig_detect = getattr(detector, "detect_detail")
         self._wrapped_detectors.add(det_id)
-        self._patch(detector, "detect", self._wrap_callable("detector", orig_detect))
+        self._patch(detector, "detect_detail", self._wrap_callable("detector", orig_detect))
 
     def __enter__(self) -> SubstageTimer:
         try:
@@ -1686,13 +1677,7 @@ class SubstageTimer:
                 "coarse_align",
                 self._wrap_callable("coarse_align", _align_engine_mod.coarse_align),
             )
-            self._patch(_align_engine_mod, "_ctd", self._wrap_callable("ctd", _align_engine_mod._ctd))
-            self._patch(
-                _mask_engine_mod,
-                "predict_prob_map",
-                self._wrap_callable("ctd", _mask_engine_mod.predict_prob_map),
-            )
-            orig_get_detector = LayoutInferenceService.get_detector
+            orig_get_detector = LayoutInferenceService.get_apex_detector
             timer = self
 
             def _wrapped_get_detector(svc: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1700,9 +1685,9 @@ class SubstageTimer:
                 timer._wrap_detector_instance(det)
                 return det
 
-            self._patch(LayoutInferenceService, "get_detector", _wrapped_get_detector)
+            self._patch(LayoutInferenceService, "get_apex_detector", _wrapped_get_detector)
             if self._work is not None and getattr(self._work, "layout", None) is not None:
-                self._wrap_detector_instance(getattr(self._work.layout, "_detector", None))
+                self._wrap_detector_instance(getattr(self._work.layout, "_apex_detector", None))
 
             orig_align_top = _layout_service_mod._align_page_top
 
@@ -1722,7 +1707,7 @@ class SubstageTimer:
                         timer.totals_ms["roma"] += dt
 
             self._patch(_layout_service_mod, "_align_page_top", _wrapped_align_page_top)
-            self._patch(layout_mask, "compose", self._wrap_callable("mask_compose", layout_mask.compose))
+            self._patch(apex_mask, "compose_apex_result", self._wrap_callable("mask_compose", apex_mask.compose_apex_result))
             for name in ("EnhancementStage", "SelectTop", "Sharpen", "SerialFilter", "CleanBounds"):
                 cls = getattr(_mask_engine_mod, name, None)
                 if cls is not None:
@@ -1752,7 +1737,6 @@ class SubstageTimer:
 def _run_hot_config(
     work: Workspace,
     samples: list[BenchmarkSample],
-    mode: MaskCoverageMode,
     *,
     rounds: int,
     use_render_inputs: bool,
@@ -1761,7 +1745,7 @@ def _run_hot_config(
 ) -> dict[str, Any]:
     if rounds < 1 or not samples or len({s.page_id for s in samples}) != len(samples):
         raise ValueError("Hot benchmark requires distinct pages and at least one round")
-    work.runner.config = replace(work.runner.config, mask=replace(work.runner.config.mask, mask_coverage=mode))
+    mode = work.runner.config.mask.model_id
     pairs = [Pair(s.raw_ref, s.top_ref, s.decision) for s in samples]
     inputs_list = [{"base_rgb": s.base_rgb, "top_rgb": s.top_rgb} for s in samples]
     force_recompute_render(work, pairs[0], inputs_list[0], use_render_inputs=True)
@@ -1820,7 +1804,7 @@ def _run_hot_config(
     if "align.geometry" in stages_out and coarse_by_page:
         stages_out["align.geometry"]["coarse_by_page"] = coarse_by_page
     return {
-        "mode": mode.name,
+        "mode": mode,
         "entry": "render_inputs" if use_render_inputs else "render",
         "overall": compute_stats(all_ms),
         "slowest_page": {"page_id": slowest[0], "max_ms": round(max(slowest[1]), 4)},
@@ -1847,19 +1831,18 @@ def run_hot_benchmark(
     include_matrix: bool = False,
     gpu_sync_diag: bool = False,
 ) -> dict[str, Any]:
-    """Run hot recompute benchmark across TextOnly and PlainBubble plus optional config matrix."""
+    """Run hot recompute benchmark for apexD1 plus optional config matrix."""
     cfg = ConfigV2()
     work = Workspace(cfg, models=models_dir)
     try:
         primary: dict[str, Any] = {}
-        for mode in (MaskCoverageMode.TEXT_ONLY, MaskCoverageMode.PLAIN_BUBBLE):
-            primary[f"{mode.name}_render_inputs"] = _run_hot_config(
-                work, samples, mode, rounds=rounds, use_render_inputs=True, gpu_sync_diag=gpu_sync_diag
+        primary["apex_render_inputs"] = _run_hot_config(
+            work, samples, rounds=rounds, use_render_inputs=True, gpu_sync_diag=gpu_sync_diag
+        )
+        if all(s.raw_ref and s.raw_ref.path is not None for s in samples):
+            primary["apex_render"] = _run_hot_config(
+                work, samples, rounds=rounds, use_render_inputs=False, gpu_sync_diag=gpu_sync_diag
             )
-            if all(s.raw_ref and s.raw_ref.path is not None for s in samples):
-                primary[f"{mode.name}_render"] = _run_hot_config(
-                    work, samples, mode, rounds=rounds, use_render_inputs=False, gpu_sync_diag=gpu_sync_diag
-                )
         model_loads = {
             "detector_load_count": getattr(work.layout, "detector_load_count", 0),
             "roma_load_count": getattr(work.layout, "roma_load_count", 0),
@@ -1874,7 +1857,7 @@ def run_hot_benchmark(
             m_work = Workspace(m_cfg, models=models_dir)
             try:
                 matrix[name] = _run_hot_config(
-                    m_work, samples[:1], MaskCoverageMode.TEXT_ONLY,
+                    m_work, samples[:1],
                     rounds=1, use_render_inputs=True,
                     allow_full_top=(name in ("full_top", "manual_blank")),
                     gpu_sync_diag=gpu_sync_diag,
@@ -1994,16 +1977,9 @@ def _run_cold_worker(
     manager = work.sessions()
     work.layout = LayoutInferenceService(work.models, **work.options)
     work.graph = build_page_graph(manager, work.layout)
-    if cfg.mask.model_id != AlgorithmId.MASK_FULL_TOP and not cfg.mask.manual_mode:
-        manager.get_session("ctd.onnx")
-    if cfg.mask.koharu_layout:
-        try:
-            work.layout.get_detector()
-            if cfg.mask.roma_refine:
-                work.layout.get_roma()
-        except (EngineError, RuntimeError, FileNotFoundError):
-            if not cfg.resource.allow_cpu_fallback:
-                raise
+    work.layout.get_apex_detector()
+    if cfg.mask.roma_refine:
+        work.layout.get_roma()
     t_init_end = time.perf_counter()
 
     pair = Pair(sample.raw_ref, sample.top_ref, sample.decision)
@@ -2057,12 +2033,13 @@ def run_sequence_benchmark(
         all_hit = _repeat_hits(work.graph, out2.reports)
 
         mode_hits: list[dict[str, Any]] = []
-        for mode in (MaskCoverageMode.TEXT_ONLY, MaskCoverageMode.PLAIN_BUBBLE, MaskCoverageMode.TEXT_ONLY):
-            work.runner.config = replace(work.runner.config, mask=replace(work.runner.config.mask, mask_coverage=mode))
+        for pixels in (0, 1, 0):
+            mode = f"expand_{pixels}"
+            work.runner.config = replace(work.runner.config, mask=replace(work.runner.config.mask, mask_expand_px=pixels))
             tm = time.perf_counter()
             om = work.render_inputs(p0, CancelToken(), inp0)
             mode_hits.append({
-                "mode": mode.name, "elapsed_ms": round((time.perf_counter() - tm) * 1000.0, 4),
+                "mode": mode, "elapsed_ms": round((time.perf_counter() - tm) * 1000.0, 4),
                 "hits": [r.cache_hit for r in om.reports],
             })
 
@@ -2112,14 +2089,10 @@ def run_self_drift_check(*, repeats: int = 3) -> dict[str, Any]:
     comparisons: list[dict[str, Any]] = []
     for run_idx in range(max(2, repeats)):
         warped = sampling.warp(sample.top_rgb, sample.base_rgb.shape[:2], lambda xy: geometry.project(inv, xy))
-        cov, txt = layout_mask.compose(
-            sample.base_rgb, warped, sample.raw_objs, sample.top_objs,
-            sample.prior, valid_bounds=sample.valid_bounds,
-            mask_expand=MaskExpandLevel.STANDARD, mask_coverage=MaskCoverageMode.TEXT_ONLY,
-        )
+        cov, txt, _ = _synthetic_mask(sample, warped)
         flat = blend_soft_alpha(sample.base_rgb, warped, cov)
         bundle = {
-            "aligned_top": warped, "valid_mask": sample.valid_bounds, "warped_prior": sample.prior,
+            "aligned_top": warped, "valid_mask": sample.valid_bounds, "warped_prior": None,
             "coverage_mask": cov, "text_mask": txt, "oob_mask": np.where(sample.valid_bounds, 0, cov).astype(np.uint8),
             "flattened": flat, "pair_status": "completed", "locked": True,
             "actual_algorithm": "align.direct_resize", "coarse_route": "align.direct_resize",

@@ -1,6 +1,6 @@
 # 三本实测漫画基准与回归测试指南
 
-本文档面向所有参与 `manga-remake-py` 开发的 Agent 与维护者，说明本机**三本只读真实漫画测试库**的位置、测试分层、评测指标、当前生产基线与标准执行方法，用于在修改匹配、对齐、版面/蒙版分割（`apexD1` / 旧版混合方案）、增强或性能优化后，**验证真实效果并防止对单一画风或问题页过拟合**。
+本文档面向所有参与 `manga-remake-py` 开发的 Agent 与维护者，说明本机**三本只读真实漫画测试库**的位置、测试分层、评测指标、当前生产基线与标准执行方法，用于在修改匹配、对齐、版面/蒙版分割（`apexD1`）、增强或性能优化后，**验证真实效果并防止对单一画风或问题页过拟合**。
 
 ---
 
@@ -148,13 +148,12 @@ finally:
     work.close()
 ```
 
-> 切换测试旧版混合方案时，只需修改 `work.runner.config = ConfigV2(mask=MaskConfig(model_id=Id.MASK_HYBRID_TEXT_BUBBLE, roma_refine=True))`，即可在同进程内验证双方案互不干扰。
 
 ### 方式 3：直接复用/派生已有三书基准脚本
 
 本机 `D:\manga-remake\temp_trace_9pages\` 下已有可直接参考的基准脚本（运行前请先核对脚本内 `MODELS_DIR = Path(r"D:\manga-remake\manga-remake-py\models")`）：
 
-- **`verify_5b_all_gpu.py`**：一次跑完 **60 页三书盲测（分 A/B/C 汇总） + 9 页问题页端到端 `Workspace` + `测试图集` 3 页烟雾与新旧方案切换**（约 2–3 分钟）。
+- **`verify_5b_all_gpu.py`**：一次跑完 **60 页三书盲测（分 A/B/C 汇总） + 9 页问题页端到端 `Workspace` + `测试图集` 3 页烟雾（请移除旧脚本的双模型切换部分）**（约 2–3 分钟）。
 - **`bench_route_a_gpu.py`**：同一批全页检测下做多候选消融（含 **9 页 + 60 页盲测 + 138 页开发集**全套指标与 `judge.regions` 疑难 ROI 输出）。
 - **`val_w5_138.py`**：纯 CPU 快速复用 `temp_kcompare_2dc9` 全页缓存，在 ~10 秒内遍历 **138 页开发集**评估纯后处理/过滤逻辑改动。
 

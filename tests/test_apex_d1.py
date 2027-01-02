@@ -1,4 +1,4 @@
-"""Unit and integration tests for dual-scheme mask support (legacy hybrid + single-model apexD1)."""
+"""Unit and integration tests for apexD1 and legacy configuration migration."""
 
 from __future__ import annotations
 
@@ -17,12 +17,10 @@ from manga_remake.domain.config import (
     AlgorithmId as Id,
     ConfigV2,
     MaskConfig,
-    MaskCoverageMode,
     load_config_dict,
 )
 from manga_remake.domain.errors import EngineError, ErrorCode
 from manga_remake.domain.types import CropRegion, PageRef, VersionGuard
-from manga_remake.engines.align import engine as align_engine
 from manga_remake.engines.mask import build_page_graph
 from manga_remake.engines.match import MatchEngine
 from manga_remake.layout.apex_mask import ApexDetection, compose_apex_result

@@ -10,8 +10,6 @@ from ..domain.config import (
     AlignResampleFilter,
     ConfigV2,
     ConflictPolicy,
-    MaskCoverageMode,
-    MaskExpandLevel,
     NonRigidStrength,
     OutputConfig,
     OutputFormat,
@@ -29,13 +27,14 @@ from ..domain.config import (
     _parse_wire_enum,
 )
 from ..domain.errors import EngineError
+from ..inference.device import emit_inference_log
 from .cache import _stable_hash, align_params_fingerprint, mask_params_fingerprint
 from .operations import OWNERS, resolve_operations
 from .stage import PipelineGraph
 
 TEMPLATE = "builtin.compat.v1"
-COVERAGE = {"builtin.text_only": MaskCoverageMode.TEXT_ONLY,
-            "builtin.plain_bubble": MaskCoverageMode.PLAIN_BUBBLE}
+COVERAGE = "builtin.apex_d1"
+_LEGACY_COVERAGE = frozenset({"builtin.text_only", "builtin.plain_bubble"})
 _WIRE_TO_NAME = {cls: {val: name for name, val in mapping.items()} for cls, mapping in _WIRE_SERDE_NAMES.items()}
 
 _PARAM_ALLOWLIST: dict[str, frozenset[str]] = {
@@ -113,8 +112,7 @@ def _builtins():
         registry.register(Module("export", name, partial(_encoder, name)))
     registry.register(Module("align.geometry", "builtin.geometry", lambda m, l, c: AlignmentEngine(m, l)))
     registry.register(Module("mask.detect_top", "builtin.detect", lambda m, l, c: DetectionStage(m, l)))
-    for name in COVERAGE:
-        registry.register(Module("mask.coverage", name, lambda m, l, c: MaskEngine(l)))
+    registry.register(Module("mask.coverage", COVERAGE, lambda m, l, c: MaskEngine(l)))
     registry.register(Module("enhance.top", "builtin.source", lambda m, l, c: SelectTop()))
     registry.register(Module("enhance.sharpen", "builtin.sharpen", lambda m, l, c: Sharpen(
         c is None or bool(c.align.top_sharpen or c.align.top_denoise))))
@@ -362,8 +360,6 @@ def _apply_align_params(cfg: ConfigV2, params: dict[str, Any]) -> ConfigV2:
         al = replace(al, local_alignment=_require_bool(params["local_alignment"], "local_alignment"))
     if "roma_refine" in params:
         mk = replace(mk, roma_refine=_require_bool(params["roma_refine"], "roma_refine"))
-    if "koharu_layout" in params:
-        _require_bool(params["koharu_layout"], "koharu_layout")  # Legacy preset option, ignored.
     return replace(cfg, align=al, mask=mk)
 
 
@@ -376,21 +372,10 @@ def _apply_mask_params(cfg: ConfigV2, params: dict[str, Any]) -> ConfigV2:
         if not isinstance(v, str) or v not in SUPPORTED_MASK_IDS:
             raise ValueError(f"Unsupported mask model_id: {v!r}")
         mk = replace(mk, model_id=v)
-    if "mask_expand" in params:
-        mk = replace(mk, mask_expand=_parse_preset_wire(params["mask_expand"], MaskExpandLevel, "mask_expand"))
     if "mask_expand_px" in params:
         mk = replace(mk, mask_expand_px=_require_int(params["mask_expand_px"], "mask_expand_px"))
     if "manual_mode" in params:
         mk = replace(mk, manual_mode=_require_bool(params["manual_mode"], "manual_mode"))
-    if "small_text_enhancement" in params:
-        mk = replace(mk, small_text_enhancement=_require_bool(
-            params["small_text_enhancement"], "small_text_enhancement"))
-    if "tiled_inference" in params:
-        mk = replace(mk, tiled_inference=_require_bool(params["tiled_inference"], "tiled_inference"))
-    if "tile_size" in params:
-        mk = replace(mk, tile_size=_require_int(params["tile_size"], "tile_size"))
-    if "tile_overlap" in params:
-        mk = replace(mk, tile_overlap=_require_int(params["tile_overlap"], "tile_overlap"))
     if "apex_zoom_recheck" in params:
         _require_bool(params["apex_zoom_recheck"], "apex_zoom_recheck")
         mk = replace(mk, apex_zoom_recheck=True)
@@ -515,6 +500,9 @@ def _override(cfg: ConfigV2, row: dict[str, Any]) -> ConfigV2:
     name = row["implementation"]
     if not isinstance(name, str):
         raise ValueError("Invalid implementation")
+    if slot == "mask.coverage" and name in _LEGACY_COVERAGE:
+        emit_inference_log("warning", "legacy_mask_preset_migrated", previous=name, current=COVERAGE)
+        name = COVERAGE
     if slot in OWNERS:
         rows = {r[0]: r for r in cfg.operations}
         if name == "builtin" and row["version"] == "1":
@@ -527,8 +515,8 @@ def _override(cfg: ConfigV2, row: dict[str, Any]) -> ConfigV2:
     if slot == "align.geometry":
         return _apply_slot_params(cfg, slot, row["params"]) if "params" in row else cfg
     if slot == "mask.coverage":
-        if name in COVERAGE:
-            mask = replace(cfg.mask, mask_coverage=COVERAGE[name], coverage_impl="", coverage_version="")
+        if name == COVERAGE:
+            mask = replace(cfg.mask, coverage_impl="", coverage_version="")
         else:
             mask = replace(cfg.mask, coverage_impl=name, coverage_version=row["version"])
         cfg = replace(cfg, mask=mask)
@@ -566,13 +554,8 @@ def _slot_param_dicts(cfg: ConfigV2) -> dict[str, dict[str, Any]]:
         ),
         "mask.coverage": dict(
             model_id=cfg.mask.model_id,
-            mask_expand=_WIRE_TO_NAME[MaskExpandLevel][cfg.mask.mask_expand],
             mask_expand_px=cfg.mask.mask_expand_px,
             manual_mode=cfg.mask.manual_mode,
-            small_text_enhancement=cfg.mask.small_text_enhancement,
-            tiled_inference=cfg.mask.tiled_inference,
-            tile_size=cfg.mask.tile_size,
-            tile_overlap=cfg.mask.tile_overlap,
             apex_zoom_recheck=True,
         ),
         "export": dict(
@@ -601,7 +584,7 @@ def export_preset(cfg: ConfigV2, name: str = "custom", *, include_params: bool =
     if align_p:
         overrides.append(dict(slot="align.geometry", implementation="builtin.geometry", version="1", params=align_p))
 
-    cov_impl = cfg.mask.coverage_impl or next(k for k, m in COVERAGE.items() if m == cfg.mask.mask_coverage)
+    cov_impl = cfg.mask.coverage_impl or COVERAGE
     cov_ver = cfg.mask.coverage_version or "1"
     mask_p = _collect_params(cur["mask.coverage"], defaults["mask.coverage"], include_params)
     mask_row: dict[str, Any] = dict(slot="mask.coverage", implementation=cov_impl, version=cov_ver)
@@ -718,12 +701,12 @@ def compile_plan(cfg: ConfigV2, registry: Registry = BUILTINS) -> PagePlan:
 def _compile(align, mask, resource, blend_id, registry, rows, filter_rows, stage_order):
     cfg = ConfigV2(align=align, mask=mask, resource=resource, output=OutputConfig(blend_id=blend_id),
                    stage_order=stage_order)
-    coverage = next(key for key, mode in COVERAGE.items() if cfg.mask.mask_coverage == mode)
+    coverage = COVERAGE
     if cfg.mask.coverage_impl:
         coverage = cfg.mask.coverage_impl
         registry.resolve("mask.coverage", coverage, cfg.mask.coverage_version)
-        if coverage in COVERAGE:
-            raise ValueError("Built-in masks use mask_coverage")
+        if coverage == COVERAGE:
+            raise ValueError("Built-in masks use the default coverage implementation")
     slots: list[tuple[str, str, str | None]] = [
         ("align.geometry", "builtin.geometry", None),
         ("mask.detect_top", "builtin.detect", None),
@@ -740,7 +723,9 @@ def _compile(align, mask, resource, blend_id, registry, rows, filter_rows, stage
     modules = tuple(registry.resolve(slot, impl, ver) for slot, impl, ver in slots)
     payload: dict[str, Any] = dict(
         template=TEMPLATE, revision=12, operations=rows,
-        modules=[(m.slot, m.implementation, m.version) for m in modules],
+        # The p6.1 checkpoint format identifies default apexD1 by its original slot alias.
+        modules=[(m.slot, "builtin.text_only" if m.slot == "mask.coverage" and m.implementation == COVERAGE
+                  else m.implementation, m.version) for m in modules],
         align=align_params_fingerprint(cfg), mask=mask_params_fingerprint(cfg),
         sharpen=int(cfg.align.top_sharpen), denoise=int(cfg.align.top_denoise), gpu=cfg.resource.use_gpu_directml,
     )

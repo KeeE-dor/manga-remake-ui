@@ -194,7 +194,7 @@ class NoopCache:
 
 # Preserve expensive registration and both detections before coverage or cheap copies.
 _PRIORITY = {"align.geometry": 3, "mask.detect_top": 3, "mask.coverage": 1,
-             "ctd.base": 2, "ctd.top": 2, "layout.base": 2}
+             "layout.base": 2}
 
 
 class BoundedMemoryCache:

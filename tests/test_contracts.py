@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import struct
 import subprocess
 import sys
@@ -27,7 +26,6 @@ from manga_remake.domain import (
     AlignResampleFilter,
     AlignResult,
     BatchSummary,
-    ConfigV2,
     CoordinateSpace,
     CropRegion,
     EngineError,
@@ -227,11 +225,9 @@ def test_config_v1_v2_aliases_and_strict_rejection() -> None:
     with pytest.raises(EngineError):
         load_config_dict({"version": 2, "matching": {"similar_threshold": 1.5}})
 
-    with pytest.raises(EngineError):
-        load_config_dict({"version": 2, "mask": {"tile_size": 32}})
-
-    with pytest.raises(EngineError):
-        load_config_dict({"version": 2, "mask": {"tile_size": 128, "tile_overlap": 64}})
+    legacy = load_config_dict({"version": 2, "mask": {"tile_size": 32, "tile_overlap": 64},
+                               "resource": {"koharu_percent": 13}})
+    assert legacy.mask == MaskConfig()
 
     with pytest.raises(EngineError):
         load_config_dict({"version": 2, "output": {"jpeg_quality": 0}})

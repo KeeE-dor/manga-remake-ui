@@ -17,7 +17,7 @@ def _run_case(p, sample, models, name, config):
         bundle = p.captured_bundle(out, evidence, locked=pair.decision.locked)
         digest = p.digest_render_result(bundle, graph=work.graph)
         validation = p.validate_effective_render(
-            bundle, expected_mode=config.mask.mask_coverage, expect_all_miss=True,
+            bundle, expected_mode=config.mask.model_id, expect_all_miss=True,
             allow_full_top=name in ("manual_blank", "full_top"),
         )
         devices = dict(zip(bundle["planned_ids"], (r.device for r in out.reports), strict=True))

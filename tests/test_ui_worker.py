@@ -117,7 +117,7 @@ def test_remote_workspace_render_errors_and_cancel(tmp_path):
     cfg = replace(
         cfg,
         align=replace(cfg.align, algorithm_id=AlgorithmId.ALIGN_DIRECT_RESIZE),
-        mask=replace(cfg.mask, manual_mode=True, roma_refine=False, koharu_layout=False),
+        mask=replace(cfg.mask, manual_mode=True, roma_refine=False),
         resource=replace(cfg.resource, use_gpu_directml=False),
     )
     work, local = RemoteWorkspace(cfg, tmp_path), Workspace(cfg, tmp_path)

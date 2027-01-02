@@ -11,12 +11,12 @@ Algorithm stages are modularized into:
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from ..inference.manifest import APEX_D1_FILENAME, model_path, resolve_models_dir
 from .apex_evidence import extract_change_evidence
 from .apex_filter import (
     TEXT_FILTER_POLICY,
@@ -32,7 +32,6 @@ from .apex_recovery import (
 )
 from .geometry import _mask_bbox
 
-APEX_D1_FILENAME = "apexD1.safetensors"
 APEX_D1_SIZE = 1190095298
 APEX_D1_SHA256 = "540bcacd2f185a5427b02cb59c2652b2922eb27a81e6a45f5bc992c9070e54a6"
 
@@ -110,16 +109,7 @@ def adjust_mask_pixels(mask: np.ndarray, pixels: int, valid_bounds: np.ndarray) 
 
 
 def resolve_apex_weights(models_dir: Path | str | None = None) -> Path:
-    """Resolve apexD1 weight path without importing torch: `MANGA_APEX_D1_WEIGHTS` -> `<models_dir>/apexD1.safetensors`."""
-    env_val = os.environ.get("MANGA_APEX_D1_WEIGHTS", "").strip()
-    if env_val:
-        return Path(env_val).expanduser()
-    if models_dir is not None:
-        return Path(models_dir) / APEX_D1_FILENAME
-    env_dir = os.environ.get("MANGA_MODELS_DIR", "").strip()
-    if env_dir:
-        return Path(env_dir).expanduser() / APEX_D1_FILENAME
-    return Path("models") / APEX_D1_FILENAME
+    return model_path(resolve_models_dir(models_dir), APEX_D1_FILENAME)
 
 
 @dataclass(frozen=True)

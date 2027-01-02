@@ -14,7 +14,6 @@ from manga_remake.domain import (
     CropRegion,
     EngineError,
     ErrorCode,
-    MaskCoverageMode,
     OutputFormat,
     PageBusinessStatus,
     PageId,

@@ -207,24 +207,24 @@ def _run_gui_e2e(pkg: Path, fixture: Path, legacy_mrp: Path, out_path: Path) -> 
         assert win.pairs.rows[0].decision.locked
         win.candidate.hide()
 
-        # Preview TextOnly -> switch PlainBubble (cache hit + distinct coverage)
-        win.controls.fields["mask", "mask_coverage"].setCurrentIndex(0)
+        # Expand the apexD1 mask without recomputing alignment.
+        win.controls.fields["mask", "mask_expand_px"].setValue(0)
         win.preview()
         wait(win)
         mask_text = win.canvas.doc.mask.copy()
-        win.controls.fields["mask", "mask_coverage"].setCurrentIndex(1)
+        win.controls.fields["mask", "mask_expand_px"].setValue(1)
         t_sw = time.perf_counter()
         win.preview()
         wait(win)
         switch_ms = (time.perf_counter() - t_sw) * 1000.0
-        mask_bubble = win.canvas.doc.mask.copy()
+        mask_expanded = win.canvas.doc.mask.copy()
         assert win.canvas.doc.layers.reports[0].cache_hit and win.canvas.doc.layers.reports[1].cache_hit
-        distinct = not np.array_equal(mask_text, mask_bubble)
-        assert distinct, "Expected TextOnly and PlainBubble masks to differ on manga-bubble fixture"
+        distinct = not np.array_equal(mask_text, mask_expanded)
+        assert distinct, "Expected distinct masks after growing the fixture mask by one pixel"
         report["mode_switch_ms"] = round(switch_ms, 2)
-        report["dual_mode_distinct"] = distinct
+        report["expansion_distinct"] = distinct
         report["text_mask_px"] = int(np.count_nonzero(mask_text))
-        report["bubble_mask_px"] = int(np.count_nonzero(mask_bubble))
+        report["expanded_mask_px"] = int(np.count_nonzero(mask_expanded))
 
         # Brush paint + undo/redo + save MRP
         c = win.canvas

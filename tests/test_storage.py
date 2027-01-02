@@ -48,6 +48,8 @@ def test_real_encoders_and_reuse(setup, fmt):
             assert img.size == (21, 15)
     assert batch.preflight(work, pairs, root)[0].status == "reused"
     work.runner.config = configured(work.runner.config, "bubble", fmt)
+    assert batch.preflight(work, pairs, root)[0].status == "reused"
+    work.runner.config = replace(work.runner.config, mask=replace(work.runner.config.mask, mask_expand_px=1))
     assert batch.preflight(work, pairs, root)[0].status == "conflict"
     work.render.assert_called_once()
 

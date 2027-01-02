@@ -334,21 +334,25 @@ class AlignConfig:
     top_denoise: TopDenoiseLevel = TopDenoiseLevel.OFF
 
 
+# Accept these fields on legacy input, but never persist or fingerprint them.
+RETIRED_SETTINGS = {
+    "mask": frozenset({"tiled_inference", "tile_size", "tile_overlap", "small_text_enhancement",
+                       "koharu_layout", "mask_expand", "mask_coverage"}),
+    "resource": frozenset({"koharu_light", "koharu_percent"}),
+}
+
+
 @dataclass(frozen=True)
 class MaskConfig:
     model_id: str = AlgorithmId.MASK_APEX_D1
-    tiled_inference: bool = True
-    tile_size: int = 1024
-    tile_overlap: int = 128
     roma_refine: bool = True
-    koharu_layout: bool = True
     manual_mode: bool = False
+    # Retain the two KHL1 wire fields for direct protocol callers only.
     mask_expand: MaskExpandLevel = MaskExpandLevel.STANDARD
     mask_expand_px: int = 0
     mask_coverage: MaskCoverageMode = MaskCoverageMode.TEXT_ONLY
     coverage_impl: str = ""
     coverage_version: str = ""
-    small_text_enhancement: bool = True
     apex_zoom_recheck: bool = True
 
 
@@ -365,19 +369,10 @@ class OutputConfig:
     overwrite_existing_remake: bool = False
 
 
-KOHARU_PERCENTAGES = range(25, 101, 5)
-
-
 @dataclass(frozen=True)
 class ResourceConfig:
     use_gpu_directml: bool = True
     allow_cpu_fallback: bool = True
-    koharu_light: bool = False
-    koharu_percent: int = 50
-
-    @property
-    def effective_koharu_percent(self):
-        return self.koharu_percent if self.koharu_light and not self.use_gpu_directml else None
 
 
 @dataclass(frozen=True)
@@ -428,20 +423,6 @@ class ConfigV2:
             raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "apex_zoom_recheck must be a bool")
         if type(mk.mask_expand_px) is not int or not -64 <= mk.mask_expand_px <= 64:
             raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "mask_expand_px must be an integer from -64 to 64")
-        if self.resource.koharu_percent not in KOHARU_PERCENTAGES:
-            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "CPU layout percentage must be 25–100 in steps of 5")
-        if mk.tile_size < 64:
-            raise EngineError(
-                PipelineStage.CONFIG,
-                ErrorCode.INVALID_CONFIG,
-                f"mask.tile_size must be >= 64, got {mk.tile_size}",
-            )
-        if mk.tile_overlap >= mk.tile_size // 2 or mk.tile_overlap < 0:
-            raise EngineError(
-                PipelineStage.CONFIG,
-                ErrorCode.INVALID_CONFIG,
-                f"mask.tile_overlap must be in [0, tile_size // 2), got {mk.tile_overlap}",
-            )
         out = self.output
         if not (1 <= out.jpeg_quality <= 100):
             raise EngineError(
@@ -584,15 +565,9 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
             "mask.model_id",
             warnings,
         ),
-        small_text_enhancement=bool(mk.get("small_text_enhancement", True)),
-        tiled_inference=bool(mk.get("tiled_inference", True)),
-        tile_size=int(mk.get("tile_size", 1024)),
-        tile_overlap=int(mk.get("tile_overlap", 128)),
         roma_refine=bool(mk.get("roma_refine", True)),
         manual_mode=bool(mk.get("manual_mode", False)),
-        mask_expand=_parse_wire_enum(mk.get("mask_expand", MaskExpandLevel.STANDARD), MaskExpandLevel, "mask.mask_expand"),
         mask_expand_px=mk.get("mask_expand_px", 0),
-        mask_coverage=_parse_wire_enum(mk.get("mask_coverage", MaskCoverageMode.TEXT_ONLY), MaskCoverageMode, "mask.mask_coverage"),
         apex_zoom_recheck=True,
     )
     output = OutputConfig(
@@ -621,8 +596,6 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
     resource = ResourceConfig(
         use_gpu_directml=bool(rs.get("use_gpu_directml", True)),
         allow_cpu_fallback=bool(rs.get("allow_cpu_fallback", True)),
-        koharu_light=bool(rs.get("koharu_light", False)),
-        koharu_percent=int(rs.get("koharu_percent", 50)),
     )
     return ConfigV2(
         version=CONFIG_V2_VERSION,
@@ -657,6 +630,7 @@ _V1_KNOWN_KEYS = frozenset(
         "similar_threshold", "use_hungarian_matching", "matcher_model",
         "use_gpu_directml", "align_mode", "segment_model", "tiled_inference",
         "tile_size", "tile_overlap", "roma_refine", "koharu_layout",
+        "small_text_enhancement", "koharu_percent", "koharu_light",
         "align_review_mae_threshold", "blend_mode", "output_mode",
         "output_format", "jpeg_quality", "rename_copy",
         "overwrite_existing_remake", "manual_mode", "roma_warp_mode",
@@ -703,13 +677,8 @@ def _build_from_v1(raw: dict[str, Any], warnings: list[str]) -> ConfigV2:
         ),
         mask=MaskConfig(
             model_id=AlgorithmId.MASK_APEX_D1,
-            tiled_inference=bool(raw.get("tiled_inference", True)),
-            tile_size=int(raw.get("tile_size", 1024)),
-            tile_overlap=int(raw.get("tile_overlap", 128)),
             roma_refine=bool(raw.get("roma_refine", True)),
             manual_mode=bool(raw.get("manual_mode", False)),
-            mask_expand=_parse_wire_enum(raw.get("mask_expand", MaskExpandLevel.STANDARD), MaskExpandLevel, "mask_expand"),
-            mask_coverage=_parse_wire_enum(raw.get("mask_coverage", MaskCoverageMode.TEXT_ONLY), MaskCoverageMode, "mask_coverage"),
         ),
         output=OutputConfig(
             output_root=None,

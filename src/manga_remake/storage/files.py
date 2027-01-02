@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image
 
 from ..domain.config import load_config_dict
+from ..domain.config import RETIRED_SETTINGS
 from ..domain.types import CropRegion, PageLayers, PageRef
 from ..engines.blend import blend_soft_alpha
 from ..engines.match import load_rgb
@@ -73,9 +74,14 @@ def config_dict(config, original=None):
     fields = asdict(config)
     obj.update(fields.pop("unknown_fields"))
     fields.pop("warnings")
+    for retired in RETIRED_SETTINGS.values():
+        for key in retired:
+            obj.pop(key, None)
     for key, value in fields.items():
         if isinstance(value, dict) and isinstance(obj.get(key), dict):
             value = {**obj[key], **value}
+        for retired in RETIRED_SETTINGS.get(key, ()):
+            value.pop(retired, None)
         obj[key] = value
     if not config.stage_order:
         obj.pop("stage_order", None)

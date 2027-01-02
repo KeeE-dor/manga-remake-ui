@@ -76,7 +76,7 @@ def walk(w, root):
 
 
 def export_check(w, root, i, mode):
-    w.controls.fields["mask","mask_coverage"].setCurrentIndex(i)
+    w.controls.fields["mask","mask_expand_px"].setValue(i)
     w.stack.setCurrentIndex(0)
     w.paths[2].setText(str(root/("ui_"+mode)))
     w.result = None
@@ -133,11 +133,11 @@ def main(root, models, scale):
             w.resize(1150,800)
             result["event_ticks"] = walk(w,root)
             assert result["event_ticks"] > 2
-            result["exports"] = [export_check(w,root,i,m) for i,m in enumerate(("text","bubble"))]
+            result["exports"] = [export_check(w,root,0,"apex")]
             if os.environ.get("MANGA_CHECK_EDITOR")=="1":
                 from tools.reference.editor_checks import check
                 result["editor"] = check(w,root,wait,accept)
-                w.controls.fields["mask","mask_coverage"].setCurrentIndex(1)
+            w.controls.fields["mask","mask_expand_px"].setValue(1)
             w.controls.desktop["language"].setCurrentIndex(1)
             w.save()
             wait(w)
@@ -148,7 +148,7 @@ def main(root, models, scale):
         win.show()
         QTest.qWait(100)
         assert win.remake_view.rename_btn.text()=="Rename" and not win.pairs.rows
-        assert win.controls.fields["mask","mask_coverage"].currentIndex()==1
+        assert win.controls.fields["mask","mask_expand_px"].value()==1
         win.close()
         result["restart"] = True
     (root/f"desktop_{scale}.json").write_text(json.dumps(result),encoding="utf8")

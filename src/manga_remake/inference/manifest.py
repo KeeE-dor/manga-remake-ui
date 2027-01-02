@@ -78,6 +78,18 @@ def load_models_manifest(manifest_path: Path | str | None = None) -> dict[str, M
     return specs
 
 
+APEX_D1_FILENAME = "apexD1.safetensors"
+
+
+def model_path(models_dir: Path | str, name: str) -> Path:
+    """Resolve the same apexD1 override for inference, diagnostics and render receipts."""
+    if name == APEX_D1_FILENAME:
+        override = os.environ.get("MANGA_APEX_D1_WEIGHTS", "").strip()
+        if override:
+            return Path(override).expanduser()
+    return Path(models_dir) / name
+
+
 def resolve_models_dir(explicit: Path | str | None = None) -> Path:
     """Resolve models directory: explicit -> MANGA_MODELS_DIR -> portable_models_dir()."""
     if explicit is not None and str(explicit).strip():
@@ -170,7 +182,7 @@ def verify_model_file(
     visited = set() if _visited is None else _visited
     visited.add(name)
     spec = specs[name]
-    path = Path(models_dir) / name
+    path = model_path(models_dir, name)
     status, actual_size, actual_sha, reason = _check_single_file(path, spec, verify_hash=verify_hash)
     comp_results: list[ModelVerifyResult] = []
     for comp_name in spec.companions:

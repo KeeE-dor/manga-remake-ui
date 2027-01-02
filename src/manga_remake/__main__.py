@@ -8,8 +8,9 @@ import sys
 
 from .application.batch import execute, preflight
 from .application.workflow import Workspace, match_state, read_plan, save_state
-from .domain.config import AlgorithmId as Id, MaskCoverageMode, OutputFormat
+from .domain.config import AlgorithmId as Id, OutputFormat
 from .domain.errors import EngineError
+from .inference.device import emit_inference_log
 from .inference.manifest import verify_all_models
 from .paths import portable_config_dir
 from .pipeline.operations import SLOTS
@@ -49,7 +50,8 @@ def parser():
         if name == "render":
             p.add_argument("--plan", type=Path, required=True)
             p.add_argument("--out", type=Path, required=True)
-            p.add_argument("--mode", choices=("text", "bubble"))
+            p.add_argument("--mode", choices=("apex", "text", "bubble"), metavar="apex",
+                           help="Use apexD1. Legacy text/bubble aliases use the same algorithm.")
             p.add_argument("--format", choices=("png", "jpg", "webp", "psd", "layers"))
             p.add_argument("--policy", choices=("fail", "skip", "overwrite", "version"), default="fail")
             p.add_argument("--action", choices=("render", "copy", "reverse"), default="render")
@@ -59,7 +61,12 @@ def parser():
 
 def configured(cfg, mode, fmt):
     if mode:
-        cfg = replace(cfg, mask=replace(cfg.mask, coverage_impl="", coverage_version="", mask_coverage=MaskCoverageMode(int(mode == "bubble"))))
+        mask = replace(cfg.mask, coverage_impl="", coverage_version="")
+        if mode == "apex":
+            mask = replace(mask, model_id=Id.MASK_APEX_D1, manual_mode=False)
+        else:
+            emit_inference_log("warning", "legacy_mask_mode_migrated", previous=mode, current=mask.model_id)
+        cfg = replace(cfg, mask=mask)
     if fmt:
         output = replace(cfg.output, exporter_id=EXPORTS.get(fmt, Id.EXPORT_IMAGE))
         if fmt not in EXPORTS:

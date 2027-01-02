@@ -55,20 +55,20 @@ def integration(run, models):
         return data
     call("doctor")
     call("match", "--raw", raw, "--top", top, "--strategy", "name", "--plan", plan)
-    for mode in ("text", "bubble"):
-        render = ("render", "--plan", plan, "--mode", mode, "--out", run/mode)
-        if call(*render, "--dry-run")["counts"] != {"ready": 1}:
-            raise ValueError("Bad dry run")
-        row = call(*render)["rows"][0]
-        image, project = map(Path, row["targets"][:2])
-        call("inspect-project", project)
-        with Image.open(image) as img:
-            np.testing.assert_array_equal(np.asarray(img), open_project(project)[1].flattened)
-        (run/f"{mode}.json").write_text(json.dumps(row["stages"]), encoding="utf8")
-        if call(*render)["counts"] != {"reused": 1}:
-            raise ValueError("Bad checkpoint")
+    mode = "apex"
+    render = ("render", "--plan", plan, "--mode", mode, "--out", run/mode)
+    if call(*render, "--dry-run")["counts"] != {"ready": 1}:
+        raise ValueError("Bad dry run")
+    row = call(*render)["rows"][0]
+    image, project = map(Path, row["targets"][:2])
+    call("inspect-project", project)
+    with Image.open(image) as img:
+        np.testing.assert_array_equal(np.asarray(img), open_project(project)[1].flattened)
+    (run/f"{mode}.json").write_text(json.dumps(row["stages"]), encoding="utf8")
+    if call(*render)["counts"] != {"reused": 1}:
+        raise ValueError("Bad checkpoint")
     call("verify")
-    return dict(calls=calls, pixel_roundtrips=2, exit_code=0)
+    return dict(calls=calls, pixel_roundtrips=1, exit_code=0)
 
 
 def verify_storage(run, root, models):

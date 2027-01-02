@@ -18,6 +18,9 @@ inference = [
     "opencv-python-headless>=4.9",
     "Pillow>=10.0",
     "torch>=2.2",
+    "torchvision",
+    "safetensors>=0.8.0",
+    "einops>=0.8.0",
 ]
 dev = [
     "pytest>=8.0",
@@ -28,6 +31,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "manga_remake" = ["assets/*.ico", "assets/*.png"]
+"manga_remake.inference" = ["models_manifest.json"]
 "manga_remake.assets" = ["*.ico", "*.png"]
 
 [tool.pytest.ini_options]
@@ -37,5 +41,4 @@ addopts = ["-q"]
 filterwarnings = [
     "ignore:The pynvml package is deprecated:FutureWarning",
     "ignore:`torch\\.jit\\.script` is deprecated:DeprecationWarning",
-    "ignore:rfdetr\\..* is deprecated:DeprecationWarning",
 ]
