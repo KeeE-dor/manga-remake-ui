@@ -258,3 +258,79 @@ def test_ui_mask_controls_dual_scheme_toggle(window) -> None:
     assert cfg.mask.model_id == Id.MASK_APEX_D1
     assert cfg.mask.apex_zoom_recheck is True
     assert cfg.mask.mask_coverage == MaskCoverageMode.TEXT_ONLY
+
+
+def test_apex_v2_white_on_black_shifted_sfx_and_split_text_effect() -> None:
+    """Verify v2 fixes: solid white-on-black recovery, shifted unchanged SFX filtering,
+    and text/effect split filtering preventing changed dialogue from gluing onto touching SFX."""
+    h, w = 240, 260
+    base = np.full((h, w, 3), 255, dtype=np.uint8)
+    top = np.full((h, w, 3), 255, dtype=np.uint8)
+
+    # 1. Black panel with bold white Chinese text added in top (extra_mask + active-box WoB)
+    base[10:90, 10:115] = 15
+    top[10:90, 10:115] = 15
+    top[25:55, 22:55] = 245  # rescued via extra_mask
+    top[25:55, 70:100] = 245  # completed inside kept box
+
+    # 2. Shifted (+5px dy) unchanged background SFX over dark hair
+    base[110:190, 10:115] = 20
+    top[110:190, 10:115] = 20
+    for r in range(125, 165, 8):
+        base[r:r + 3, 25:85] = 240
+        top[r + 5:r + 8, 25:85] = 240
+
+    # 3. Changed speech bubble (text_mask) physically touching an unchanged SFX below (effect_mask)
+    base[20:70, 150:230] = 250
+    top[20:70, 150:230] = 250
+    base[30:62, 165:195] = 15  # erased Japanese text
+    top[30:62, 200:222] = 15  # added Chinese text
+    for r in range(72, 140, 6):
+        base[r:r + 3, 160:220] = 30
+        top[r:r + 3, 160:220] = 30
+
+    text_b = np.zeros((h, w), dtype=bool)
+    text_b[28:72, 160:225] = True  # changed dialogue touching y=72
+    eff_b = np.zeros((h, w), dtype=bool)
+    eff_b[122:168, 22:88] = True  # shifted unchanged SFX
+    eff_b[70:142, 158:222] = True  # touching unchanged SFX (overlaps y=70..72 with text_b!)
+
+    text_p = np.zeros((h, w), dtype=bool)
+    text_p[28:72, 160:225] = True
+    eff_p = np.zeros((h, w), dtype=bool)
+    eff_p[127:173, 22:88] = True
+    eff_p[70:142, 158:222] = True
+    eff_p[25:55, 70:80] = True  # partial WoB detection inside kept box
+
+    extra_p = np.zeros((h, w), dtype=bool)
+    extra_p[22:58, 20:58] = True  # missed WoB word present in extra_mask
+
+    raw_det = ApexDetection(
+        norm_mask=text_b | eff_b,
+        extra_mask=np.zeros((h, w), dtype=bool),
+        kept_boxes=np.array([[155, 25, 228, 72], [65, 20, 105, 62]], dtype=np.float32),
+        kept_kinds=np.array([0, 1], dtype=np.int64),
+        text_mask=text_b,
+        effect_mask=eff_b,
+    )
+    top_det = ApexDetection(
+        norm_mask=text_p | eff_p,
+        extra_mask=extra_p,
+        kept_boxes=np.array([[155, 25, 228, 72], [65, 20, 105, 62]], dtype=np.float32),
+        kept_kinds=np.array([0, 1], dtype=np.int64),
+        text_mask=text_p,
+        effect_mask=eff_p,
+    )
+
+    cover, _, stats = compose_apex_result(base, top, raw_det, top_det, zoom_recheck=False)
+    # 1. Both white-on-black words recovered (extra_mask + active-box), dark background untouched
+    assert cover[30:50, 26:50].all()
+    assert cover[30:50, 82:96].all()
+    assert not cover[70:85, 20:100].any()
+    assert stats["apex_extra_px"] > 0
+    assert stats["apex_box_px"] > 0
+    # 2. Shifted (+5px) unchanged SFX completely dropped
+    assert not cover[122:173, 22:88].any()
+    # 3. Changed dialogue kept while touching unchanged SFX below is completely dropped
+    assert cover[35:58, 170:190].all()
+    assert not cover[80:140, 160:220].any()

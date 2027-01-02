@@ -49,14 +49,16 @@ class ApexDetector:
                 _release_cuda()
 
     def detect_detail(self, rgb: np.ndarray) -> ApexDetection:
-        """Single-pass shared-ink inference returning normal mask, extra low/obj mask, and kept boxes."""
+        """Single-pass shared-ink inference returning split text/effect masks, extra mask, and kept boxes."""
         self.move_to(self.device)
-        norm_mask, extra_mask, kept_boxes, kept_kinds = self.net.infer_shared(rgb)
+        text_mask, effect_mask, extra_mask, kept_boxes, kept_kinds = self.net.infer_shared(rgb)
         return ApexDetection(
-            norm_mask=norm_mask,
+            norm_mask=np.ascontiguousarray(text_mask | effect_mask),
             extra_mask=extra_mask,
             kept_boxes=kept_boxes,
             kept_kinds=kept_kinds,
+            text_mask=text_mask,
+            effect_mask=effect_mask,
         )
 
     def predict_crop_mask(self, rgb_crop: np.ndarray) -> np.ndarray:

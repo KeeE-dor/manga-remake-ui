@@ -1018,10 +1018,11 @@ class KoharuLayout(nn.Module):
         coarse = F.interpolate(vit[-1].float(), size=maps[2].shape[2:], mode="bilinear", align_corners=False)
         context = torch.cat([level(maps[2]), middle.float(), level(coarse)], 1).to(HALF)
 
-        def paint_subset(sub_keep, sub_texts):
+        def paint_subset(sub_keep, sub_texts, split=False):
             n = len(sub_keep)
             if n == 0:
-                return np.zeros(shape, dtype=bool)
+                empty = np.zeros(shape, dtype=bool)
+                return (empty, empty.copy()) if split else empty
             b = found["boxes"][sub_keep].floor()
             near = lambda at, lo, hi: (at >= lo - 3) & (at <= hi + 3)
             live = near(rows, b[:, 1:2], b[:, 3:4])[:, :, None] & near(columns, b[:, 0:1], b[:, 2:3])[:, None]
@@ -1036,16 +1037,23 @@ class KoharuLayout(nn.Module):
             prior = torch.stack([torch.cat([z[sl], none]).amax(0) for sl in halves])
             where = torch.stack([torch.cat([live[sl], none > 0]).any(0) for sl in halves])
             more = self.detail(context, y, torch.cat([ink_f, prior.amax(0)[None, None]], 1).to(HALF))[0]
-            out = (prior + more).masked_fill(~where, low)[:, :h, :w].amax(0)
+            out = (prior + more).masked_fill(~where, low)[:, :h, :w]
+            if split:
+                if (h, w) != shape:
+                    out = F.interpolate(out[None], size=shape, mode="bilinear", align_corners=False)[0]
+                arr = (out >= 0).cpu().numpy()
+                return arr[0].copy(), arr[1].copy()
+            merged = out.amax(0)
             if (h, w) != shape:
-                out = F.interpolate(out[None, None], size=shape, mode="bilinear", align_corners=False)[0, 0]
-            return (out >= 0).cpu().numpy().copy()
+                merged = F.interpolate(merged[None, None], size=shape, mode="bilinear", align_corners=False)[0, 0]
+            return (merged >= 0).cpu().numpy().copy()
 
-        norm_mask = paint_subset(keep, texts)
-        extra_mask = paint_subset(extra_keep, len(t_idx))
+        text_mask, effect_mask = paint_subset(keep, texts, split=True)
+        extra_mask = paint_subset(extra_keep, len(t_idx), split=False)
         scale = max(shape) / max(h, w)
         return (
-            norm_mask,
+            text_mask,
+            effect_mask,
             extra_mask,
             np.array(boxes * scale, dtype=np.float32, copy=True),
             np.array(kinds, dtype=np.int64, copy=True),
