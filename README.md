@@ -5,32 +5,35 @@
 ![Python](https://img.shields.io/badge/python-3.12-green)
 ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20(PyQt6%20Bundle)-orange)
 
-**Manga Remake 2.0** 是纯 Python 架构的漫画翻修桌面工作台（**PyQt6 + PyTorch + ONNX Runtime + OpenCV**），面向「生肉底图 × 汉化/修图顶图」的自动化配准替换、版面文字/拟声词分割、交互式蒙版精修与多格式导出。
+Manga Remake 2.0 是一个纯 Python 的漫画重嵌桌面工具（基于 PyQt6、PyTorch、ONNX Runtime 和 OpenCV）。它负责把生肉底图和汉化顶图自动配对、对齐，抠出顶图里的文字与拟声词贴回高清底图，并提供画笔编辑器用来微调蒙版，最后导出为图片、分层 PSD 或 `.mrp` 工程文件。
 
 ## 界面预览
 
 ### 1. 自动匹配与批量重嵌
-展示底图/顶图自动配对、匹配度评分与逐页锁定/替换/重嵌流程。
+
+按文件名或画面特征自动配对底图和顶图，列出匹配分数，支持逐页锁定、替换候选页和批量重嵌。
 
 ![自动匹配与批量重嵌](docs/assets/screenshot-match.jpg)
 
-### 2. 交互式蒙版与成图精修编辑器
-展示双栏对照预览、文字/拟声词蒙版叠加与页面队列快速切换。
+### 2. 编辑器蒙版画笔精修
 
-![交互式蒙版与成图精修编辑器](docs/assets/screenshot-editor.jpg)
+在放大视图下用画笔实时涂抹或擦除蒙版，直接对照底图与顶图修补局部文字细节。
 
-### 3. 外观、硬件加速与精细化设置
-展示浅色/深色/跟随系统主题、GPU 加速开关与匹配/对齐/蒙版/导出/快捷键分类设置。
+![编辑器蒙版画笔精修](docs/assets/demo-editor.gif)
 
-![外观、硬件加速与精细化设置](docs/assets/screenshot-settings.jpg)
+### 3. 设置页
 
-## 核心能力
+支持浅色、深色和跟随系统三种主题，提供 GPU 加速开关，以及匹配、对齐、蒙版、导出和快捷键的分类配置。
 
-- **智能页面匹配**：基于 ResNet50 / DINOv2 视觉特征与匈牙利算法自动配对底图与顶图，支持异常分值告警与交互式候选替换。
-- **高精度几何对齐**：融合 XFeat 关键点初配准与 RoMa V2 稠密细化，自动处理跨分辨率、裁切偏移与轻微形变。
-- **版面与文字分割**：内置 Koharu Layout 3 `apexD1` 模型识别对话气泡文字与手绘拟声词墨迹，结合差异门控与背景降噪保留原始网点与线稿。
-- **交互式画笔精修**：PyQt6 桌面编辑器支持多图层预览、局部画笔涂抹/擦除、快捷键与撤销重做，随时保存为 `.mrp` 项目文件。
-- **多格式导出**：支持导出 PNG / JPG / WebP、原生分层 PSD 及分层目录，并支持断点复核与跳过/覆盖/版本化策略。
+![设置页](docs/assets/screenshot-settings.jpg)
+
+## 主要功能
+
+- 页面匹配：用 ResNet50 和 DINOv2 提取画面特征，配合匈牙利算法自动配对底图与顶图；分数偏低时给出提醒，支持手动替换候选页。
+- 几何对齐：先由 XFeat 做关键点粗配准，再用 RoMa V2 做稠密细化，处理底图和顶图之间的分辨率差异、裁切偏移和轻微形变。
+- 文字与拟声词分割：通过 Koharu Layout 3 的 `apexD1` 模型识别对话文字和手绘拟声词，结合像素差异门控与降噪，尽量保留原始网点和线稿。
+- 交互式蒙版编辑：内置 PyQt6 画布编辑器，支持多图层切换、画笔涂抹与擦除、撤销重做以及自定义快捷键，结果可保存为 `.mrp` 工程文件。
+- 多格式导出：支持导出 PNG、JPG、WebP、原生分层 PSD 和分层目录，提供跳过、覆盖和版本化命名策略，中断后也可从断点继续。
 
 ## 处理流程
 
@@ -69,27 +72,20 @@ flowchart LR
 
 </details>
 
----
+## 下载与快速开始
 
-## 下载与快速开始（便携无模型骨架包）
-
-公开发行版提供两种 **Windows x64 便携无模型骨架包**（内含独立 Python 3.12 运行时与全部依赖，无需本机安装 Python 或 CUDA Toolkit）：
+公开发行版提供两个 Windows x64 便携骨架包。包内自带独立的 Python 3.12 运行时和全部依赖，不需要在本机预先安装 Python 或 CUDA Toolkit。
 
 | 版本 | 适用设备 | 说明 |
 |---|---|---|
-| **CUDA 13.0 版 (`cu130`)** | NVIDIA 显卡（支持 CUDA 13.0 驱动） | 首选推荐，推理速度最快；启动时自动探测 GPU 推理可用性，不可用时自动回退 CPU 并在状态栏提示原因，也可通过 `start.cmd --force-cpu` 或界面设置切回 CPU |
-| **CPU 版 (`cpu`)** | 无 NVIDIA 独显 / 核显或纯 CPU 环境 | 体积更小，开箱即用 CPU 推理 |
+| CUDA 13.0 版 (`cu130`) | 支持 CUDA 13.0 驱动的 NVIDIA 显卡 | 推理速度最快。启动时会实测 GPU 推理是否可用，不可用时自动切回 CPU 并在状态栏说明原因；也可以用 `start.cmd --force-cpu` 或在设置页里手动关闭 GPU |
+| CPU 版 (`cpu`) | 没有 NVIDIA 独显或纯 CPU 环境 | 压缩包约 206 MiB，不带 CUDA 运行库 |
 
-**解压说明**：
-- 解压到任意本地目录即可运行，**已完整支持中文路径与空格路径**。
-- 便携版将配置、缓存与日志严格隔离在解压目录下的 `config/` 与 `logs/` 中，不会污染系统环境变量或注册表。
-- 直接双击 `MangaRemake.exe` 启动桌面工作台（无黑框、带程序图标）；首次缺少模型时会自动弹出**图形化模型管理器**。
+解压到任意本地目录就能直接运行，路径里有中文、空格或方括号都可以。便携版的配置、缓存和日志全部保存在解压目录的 `config/` 和 `logs/` 里，不会改动系统环境变量或注册表。
 
----
+## 安装必需模型（共 6 个文件）
 
-## 安装必需模型（6 个文件）
-
-由于第三方模型许可边界，公开发行骨架包**不包含模型权重**。请自行获取以下 **6 个必需模型文件**并安装至 `models/` 目录：
+受第三方模型许可条款限制，公开骨架包里不附带模型权重。使用前需要准备下面这 6 个文件并放到 `models/` 目录中：
 
 | 文件名 | 精确大小（字节 / 约略） | 作用 | SHA-256 |
 |---|---|---|---|
@@ -102,94 +98,79 @@ flowchart LR
 
 ### 安装方式
 
-1. **方式一（图形化模型管理器，推荐）**：双击 `MangaRemake.exe` 启动，若模型缺失会自动弹出模型管理器（后续也可在设置页随时打开）：
-   - 支持一键下载经过核实的原作者源 `apexD1.safetensors` 与 `roma.pt`，并支持**断点续传**；
-   - 支持「导入文件夹」一键校验并导入本地模型，或填写自定义 HTTPS 镜像地址（多个地址用分号隔开）；
-   - 所有文件均须通过精确大小与 SHA-256 校验后才原子写入 `models\`。
-2. **方式二（手动复制）**：将上述 6 个文件直接复制到解压目录的 `models\` 文件夹下。
-3. **方式三（命令行原子安装与校验）**：使用便携包内置命令行自动校验大小与 SHA-256 并原子写入：
+1. 图形化模型管理器（推荐）：直接双击 `MangaRemake.exe`。检测到缺少或损坏的模型时，程序会自动打开模型管理窗口（平时也可以从设置页进入）。窗口里可以直接下载已核实原作者直链的 `apexD1.safetensors` 和 `roma.pt`，支持断点续传；其余 4 个 ONNX 相关文件可以点「导入文件夹」从本地导入，或者填写自定义 HTTPS 镜像地址（多个地址用分号隔开）。所有文件都会先核对字节数和 SHA-256，校验通过才写入 `models\`。
+2. 手动复制：把这 6 个文件直接复制到解压目录下的 `models\` 文件夹。
+3. 命令行安装：在解压目录执行以下命令，同样会做大小与 SHA-256 校验并原子替换：
 
 ```cmd
 :: 从本地目录安装（支持扁平目录或含 models\ 子目录）
 start.cmd install-models --from "D:\path\to\your\models"
 
-:: 或从兼容的 HTTPS 镜像基地址拉取安装（支持断点续传与原作者源自动回退）
+:: 从兼容的 HTTPS 镜像基地址拉取安装（支持断点续传）
 start.cmd install-models --url "https://your-mirror.example/models"
 ```
 
-### 校验与启动
+### 启动与校验命令
 
 ```cmd
-:: 首选桌面启动（无黑框、带程序图标，缺失模型时自动弹出模型管理器）
+:: 桌面启动（无黑框、带程序图标，缺模型时自动打开模型管理器）
 MangaRemake.exe
 
-:: 校验 6 个模型完整性与版本信息
+:: 校验 6 个模型完整性与版本号
 start.cmd doctor
 
-:: 如需在桌面创建带程序图标的快捷方式，可双击运行：
+:: 在桌面创建带程序图标的快捷方式（加 --here 则生成在当前目录）
 create-shortcut.cmd
 
-:: 如需保留控制台窗口查看实时日志（排障用），可双击或运行：
+:: 保留控制台窗口查看实时输出（排障用）
 start-debug.cmd
 ```
 
-- 直接双击 **`MangaRemake.exe`**（或运行无参数的 `start.cmd`）会通过独立 `pythonw.exe` 无黑框启动桌面工作台；启动时会检查模型缓存，并自动探测 GPU 推理可用性，若无可用 GPU 或驱动不兼容则自动回退 CPU 并在底部状态栏持久化提示原因。
-- 通过 `start.cmd` 带命令行参数（如 `doctor`、`install-models`、`--force-cpu`）会自动切换为同步控制台执行。
-- 双击 `create-shortcut.cmd` 可一键在桌面生成指向 `MangaRemake.exe` 的带图标 `Manga Remake 2.0.lnk` 快捷方式（传入 `--here` 可生成在当前目录）。
-- 遇到异常需查看完整终端输出时，请运行 `start-debug.cmd`。
+双击 `MangaRemake.exe` 或不带参数运行 `start.cmd` 时，程序会走内置 `pythonw.exe` 无黑框启动；如果 6 个模型都命中本地校验缓存，会直接进主界面，不再弹出模型窗口。给 `start.cmd` 传子命令（如 `doctor`、`install-models`、`--force-cpu`）则会留在控制台同步执行。
 
----
-
-## 平台与设备支持矩阵
+## 平台与设备支持
 
 | 平台 / 推理后端 | 状态 | 说明 |
 |---|---|---|
-| **Windows x64 · NVIDIA CUDA 13.0** | 已验证 | 官方主推环境，完整支持 `cu130` PyTorch + ONNX Runtime GPU |
-| **Windows x64 · CPU** | 已验证 | 独立 CPU 运行时及 `--force-cpu` 回退模式均已验证 |
-| **Windows · DirectML** | 未验证（已移除） | 2.0 纯 Python 版已移除旧版 `DirectML.dll` 路线 |
-| **macOS / Linux** | 未验证 | 代码保留基础路径与 CoreML/CPU 选择逻辑，暂未提供构建产物与实机回归 |
-
----
+| Windows x64 · NVIDIA CUDA 13.0 | 已验证 | 支持 `cu130` PyTorch 与 ONNX Runtime GPU |
+| Windows x64 · CPU | 已验证 | 独立 CPU 包及 `--force-cpu` 回退模式均已验证 |
+| Windows · DirectML | 已移除 | 2.0 纯 Python 版不再使用旧版 `DirectML.dll` |
+| macOS / Linux | 未验证 | 源码保留了基础路径判断，但暂未实机测试，也没有提供构建包 |
 
 ## 实测性能参考
 
-以下数据来自 `Windows 11 x64 · NVIDIA GeForce RTX 5070 Ti Laptop GPU` 独立便携包的真实回归测算（详见 [`docs/migration/release-matrix.md`](docs/migration/release-matrix.md)）：
+以下数据来自 `Windows 11 x64`、`NVIDIA GeForce RTX 5070 Ti Laptop GPU` 上独立便携包的实测记录（完整对比见 [`docs/migration/release-matrix.md`](docs/migration/release-matrix.md)）：
 
 | 场景 / 指标 | CUDA 13.0 (`cu130`) | CPU (`--force-cpu`) | 说明 |
 |---|---:|---:|---|
-| 单页冷计算 | `~1.5–1.6 s`（约 `40 页/分`） | `~31 s` | 禁用阶段缓存的完整配准 + 分割耗时 |
-| 阶段缓存命中 | `1.35 ms` | `1.21 ms` | 复核/微调外扩/重导出时直接命中内存阶段缓存 |
+| 单页冷计算 | `1.5 ~ 1.6 s`（约 `40 页/分`） | `约 31 s` | 禁用阶段缓存的完整配准 + 分割耗时 |
+| 阶段缓存命中 | `1.35 ms` | `1.21 ms` | 复核、调整外扩或重导出时直接命中内存缓存 |
 | 模式切换（中位数） | `1.13 ms` | `1.09 ms` | 切换导出或蒙版视图模式 |
-| 画笔交互（P95） | `16.20 ms`（`60 FPS`） | — | 编辑器画笔实时涂抹/擦除响应 |
+| 画笔交互（P95） | `16.20 ms`（`60 FPS`） | 未单测 | 编辑器画笔实时涂抹与擦除响应 |
 
----
+## 从 1.x (Rust) 升级
 
-## 从 1.x (Rust) 升级说明
+2.0 换成了纯 Python 运行时，移除了旧版 Rust 可执行文件和 `DirectML.dll`。1.x 导出的 `.mrp` 工程文件可以直接在 2.0 里打开并继续编辑；便携版的配置存在自身目录 `config/` 下，不会读写 1.x 的旧配置。
 
-- **项目文件兼容**：支持打开并继续编辑 1.x 导出的 `.mrp` 工程文件。
-- **配置与目录完全隔离**：2.0 便携版配置保存在自身目录 `config/` 下，不读取也不修改 1.x 的全局配置或旧版二进制文件。
-- **架构变化**：2.0 已全面迁移至纯 Python 运行时，移除旧版 Rust 可执行文件与 `DirectML.dll`。
+## 常见问题
 
----
+### 启动时弹出模型管理窗口，或者提示缺少或损坏模型
 
-## 常见问题 FAQ
+说明 `models\` 目录下的文件不齐或校验未通过。可以在模型管理窗口里下载 `apexD1` / `roma.pt`、填写镜像地址或点「导入文件夹」导入本地文件，也可以手动复制后运行 `start.cmd doctor`，确认输出里有 `"ok": true`。
 
-**1. 启动弹出模型管理窗口或「缺少或损坏必需模型文件」提示？**
-- 说明 `models\` 目录缺少文件或文件校验未通过。可在弹出的图形化模型管理器中点击下载 `apexD1` / `roma.pt`、填写自定义 HTTPS 镜像或点击「导入文件夹」导入本地模型；也可手动放入全部 6 个文件或运行 `start.cmd install-models --from <目录>`，再执行 `start.cmd doctor` 确认 `"ok": true`。
+### 没有 NVIDIA 独显，或者显卡驱动太旧
 
-**2. 没有 NVIDIA 独立显卡，或 CUDA 版本不匹配怎么办？**
-- 建议直接下载 **CPU 版**骨架包；若已下载 CUDA 版，便携启动器会自动探测 GPU 推理，若不可用将自动回退 CPU 并在状态栏提示原因，也可通过 `start.cmd --force-cpu` 或设置页手动关闭 GPU 加速。
+建议直接下载 CPU 版骨架包。如果已经下了 CUDA 版，启动器会自动探测 GPU 推理，不可用时自动切回 CPU 并在状态栏说明原因；也可以用 `start.cmd --force-cpu` 或在设置页关闭 GPU 加速。
 
-**3. 遇到闪退或推理异常去哪里看日志？**
-- 请检查便携包目录下的 `logs\app.log` 与 `logs\events.jsonl`，反馈 Issue 时连同日志与 `start.cmd doctor` 输出一并附上。
+### 程序闪退或推理报错怎么反馈
 
----
+日志文件在解压目录的 `logs\app.log` 和 `logs\events.jsonl`。提 Issue 时把这两个文件和 `start.cmd doctor` 的输出一起附上即可。
 
-## 开发者源码运行与打包构建
+## 从源码运行与打包
 
-仓库使用 `uv` 与 **Python 3.12** 管理开发环境（在 `manga-remake-py/` 目录执行）。
+开发环境使用 `uv` 和 Python 3.12，以下命令都在 `manga-remake-py/` 目录下执行。
 
-### 1. 安装开发依赖（二选一，互斥）
+### 1. 安装开发依赖（CUDA 与 CPU 二选一）
 
 ```powershell
 # NVIDIA CUDA 13.0
@@ -199,7 +180,7 @@ uv sync --locked --no-install-project --extra desktop --extra inference-cu130 --
 uv sync --locked --no-install-project --extra desktop --extra inference --extra dev
 ```
 
-### 2. 源码运行与测试验证
+### 2. 源码启动与测试
 
 ```powershell
 $env:PYTHONPATH = "src"
@@ -207,27 +188,23 @@ $env:PYTHONPATH = "src"
 .\.venv\Scripts\python.exe -m manga_remake doctor --models models
 .\.venv\Scripts\python.exe -m manga_remake gui --models models
 
-# 单元测试与工程校验
+# 单元测试与验证
 .\.venv\Scripts\python.exe -m pytest
 .\.venv\Scripts\python.exe tools/verify.py --profile fast
 ```
 
-### 3. 双版便携打包构建（CUDA 13.0 & CPU）
+### 3. 构建双版便携骨架包
 
 ```powershell
-# 1) 构建独立嵌入式 Python 运行时（二选一或分别构建）
+# 1) 构建独立嵌入式 Python 运行时（按需二选一或全部构建）
 .\packaging\build_runtime.ps1 -Backend cu130
 .\packaging\build_runtime.ps1 -Backend cpu
 
-# 2) 组装无模型骨架包并自动审计、生成 SHA256SUMS.txt 与归档校验（推荐使用 --archive 7z，cu130 .7z 约 1.9 GiB，可直接上传至 GitHub Releases 2 GiB 单文件上限内）
-.\.venv\Scripts\python.exe packaging\build.py --dest .local\dist\manga-remake-2.0.0-win-x64-cu130 --runtime .local\runtime-cache\cu130 --backend cu130 --archive 7z
-.\.venv\Scripts\python.exe packaging\build.py --dest .local\dist\manga-remake-2.0.0-win-x64-cpu --runtime .local\runtime-cache\cpu --backend cpu --archive 7z
+# 2) 组装无模型骨架包，自动编译 MangaRemake.exe、执行审计并生成校验文件（cu130 .7z 约 1.9 GiB，在 GitHub Releases 2 GiB 单文件限制内）
+.\.venv\Scripts\python.exe packaging\build.py --dest dist\v2.0.0\MangaRemake-2.0.0-win-x64-cu130 --runtime .local\runtime-cache\cu130 --backend cu130 --archive 7z
+.\.venv\Scripts\python.exe packaging\build.py --dest dist\v2.0.0\MangaRemake-2.0.0-win-x64-cpu --runtime .local\runtime-cache\cpu --backend cpu --archive 7z
 ```
-
----
 
 ## 开源许可与第三方声明
 
-- **仓库原创源码**：采用 **MIT License**（详见 [`LICENSE`](LICENSE)）。
-- **Windows 便携发行包**：因内置 **PyQt6** 运行时，完整便携发行包整体按 **GPL-3.0** 协议再分发（商业 PyQt6/Qt 授权除外）。
-- **第三方组件与模型**：公开发行版不包含模型权重；各推理库与上游模型许可详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+本仓库的原创源码使用 MIT License（见 [`LICENSE`](LICENSE)）。Windows 便携发行包因为内置了 PyQt6 运行时，整体再分发适用 GPL-3.0（拥有商业 PyQt6/Qt 授权的情况除外）。公开发行包不包含模型权重，所有第三方依赖与上游模型条款详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
