@@ -498,13 +498,16 @@ class Window(Editor, QMainWindow):
         self.paths = self.sidebar.paths
         cfg = self.prefs.cfg
         initial_paths = (cfg.matching.raw_dir, cfg.matching.candidate_dir, cfg.output.output_root)
-        for field, slot, cfg_val in zip(self.paths, PathCache.FOLDER_SLOTS, initial_paths):
+        pending_cached = []
+        for idx, (field, slot, cfg_val) in enumerate(zip(self.paths, PathCache.FOLDER_SLOTS, initial_paths)):
             cached = self.path_cache.get(slot)
-            try:
-                use_cached = bool(cached) and Path(cached).is_dir()
-            except OSError:
-                use_cached = False
-            field.setText(cached if use_cached else (cfg_val or ""))
+            if cached:
+                field.setText(cached)
+                pending_cached.append((idx, cached, cfg_val or ""))
+            else:
+                field.setText(cfg_val or "")
+        if pending_cached:
+            self._verify_startup_paths(pending_cached)
 
         self.info = self.status_bar.info
         self.stop = self.status_bar.stop
@@ -515,6 +518,26 @@ class Window(Editor, QMainWindow):
         self.status_bar.summary.filterRequested.connect(self._filter_outcome)
         self.status_bar.clearResultFilter.connect(self._clear_outcome_filter)
         self.status_bar.stopRequested.connect(self._stop_batch)
+
+    def _verify_startup_paths(self, pending_cached):
+        def check(stop):
+            results = []
+            for idx, cached, fallback in pending_cached:
+                if stop.is_set():
+                    return ()
+                try:
+                    valid = Path(cached).is_dir()
+                except OSError:
+                    valid = False
+                results.append((idx, cached, fallback, valid))
+            return tuple(results)
+
+        def apply(results):
+            for idx, cached, fallback, valid in results:
+                if not valid and self.paths[idx].text() == cached:
+                    self.paths[idx].setText(fallback)
+
+        self.files.submit("startup_paths", check, apply)
 
     def _on_tab_changed(self, idx: int):
         if idx != 1:
@@ -1414,6 +1437,7 @@ class Window(Editor, QMainWindow):
         self._reset_export_state()
         if self.tasks.current and self.tasks.current[0] in ("match", "preview", "preflight", "export"):
             self.tasks.cancel()
+        self.files.cancel("rename_plan")
         self._clear_page_cache()
         self.pairs = Pairs()
         self.saved_pages.clear()
@@ -1825,11 +1849,17 @@ class Window(Editor, QMainWindow):
             self.controls.show_error(str(exc))
             return
         # Startup prefers the folder cache over settings, including after a typed path change.
-        self.path_cache.remember_folders({slot: field.text() for slot, field in zip(PathCache.FOLDER_SLOTS, self.paths)})
+        cache_changed = self.path_cache.remember_folders(
+            {slot: field.text() for slot, field in zip(PathCache.FOLDER_SLOTS, self.paths)},
+            persist=False,
+        )
+        cache_text = self.path_cache.snapshot_text() if cache_changed else None
         # Keep atomic file writes independent of the rendering queue.
         snapshot = copy(self.prefs)
 
         def write():
+            if cache_text is not None:
+                self.path_cache.persist_snapshot(cache_text)
             snapshot.save(cfg, ui)
             return snapshot
 
@@ -1899,10 +1929,19 @@ class Window(Editor, QMainWindow):
         rows = tuple(self.pairs.rows)
         if not rows:
             return self.say(self.trx("请先匹配页面", "Match pages first"))
-        try:
-            plan = plan_renames(rows)
-        except (ValueError, OSError) as exc:
-            return self.fail(exc, task="rename")
+        self.files.submit(
+            "rename_plan",
+            lambda stop: None if stop.is_set() else plan_renames(rows),
+            lambda plan: self._start_top_rename(rows, plan),
+        )
+
+    def _start_top_rename(self, rows, plan):
+        if plan is None or rows != tuple(self.pairs.rows):
+            return
+        if self.tasks.current or self.queue or self.saves.pending:
+            return self.say(self.trx("请等待当前任务完成", "Wait for pending tasks"))
+        if self.canvas.doc and self.canvas.doc.dirty:
+            return self.say(self.trx("请先保存当前编辑", "Save current edits first"))
         if not plan:
             return self.say(self.trx("没有需要重命名的顶图", "No top files need renaming"))
         if not self._confirm_top_rename(plan) or rows != tuple(self.pairs.rows):
@@ -1913,8 +1952,6 @@ class Window(Editor, QMainWindow):
             self.invalidate()
             self.say(self.trx(f"已重命名 {len(plan)} 个顶图，请重新匹配", f"Renamed {len(plan)} files. Match again."))
 
-        if self.tasks.current or self.queue or self.saves.pending:
-            return self.say(self.trx("请等待当前任务完成", "Wait for pending tasks"))
         wait = self._suspend_readers()
 
         def rename(*_):

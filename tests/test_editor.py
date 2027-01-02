@@ -452,8 +452,47 @@ def test_thumbnail_cache_eviction_and_safe_clear(tmp_path, qt_app):
     thumbs.clear()
     with thumbs.open() as db:
         assert db.execute("SELECT count(*) FROM thumbnails").fetchone()[0] == 0
+    thumbs.close()
     assert recovery.read_bytes() == b"precious-user-data"
     assert models.read_bytes() == b"precious-user-data"
+
+
+def test_thumbnail_cache_wal_batched_touches_lossless_and_close(tmp_path, qt_app, monkeypatch):
+    from PyQt6.QtGui import QColor
+
+    ticks = iter([1000, 2000])
+    monkeypatch.setattr("manga_remake.ui.cache.time_ns", lambda: next(ticks))
+    thumbs = Thumbnails(tmp_path / "cache", limit=1 << 20)
+    page = PageRef("raw", "001.png", "001", "fp-lossless", CropRegion.FULL)
+    decodes = []
+
+    def decode(_p, size):
+        decodes.append(size)
+        img = QImage(size, size, QImage.Format.Format_RGB888)
+        img.fill(QColor(17, 123, 231))
+        return img
+
+    first = thumbs.lookup(page, 16, decode)
+    assert decodes == [16]
+    assert first.pixelColor(5, 5) == QColor(17, 123, 231)
+
+    with thumbs.open() as db:
+        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+        idx = db.execute("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_thumbnails_t'").fetchone()
+        t0 = db.execute("SELECT t FROM thumbnails").fetchone()[0]
+        assert str(mode).lower() == "wal" and idx is not None and t0 == 1000
+
+    hit = thumbs.lookup(page, 16, lambda *_: pytest.fail("Cache hit should not decode"))
+    assert hit.pixelColor(5, 5) == QColor(17, 123, 231)
+    assert len(thumbs._pending_touches) == 1
+    with thumbs.open() as db:
+        assert db.execute("SELECT t FROM thumbnails").fetchone()[0] == 1000
+
+    thumbs.close()
+    assert thumbs._db is None and thumbs._total_bytes is None and not thumbs._pending_touches
+    with thumbs.open() as db:
+        assert db.execute("SELECT t FROM thumbnails").fetchone()[0] == 2000
+    thumbs.close()
 
 
 def test_save_as_retires_failed_target_only_for_same_version(doc, tmp_path):

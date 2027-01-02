@@ -307,3 +307,87 @@ def test_dual_canvas_alignment_when_sidebar_toggles(window, app):
     app.processEvents()
     assert window.ed_ref_toggle_btn.isVisible()
     assert abs(window.ref_canvas.width() - window.canvas.width()) <= 1
+
+
+def test_pairs_occupants_index_matches_linear_scan():
+    from manga_remake.application.workflow import Pair
+    from manga_remake.domain.types import MatchStatus, PageRef, PairDecision
+    from manga_remake.ui.model import Pairs
+
+    pages = [PageRef("raw", f"{i:03d}.png", f"{i:03d}", f"r{i}") for i in range(4)]
+    tops = [PageRef("top", f"t{i:03d}.png", f"t{i:03d}", f"t{i}") for i in range(4)]
+    rows = [
+        Pair(p, t, PairDecision.auto(p.page_id, t.page_id, 0.9, status=MatchStatus.CONFIRMED))
+        for p, t in zip(pages, tops, strict=True)
+    ]
+    book = Pairs()
+    book.install(rows, tops)
+
+    def linear(target, exclude_row=-1):
+        if target is None:
+            return []
+        return [
+            idx for idx, pair in enumerate(book.rows)
+            if idx != exclude_row and pair.top and (
+                pair.top.page_id == target
+                or (isinstance(target, str) and target in (pair.top.page_id.relative_path, str(pair.top.page_id)))
+            )
+        ]
+
+    def check_all():
+        queries = [None, *(t.page_id for t in tops), *(t.page_id.relative_path for t in tops), *(str(t.page_id) for t in tops)]
+        for q in queries:
+            for ex in (-1, 0, 1, 2, 3):
+                assert book.occupants(q, exclude_row=ex) == linear(q, ex)
+
+    check_all()
+    book.choose(0, "replace", tops[1].page_id, reuse=True)
+    check_all()
+    book.choose(2, "unpair")
+    check_all()
+    book.rows = book.simple_rows({0: 0.95, 1: 0.95, 2: 0.5, 3: 0.95}, 0.8)
+    check_all()
+
+
+def test_editor_queue_model_row_for_source_modes(window: Window):
+    queue = window.editor_queue_model
+    assert [queue.row_for_source(i) for i in range(3)] == [0, 1, 2]
+    assert queue.row_for_source(99) == -1
+    queue.set_descending(True)
+    assert [queue.row_for_source(i) for i in range(3)] == [2, 1, 0]
+    window.pairs.choose(1, "exclude")
+    queue.set_filter("excluded")
+    assert queue.row_for_source(1) == 0
+    assert queue.row_for_source(0) == -1
+    assert queue.row_for_source(2) == -1
+
+
+def test_status_bar_set_running_dedup_and_palette_reset(window: Window, monkeypatch):
+    from manga_remake.ui.theme import LIGHT_PALETTE
+
+    bar = window.status_bar
+    calls = []
+    orig = bar._refresh_progress
+    monkeypatch.setattr(bar, "_refresh_progress", lambda: (calls.append(1), orig())[1])
+
+    bar.set_running(True, done=1, total=5, remaking=True, avg_sec=1.5, eta_sec=6.0)
+    assert len(calls) == 1
+    bar.set_running(True, done=1, total=5, remaking=True, avg_sec=1.5, eta_sec=6.0)
+    assert len(calls) == 1
+    bar.set_running(True, done=2, total=5, remaking=True, avg_sec=1.5, eta_sec=4.5)
+    assert len(calls) == 2
+    bar.apply_palette(LIGHT_PALETTE)
+    assert len(calls) == 3
+    bar.set_running(True, done=2, total=5, remaking=True, avg_sec=1.5, eta_sec=4.5)
+    assert len(calls) == 4
+
+
+def test_window_save_persists_path_cache_off_thread(window: Window, tmp_path: Path):
+    new_raw = tmp_path / "new_raw"
+    new_raw.mkdir()
+    window.paths[0].setText(str(new_raw))
+    window.save()
+    assert window.path_cache.get("raw_dir") == str(new_raw)
+    wait_for(lambda: window._settings_write is None)
+    assert window._finish_settings_write()
+    assert PathCache(window.path_cache.path).get("raw_dir") == str(new_raw)

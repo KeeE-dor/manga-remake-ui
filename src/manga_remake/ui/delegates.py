@@ -1,8 +1,10 @@
 """High-DPI antialiased Qt delegates matching the Rust GPUI reference layout."""
 from __future__ import annotations
 
+from functools import lru_cache
+
 from PyQt6.QtCore import QPoint, QRect, QRectF, QSize, Qt
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import QAbstractItemView, QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
 from .table import (
@@ -18,17 +20,22 @@ from .table import (
     Role,
 )
 from .theme import DARK_PALETTE, Palette, UI_FAMILIES
-from PyQt6.QtGui import QPainterPath
 from .transport import tool_svg
 
 
-def _color(spec: str) -> QColor:
+@lru_cache(maxsize=256)
+def _color_cached(spec: str) -> QColor:
     if spec.startswith("rgba(") and spec.endswith(")"):
         parts = [int(p.strip()) for p in spec[5:-1].split(",")]
         return QColor(parts[0], parts[1], parts[2], parts[3])
     return QColor(spec)
 
 
+def _color(spec: str) -> QColor:
+    return QColor(_color_cached(spec))
+
+
+@lru_cache(maxsize=32)
 def _ui_font(px: int, bold: bool = False) -> QFont:
     font = QFont()
     font.setFamilies(list(UI_FAMILIES))
@@ -37,11 +44,21 @@ def _ui_font(px: int, bold: bool = False) -> QFont:
     return font
 
 
+@lru_cache(maxsize=16)
 def _mono_font(px: int, bold: bool = False) -> QFont:
     font = QFont("Consolas")
     font.setStyleHint(QFont.StyleHint.Monospace)
     font.setPixelSize(px)
     font.setBold(bold)
+    return font
+
+
+@lru_cache(maxsize=8)
+def _score_font(weight: QFont.Weight = QFont.Weight.DemiBold) -> QFont:
+    font = QFont()
+    font.setFamilies(["Inter", "Segoe UI Variable Text", "Segoe UI", "Arial"])
+    font.setPixelSize(15)
+    font.setWeight(weight)
     return font
 
 
@@ -209,11 +226,24 @@ class MatchRowDelegate(QStyledItemDelegate):
 
     def apply_palette(self, palette: Palette) -> None:
         self.palette = palette
-        self._icons = {action: tool_svg(name, palette) for action, name in {
+        self._rebuild_icons()
+
+    def _rebuild_icons(self) -> None:
+        self._icons = {action: tool_svg(name, self.palette) for action, name in {
             "edit": "square-pen", "swap": "refresh-ccw", "pair": "link",
             "lock": "lock-open", "unlock": "lock", "trash": "trash", "unpair": "link-off",
             "restore": "refresh-ccw",
         }.items()}
+        self._red_icons = {}
+        for key in ("trash", "lock", "unlock"):
+            pix = QPixmap(48, 48)
+            pix.fill(Qt.GlobalColor.transparent)
+            ink = QPainter(pix)
+            self._icons[key].render(ink, QRectF(pix.rect()))
+            ink.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+            ink.fillRect(pix.rect(), QColor("#ff525c"))
+            ink.end()
+            self._red_icons[key] = pix
 
     def set_large_thumbs(self, large: bool) -> None:
         self.compact = False
@@ -450,11 +480,7 @@ class MatchRowDelegate(QStyledItemDelegate):
         elif pair.explicit_lock:
             self._icons["unlock"].render(painter, QRectF(rect.center().x() - 33, rect.center().y() - 7, 14, 14))
             rect = rect.adjusted(18, 0, 0, 0)
-        font = _ui_font(15)
-        font.setFamilies(["Inter", "Segoe UI Variable Text", "Segoe UI", "Arial"])
-        font.setWeight(QFont.Weight.DemiBold)
-        font.setPixelSize(15)
-        painter.setFont(font)
+        painter.setFont(_score_font(QFont.Weight.DemiBold))
         painter.setPen(_color(color))
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
@@ -472,15 +498,9 @@ class MatchRowDelegate(QStyledItemDelegate):
             elif self.hovered_row == index.row() and self.hovered_action == key:
                 _draw_rounded(painter, box, 6, fill=_color(self.palette.border))
             target = QRectF(box).adjusted(6, 6, -6, -6)
-            if ((key in ("trash", "exclude") and self.hovered_action == key)
-                    or (key in ("lock", "unlock", "locked") and pair.explicit_lock)):
-                icon = QPixmap(48, 48)
-                icon.fill(Qt.GlobalColor.transparent)
-                ink = QPainter(icon)
-                self._icons[key].render(ink, QRectF(icon.rect()))
-                ink.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
-                ink.fillRect(icon.rect(), QColor("#ff525c"))
-                ink.end()
+            if ((key == "trash" and self.hovered_action == key)
+                    or (key in ("lock", "unlock") and pair.explicit_lock)):
+                icon = self._red_icons[key]
                 painter.drawPixmap(target, icon, QRectF(icon.rect()))
             else:
                 self._icons[key].render(painter, target)
@@ -547,9 +567,7 @@ class CandidateCardDelegate(QStyledItemDelegate):
         tr = _tr_from_option(option)
         score = index.data(ROLE_CAND_SCORE)
         score_text = f"{score:.0%}" if score is not None else "—"
-        score_font = _ui_font(15)
-        score_font.setFamilies(["Inter", "Segoe UI Variable Text", "Segoe UI", "Arial"])
-        score_font.setWeight(QFont.Weight.Medium)
+        score_font = _score_font(QFont.Weight.Medium)
         score_w = max(36, QFontMetrics(score_font).horizontalAdvance(score_text) + 4)
         score_rect = QRect(row_rect.left(), row_rect.top(), score_w, row_rect.height())
         painter.setFont(score_font)

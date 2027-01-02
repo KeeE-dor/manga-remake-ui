@@ -1,6 +1,7 @@
 """Batch and toolbar controls with Lucide icons (see THIRD_PARTY_NOTICES.md)."""
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 
 from PyQt6.QtCore import QRectF, QSize, Qt, QVariantAnimation
@@ -177,9 +178,14 @@ def icon_color(palette):
     return "#ffffff" if palette.bg_app == "#0f0f10" else palette.text_main
 
 
+@lru_cache(maxsize=256)
+def _cached_tool_svg(name: str, stroke: str) -> QSvgRenderer:
+    return _svg(_TOOLS[name], stroke)
+
+
 def tool_svg(name, palette, *, color: str | None = None):
     stroke = color or (palette.danger if name == "lock" else icon_color(palette))
-    return _svg(_TOOLS[name], stroke)
+    return _cached_tool_svg(name, stroke)
 
 
 class LoadingSpinner(QWidget):
@@ -249,7 +255,7 @@ class ToolbarButton(QPushButton):
         if self._style_key == key:
             return
         self._style_key = key
-        self._normal = _svg(_TOOLS[name], icon_color(palette)) if neutral else tool_svg(name, palette)
+        self._normal = tool_svg(name, palette, color=icon_color(palette) if neutral else None)
         background = palette.bg_hover if active else "transparent"
         self.setStyleSheet(
             f"QPushButton, QPushButton:hover {{ background: {background}; border: none; padding: 0; border-radius: 6px; outline: none; }}"

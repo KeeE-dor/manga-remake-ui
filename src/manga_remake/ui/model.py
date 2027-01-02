@@ -28,9 +28,19 @@ class Pairs:
         self.auto = {}
         self.pages = []
         self.tops = {}
-        self.rows = []
+        self._rows = []
+        self._occ_index = None
         self.matrix = None
         self.simple_strategy = None
+
+    @property
+    def rows(self):
+        return self._rows
+
+    @rows.setter
+    def rows(self, value):
+        self._rows = list(value) if not isinstance(value, list) else value
+        self._occ_index = None
 
     def install(self, pairs, tops, matrix=None):
         self.tops = {t.page_id:t for t in tops}
@@ -88,14 +98,15 @@ class Pairs:
 
     def refresh(self):
         active = self.pins.active(self.pages, self.tops.values())
-        self.rows = []
+        rows = []
         for page in self.pages:
             pin = active.get(page.page_id)
             pair = self.auto[page.page_id]
             if pin:
                 manual = pin.matched_page is not None and page.page_id in self.editable_pins
                 pair = Pair(page, self.tops.get(pin.matched_page), pin, manual)
-            self.rows.append(pair)
+            rows.append(pair)
+        self.rows = rows
 
     def simple_rows(self, scores, threshold):
         """Filter original name/order pairs without shifting subsequent pages."""
@@ -122,20 +133,34 @@ class Pairs:
             result.append(Pair(row.raw, None, decision))
         return result
 
+    def _occupant_index(self):
+        if (
+            self._occ_index is None
+            or self._occ_index[2] != id(self._rows)
+            or self._occ_index[3] != len(self._rows)
+        ):
+            by_pid, by_str = {}, {}
+            for idx, pair in enumerate(self._rows):
+                if not pair.top:
+                    continue
+                pid = pair.top.page_id
+                by_pid.setdefault(pid, []).append(idx)
+                rel = pid.relative_path
+                text = str(pid)
+                by_str.setdefault(rel, []).append(idx)
+                if text != rel:
+                    by_str.setdefault(text, []).append(idx)
+            self._occ_index = (by_pid, by_str, id(self._rows), len(self._rows))
+        return self._occ_index[0], self._occ_index[1]
+
     def occupants(self, top_page_id, exclude_row: int = -1) -> list[int]:
         if top_page_id is None:
             return []
-        result = []
-        for idx, pair in enumerate(self.rows):
-            if idx == exclude_row or not pair.top:
-                continue
-            pid = pair.top.page_id
-            if pid == top_page_id or (
-                isinstance(top_page_id, str)
-                and top_page_id in (pid.relative_path, str(pid))
-            ):
-                result.append(idx)
-        return result
+        by_pid, by_str = self._occupant_index()
+        matches = by_str.get(top_page_id, ()) if isinstance(top_page_id, str) else by_pid.get(top_page_id, ())
+        if exclude_row < 0:
+            return list(matches)
+        return [idx for idx in matches if idx != exclude_row]
 
     def choose(self, row, action, target=None, reuse=False, transfer=False, swap=False):
         pair = self.rows[row]
@@ -266,12 +291,15 @@ class PathCache:
     def get(self, key: str) -> str:
         return self.data.get(key, "")
 
-    def _persist(self) -> None:
+    def snapshot_text(self) -> str:
+        return json.dumps(self.data, ensure_ascii=False, indent=2)
+
+    def persist_snapshot(self, text: str) -> None:
         tmp: Path | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{uuid4().hex}.tmp")
-            tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.write_text(text, encoding="utf-8")
             os.replace(tmp, self.path)
             tmp = None
         except OSError as exc:
@@ -283,6 +311,9 @@ class PathCache:
                 except OSError:
                     pass
 
+    def _persist(self) -> None:
+        self.persist_snapshot(self.snapshot_text())
+
     def remember_folder(self, slot: str, folder: str) -> None:
         folder = folder.strip()
         if not folder:
@@ -293,7 +324,7 @@ class PathCache:
         self.data["last_dir"] = str(parent)
         self._persist()
 
-    def remember_folders(self, values: dict[str, str]) -> None:
+    def remember_folders(self, values: dict[str, str], *, persist: bool = True) -> bool:
         changed = False
         last_folder = ""
         for slot, raw_val in values.items():
@@ -310,8 +341,9 @@ class PathCache:
             if self.data.get("last_dir") != parent:
                 self.data["last_dir"] = parent
                 changed = True
-        if changed:
+        if changed and persist:
             self._persist()
+        return changed
 
     def remember_file(self, key: str, file_path: str) -> None:
         file_path = file_path.strip()

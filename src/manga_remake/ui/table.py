@@ -119,6 +119,7 @@ class Table(QAbstractTableModel):
         self.wakeup.close()
         self.pending.clear()
         self.pool.shutdown(wait=False, cancel_futures=True)
+        self.disk.close()
 
     def _scores_changed(self, first, last):
         if self.owner.pairs.simple_strategy:
@@ -208,7 +209,7 @@ class Table(QAbstractTableModel):
             except Exception as exc:
                 log("warning", "thumbnail_failed", reason=type(exc).__name__)
                 self.cache[key] = None
-            while len(self.cache) > 256 or self.cache_bytes > 64 << 20:
+            while self.cache_bytes > 64 << 20:
                 _, old = self.cache.popitem(last=False)
                 if old is not None:
                     self.cache_bytes -= old.width() * old.height() * 4
@@ -502,6 +503,7 @@ class EditorQueueModel(QAbstractListModel):
         self.owner = owner
         self._descending = False
         self._order = range(0)
+        self._row_by_source: dict[int, int] = {}
         self._saved_ids: set = set()
         self._load_failures = {}
         self._review_reasons: dict = {}
@@ -532,8 +534,12 @@ class EditorQueueModel(QAbstractListModel):
             return order
         return tuple(i for i in order if self._kind(self.owner.pairs.rows[i]) == self.filter_mode)
 
+    def _sync_order(self, order) -> None:
+        self._order = order
+        self._row_by_source = {src_idx: list_row for list_row, src_idx in enumerate(order)}
+
     def _set_order(self):
-        self._order = self._ordered_rows()
+        self._sync_order(self._ordered_rows())
 
     def set_filter(self, mode):
         self.filter_mode = mode
@@ -547,7 +553,7 @@ class EditorQueueModel(QAbstractListModel):
         order = self._ordered_rows()
         if force or order != self._order:
             self.beginResetModel()
-            self._order = order
+            self._sync_order(order)
             self.endResetModel()
             self.owner._sync_ed_queue(self.owner.canvas.doc)
 
@@ -634,10 +640,7 @@ class EditorQueueModel(QAbstractListModel):
         return -1
 
     def row_for_source(self, src_idx: int) -> int:
-        try:
-            return self._order.index(src_idx)
-        except ValueError:
-            return -1
+        return self._row_by_source.get(src_idx, -1)
 
     def rowCount(self, parent=None):
         return len(self._order)

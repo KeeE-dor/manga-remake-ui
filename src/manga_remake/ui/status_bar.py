@@ -90,6 +90,7 @@ class StatusBarWidget(QFrame):
         self._avg_sec: float | None = None
         self._eta_sec: float | None = None
         self._retry_count = 0
+        self._last_running_state = None
 
         self.setObjectName("statusBar")
         self.setFixedHeight(36)
@@ -212,6 +213,25 @@ class StatusBarWidget(QFrame):
         model_sec=0.0, export_sec=0.0,
     ) -> None:
         del pace
+        state = (
+            bool(active),
+            max(0, int(done)),
+            max(0, int(total)),
+            bool(active and paused),
+            bool(active and pausable),
+            bool(active and remaking),
+            avg_sec,
+            eta_sec,
+            float(model_sec) if active and remaking else 0.0,
+            float(export_sec) if active and remaking else 0.0,
+        )
+        if (
+            state == self._last_running_state
+            and self.summary.isHidden()
+            and self.dismiss.isHidden()
+            and self.details_btn.isHidden()
+        ):
+            return
         if not self.summary.isHidden():
             self.summary.hide()
             self.setFixedHeight(36)
@@ -226,6 +246,7 @@ class StatusBarWidget(QFrame):
         was_paused = self._paused
         if active and self._stopping:
             return
+        self._last_running_state = state
         self._running = bool(active)
         if not active:
             self.current_page = None
@@ -284,6 +305,7 @@ class StatusBarWidget(QFrame):
             self.editor_metrics(self.editor_info.text())
 
     def set_environment(self, result):
+        self._last_running_state = None
         self._environment = result
         if not self._running and self.dismiss.isHidden() and self.details_btn.isHidden():
             self._show_idle_or_busy()
@@ -313,6 +335,7 @@ class StatusBarWidget(QFrame):
     def show_message(self, message, error=False):
         if self._running and not error:
             return
+        self._last_running_state = None
         if not self.summary.isHidden():
             self.dismiss_result()
         color = self._palette.heat_mid_text if error else self._palette.text_muted
@@ -335,6 +358,7 @@ class StatusBarWidget(QFrame):
         if self._stopping:
             return
         from .motion import tween
+        self._last_running_state = None
         self._stopping = True
         self.counter.hide()
         self.stop.setEnabled(False)
@@ -348,6 +372,7 @@ class StatusBarWidget(QFrame):
         self._tint("transparent", 150)
 
     def dismiss_result(self):
+        self._last_running_state = None
         self._failure_summary = None
         self.set_running(False)
 
@@ -358,6 +383,7 @@ class StatusBarWidget(QFrame):
     def result_banner(self, ok, bad, elapsed, cancelled, conflicts=0, skipped=0, pending=0, review=0, timing=None):
         result = (ok, bad, elapsed, cancelled, conflicts, skipped, pending, review, timing)
         self._failure_summary = result if bad or conflicts or skipped or pending or review else None
+        self._last_running_state = None
         self.set_running(False)
         self.setFixedHeight(42)
         self.pace_label.hide()
@@ -380,6 +406,7 @@ class StatusBarWidget(QFrame):
         tween(self, "ink", 0, 1, ms, paint)
 
     def apply_palette(self, palette: Palette) -> None:
+        self._last_running_state = None
         self._palette = palette
         self.setStyleSheet(
             f"QFrame#statusBar {{ background-color: {palette.bg_chrome}; "
@@ -420,6 +447,7 @@ class StatusBarWidget(QFrame):
                 button.setAccessibleName(label)
 
     def retranslate(self, tr: Translator) -> None:
+        self._last_running_state = None
         self._tr = tr
         self.summary.refresh()
         self._sync_actions()
