@@ -74,7 +74,7 @@ flowchart LR
 
 ## 下载与快速开始
 
-公开发行版提供两个 Windows x64 便携骨架包。包内自带独立的 Python 3.12 运行时和全部依赖，不需要在本机预先安装 Python 或 CUDA Toolkit。
+公开发行版提供两个 Windows x64 便携骨架包，包内自带独立的 Python 3.12 运行时和全部依赖，不需要在本机预先安装 Python 或 CUDA Toolkit。发行包默认提供图形化自解压 `.exe`（无需安装 7-Zip，双击后选择解压目录，完成后运行里面的 `MangaRemake.exe`），同时也提供 `.7z` 压缩包供手动解压。
 
 | 版本 | 适用设备 | 说明 |
 |---|---|---|
@@ -200,9 +200,15 @@ $env:PYTHONPATH = "src"
 .\packaging\build_runtime.ps1 -Backend cu130
 .\packaging\build_runtime.ps1 -Backend cpu
 
-# 2) 组装无模型骨架包，自动编译 MangaRemake.exe、执行审计并生成校验文件（cu130 .7z 约 1.9 GiB，在 GitHub Releases 2 GiB 单文件限制内）
+# 2) 组装无模型骨架包，自动编译 MangaRemake.exe、执行审计并生成校验文件（cu130 包约 1.9 GiB，在 GitHub Releases 2 GiB 单文件限制内）
+#    --archive sfx 生成图形化自解压 .exe（目标机器无需 7-Zip），--archive 7z 生成常规 .7z 压缩包
+.\.venv\Scripts\python.exe packaging\build.py --dest dist\v2.0.0\MangaRemake-2.0.0-win-x64-cu130 --runtime .local\runtime-cache\cu130 --backend cu130 --archive sfx
+.\.venv\Scripts\python.exe packaging\build.py --dest dist\v2.0.0\MangaRemake-2.0.0-win-x64-cpu --runtime .local\runtime-cache\cpu --backend cpu --archive sfx
 .\.venv\Scripts\python.exe packaging\build.py --dest dist\v2.0.0\MangaRemake-2.0.0-win-x64-cu130 --runtime .local\runtime-cache\cu130 --backend cu130 --archive 7z
 .\.venv\Scripts\python.exe packaging\build.py --dest dist\v2.0.0\MangaRemake-2.0.0-win-x64-cpu --runtime .local\runtime-cache\cpu --backend cpu --archive 7z
+
+# 3) 如果已有 .7z 压缩包，也可以直接包装为图形化自解压 .exe
+.\.venv\Scripts\python.exe packaging\build.py --wrap-sfx dist\v2.0.0\MangaRemake-2.0.0-win-x64-cu130.7z
 ```
 
 ## 开源许可与第三方声明

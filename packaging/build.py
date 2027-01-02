@@ -206,17 +206,68 @@ def _copy_top_level_files(dest: Path) -> None:
         (dest / cmd_name).write_bytes(cmd_text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"))
 
 
+def _find_7z_and_sfx() -> tuple[Path, Path | None]:
+    found = shutil.which("7z")
+    seven_zip = Path(found) if found else Path(r"C:\Program Files\7-Zip\7z.exe")
+    shim = seven_zip.with_suffix(".shim")
+    if shim.is_file():
+        for line in shim.read_text(encoding="utf-8", errors="ignore").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip().lower() == "path":
+                target = Path(value.strip().strip('"').strip("'"))
+                if target.is_file():
+                    seven_zip = target
+                break
+    sfx_candidates = (
+        seven_zip.with_name("7z.sfx"),
+        Path(r"C:\Program Files\7-Zip\7z.sfx"),
+        Path.home() / "scoop" / "apps" / "7zip" / "current" / "7z.sfx",
+    )
+    sfx_module = next((candidate for candidate in sfx_candidates if candidate.is_file()), None)
+    return seven_zip, sfx_module
+
+
+def wrap_7z_as_sfx(archive_7z: Path, out_exe: Path | None = None) -> Path:
+    if not archive_7z.is_file():
+        raise FileNotFoundError(f"7z archive not found: {archive_7z}")
+    _, sfx_module = _find_7z_and_sfx()
+    if sfx_module is None or not sfx_module.is_file():
+        raise FileNotFoundError("7z.sfx GUI self-extractor module not found")
+    exe = out_exe or archive_7z.with_suffix(".exe")
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    chunk_size = 4 * 1024 * 1024
+    with exe.open("wb") as out_fh:
+        for src_path in (sfx_module, archive_7z):
+            with src_path.open("rb") as src_fh:
+                while chunk := src_fh.read(chunk_size):
+                    out_fh.write(chunk)
+    sha_path = exe.with_name(f"{exe.name}.sha256")
+    sha_path.write_text(f"{sha256_file(exe)}  {exe.name}\n", encoding="utf-8", newline="\n")
+    return exe
+
+
 def _make_archive(dest: Path, kind: str) -> Path:
-    archive = dest.parent / f"{dest.name}.{kind}"
     if kind == "zip":
+        archive = dest.parent / f"{dest.name}.zip"
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for item in sorted(dest.rglob("*")):
                 if item.is_file():
                     zf.write(item, f"{dest.name}/{item.relative_to(dest).as_posix()}")
         return archive
-    seven_zip = shutil.which("7z") or r"C:\Program Files\7-Zip\7z.exe"
-    subprocess.run([seven_zip, "a", "-t7z", str(archive), str(dest)], check=True)
-    return archive
+    seven_zip, sfx_module = _find_7z_and_sfx()
+    if not seven_zip.is_file():
+        raise FileNotFoundError(f"7z.exe not found: {seven_zip}")
+    if kind == "sfx":
+        if sfx_module is None or not sfx_module.is_file():
+            raise FileNotFoundError("7z.sfx GUI self-extractor module not found")
+        archive = dest.parent / f"{dest.name}.exe"
+        subprocess.run([str(seven_zip), "a", "-t7z", f"-sfx{sfx_module}", str(archive), str(dest)], check=True)
+        return archive
+    if kind == "7z":
+        archive = dest.parent / f"{dest.name}.7z"
+        subprocess.run([str(seven_zip), "a", "-t7z", str(archive), str(dest)], check=True)
+        return archive
+    raise ValueError(f"Unsupported archive format: {kind}")
 
 
 def assemble(
@@ -296,13 +347,26 @@ def assemble(
 
 def main(argv: list[str] | None = None) -> int:
     cli = argparse.ArgumentParser(description="Build a standalone Windows x64 portable Manga Remake 2.0 package.")
-    cli.add_argument("--dest", type=Path, required=True)
-    cli.add_argument("--runtime", type=Path, required=True)
+    cli.add_argument("--dest", type=Path, default=None)
+    cli.add_argument("--runtime", type=Path, default=None)
     cli.add_argument("--models", type=Path, default=None)
     cli.add_argument("--backend", default="cu130", choices=("cu130", "cu128", "cu126", "cpu"))
-    cli.add_argument("--archive", default="none", choices=("none", "zip", "7z"))
+    cli.add_argument("--archive", default="none", choices=("none", "zip", "7z", "sfx"))
+    cli.add_argument("--wrap-sfx", type=Path, default=None)
     cli.add_argument("--update-lock", action="store_true")
     args = cli.parse_args(argv)
+    if args.wrap_sfx is not None:
+        exe = wrap_7z_as_sfx(args.wrap_sfx.resolve())
+        print(
+            json.dumps(
+                {"archive": str(exe), "archive_sha256": sha256_file(exe), "bytes": exe.stat().st_size},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    if args.dest is None or args.runtime is None:
+        cli.error("--dest and --runtime are required unless --wrap-sfx is provided")
     summary = assemble(
         args.dest.resolve(),
         args.runtime.resolve(),

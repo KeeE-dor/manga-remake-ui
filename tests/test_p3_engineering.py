@@ -280,3 +280,34 @@ def test_boot_rotating_log_sink_without_console_stderr(tmp_path, monkeypatch):
     assert "headless_ok" in (log_dir / "app.log").read_text(encoding="utf-8")
     with pytest.raises(AttributeError):
         _ = sink.nonexistent_attr
+
+
+def test_find_7z_and_sfx_and_wrap_7z_as_sfx(tmp_path, monkeypatch):
+    pkg_dir = str(REPO_ROOT / "packaging")
+    if pkg_dir not in sys.path:
+        sys.path.insert(0, pkg_dir)
+    import build
+
+    seven_zip, sfx_module = build._find_7z_and_sfx()
+    assert seven_zip.is_file()
+    assert seven_zip.name.lower() == "7z.exe"
+    assert sfx_module is not None and sfx_module.is_file()
+    assert sfx_module.name.lower() == "7z.sfx"
+
+    mock_sfx = tmp_path / "7z.sfx"
+    sfx_stub = b"MZ-MOCK-7Z-SFX-STUB"
+    mock_sfx.write_bytes(sfx_stub)
+    archive_7z = tmp_path / "MangaRemake-2.0.0-win-x64-cpu.7z"
+    payload = b"7z\xbc\xaf\x27\x1cMOCK-ARCHIVE-PAYLOAD"
+    archive_7z.write_bytes(payload)
+
+    monkeypatch.setattr(build, "_find_7z_and_sfx", lambda: (tmp_path / "7z.exe", mock_sfx))
+    out_exe = build.wrap_7z_as_sfx(archive_7z)
+    assert out_exe == archive_7z.with_suffix(".exe")
+    assert out_exe.is_file()
+    assert out_exe.read_bytes() == sfx_stub + payload
+
+    sha_file = out_exe.with_name(f"{out_exe.name}.sha256")
+    assert sha_file.is_file()
+    expected_sha = sha256(sfx_stub + payload).hexdigest()
+    assert sha_file.read_text(encoding="utf-8") == f"{expected_sha}  {out_exe.name}\n"
