@@ -601,3 +601,122 @@ def test_undo_all_edits_clears_dirty_and_preserves_monotonic_version(doc):
     assert doc.dirty
     doc.change(redo=False)
     assert not doc.dirty
+
+
+def test_document_cow_shares_and_ignores_noop_paint(doc):
+    assert doc.mask is doc.auto
+    assert doc.composite is doc.layers.flattened
+    assert doc._cow is True
+    assert doc._buffer_gen == 0
+
+    assert doc.paint((10, 10), (30, 30), 8, 0, hardness=100) == []
+    assert doc._cow is True and doc._buffer_gen == 0
+    assert doc.mask is doc.auto and doc.composite is doc.layers.flattened
+
+    assert doc.paint((10, 10), (30, 30), 8, 0, hardness=50) == []
+    assert doc._cow is True and doc._buffer_gen == 0
+    assert doc.mask is doc.auto and doc.composite is doc.layers.flattened
+
+    assert doc.clear_mask() == ()
+    assert doc._cow is True and doc._buffer_gen == 0
+
+
+def test_document_cow_promotes_and_rebinds_canvas_buffers(doc, tmp_path, qt_app):
+    from PyQt6.QtGui import QColor
+    from manga_remake.editor.canvas import Canvas
+
+    orig_auto = doc.auto.copy()
+    orig_flat = doc.layers.flattened.copy()
+    canvas = Canvas()
+    canvas.attach(doc)
+    assert canvas.composite_image().pixelColor(256, 256) == QColor(0, 0, 0)
+    assert canvas._ensure_overlay().pixelColor(256, 256).alpha() == 0
+
+    dirty = doc.paint((256, 256), (256, 256), 8, 255)
+    assert dirty
+    assert doc._cow is False and doc._buffer_gen == 1
+    assert doc.mask is not doc.auto
+    assert doc.composite is not doc.layers.flattened
+    np.testing.assert_array_equal(doc.auto, orig_auto)
+    np.testing.assert_array_equal(doc.layers.flattened, orig_flat)
+
+    assert canvas.composite_image().pixelColor(256, 256) == QColor(255, 255, 255)
+    assert canvas._ensure_overlay().pixelColor(256, 256).alpha() > 0
+
+    # clear_mask on a fresh non-zero Document also promotes CoW cleanly.
+    base = np.zeros((64, 64, 3), np.uint8)
+    top = np.full((64, 64, 3), 255, np.uint8)
+    raw = tmp_path / "nonzero.png"
+    Image.fromarray(base).save(raw)
+    page = PageRef("raw", "nonzero.png", "nonzero", digest(raw), path=raw)
+    doc2 = Document(PageLayers(base, top, np.full((64, 64), 255, np.uint8), None, top), page)
+    assert doc2._cow is True and doc2._buffer_gen == 0
+    assert doc2.clear_mask() == ((0, 0),)
+    assert doc2._cow is False and doc2._buffer_gen == 1
+    assert doc2.mask is not doc2.auto and doc2.composite is not doc2.layers.flattened
+    assert int(doc2.auto.min()) == 255
+    assert int(doc2.layers.flattened.min()) == 255
+    assert not doc2.mask.any() and not doc2.composite.any()
+
+
+def test_dirty_rects_and_disjoint_sync_result_levels(tmp_path, qt_app):
+    from PyQt6.QtCore import QRectF
+    from PyQt6.QtGui import QPainter
+    from manga_remake.editor import TILE
+    from manga_remake.editor.canvas import Canvas, _dirty_rects, _qimage, build_result_levels
+
+    # 1. Adjacent horizontal tiles merge into one run.
+    assert _dirty_rects([(256, 0), (0, 0)], 1024, 1024) == [(0, 0, 512, 256)]
+    # 2. Compact 2x2 block collapses to a single union rect.
+    assert _dirty_rects([(0, 0), (256, 0), (0, 256), (256, 256)], 1024, 1024) == [(0, 0, 512, 512)]
+    # 3. Disjoint diagonal tiles stay separate runs.
+    assert _dirty_rects([(0, 0), (768, 768)], 1024, 1024) == [(0, 0, 256, 256), (768, 768, 1024, 1024)]
+
+    # 4. Disjoint _sync_result_levels matches full-image redraw across mipmap levels.
+    h, w = 2048, 2048
+    yy, xx = np.mgrid[0:h, 0:w]
+    base = np.stack([(xx * 3) % 256, (yy * 5) % 256, ((xx + yy) * 2) % 256], axis=-1).astype(np.uint8)
+    top = (255 - base).astype(np.uint8)
+    raw = tmp_path / "big.png"
+    Image.fromarray(base).save(raw)
+    page = PageRef("raw", "big.png", "big", digest(raw), path=raw)
+    layers = PageLayers(base, top, np.zeros((h, w), np.uint8), None, base)
+
+    doc_inc = Document(layers, page)
+    doc_full = Document(layers, page)
+    src0 = _qimage(doc_inc.composite)
+    base_levels = []
+    for ref in build_result_levels(doc_inc.composite, Event()):
+        img = QImage(ref.size(), QImage.Format.Format_RGB32)
+        p = QPainter(img)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.drawImage(QRectF(0, 0, img.width(), img.height()), src0, QRectF(0, 0, w, h))
+        p.end()
+        base_levels.append(img)
+    assert len(base_levels) == 2
+    doc_inc.display_levels = {"result": tuple(img.copy() for img in base_levels)}
+    doc_full.display_levels = {"result": tuple(img.copy() for img in base_levels)}
+    doc_inc._result_levels_version = doc_inc.version
+    doc_full._result_levels_version = doc_full.version
+
+    canvas_inc = Canvas()
+    canvas_full = Canvas()
+    canvas_inc.attach(doc_inc)
+    canvas_full.attach(doc_full)
+
+    prev_ver = doc_inc.version
+    dirty = doc_inc.paint((40, 40), (70, 70), 12, 255) + doc_inc.paint((1900, 1900), (1930, 1930), 12, 255)
+    doc_inc.finish()
+    doc_full.paint((40, 40), (70, 70), 12, 255)
+    doc_full.paint((1900, 1900), (1930, 1930), 12, 255)
+    doc_full.finish()
+
+    assert len(_dirty_rects(dirty, w, h)) > 1
+    canvas_inc._sync_result_levels(dirty, prev_ver)
+    all_tiles = [(tx, ty) for ty in range(0, h, TILE) for tx in range(0, w, TILE)]
+    canvas_full._sync_result_levels(all_tiles, prev_ver)
+
+    assert doc_inc._result_levels_version == doc_inc.version
+    for lvl_inc, lvl_full in zip(doc_inc.display_levels["result"], doc_full.display_levels["result"]):
+        assert lvl_inc == lvl_full

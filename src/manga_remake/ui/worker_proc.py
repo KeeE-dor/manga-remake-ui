@@ -30,9 +30,12 @@ import numpy as np
 from ..application.workflow import Workspace
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..domain.types import PageLayers, PageOutcome
+from ..engines.match import MatchEngine
+from ..engines.match.feature_cache import FeatureCache
 from ..inference.manifest import resolve_models_dir
 from ..pipeline import BoundedMemoryCache, CancelToken, SerialPipelineRunner
 from ..pipeline.cache import NoopCache
+from ..pipeline.operations import Steps
 from ..storage.files import log
 
 _HEADER_STRUCT = struct.Struct("<I")
@@ -230,6 +233,8 @@ class _WorkerServer:
         self._shm_lock = threading.Lock()
         self._held_shm: dict[str, SharedMemory] = {}
         self._work: Workspace | None = None
+        self._score_cache_dir: Path | None = None
+        self._score_cache: FeatureCache | None = None
 
     def _send(self, msg: dict[str, Any]) -> None:
         with self._write_lock:
@@ -255,6 +260,26 @@ class _WorkerServer:
             self._work = Workspace(cfg, models_dir)
         self._work.runner.config = cfg
         return self._work
+
+    def _close_score_cache(self) -> None:
+        if self._score_cache is not None:
+            try:
+                self._score_cache.close()
+            except Exception:
+                pass
+            self._score_cache = None
+        self._score_cache_dir = None
+
+    def _ensure_score_cache(self, folder: Path | str | None) -> FeatureCache | None:
+        if folder is None:
+            return None
+        folder = Path(folder)
+        if self._score_cache is not None and self._score_cache_dir == folder:
+            return self._score_cache
+        self._close_score_cache()
+        self._score_cache = FeatureCache(folder)
+        self._score_cache_dir = folder
+        return self._score_cache
 
     def _enqueue(self, req: dict[str, Any]) -> None:
         # Register before publishing so cancellation covers waiting and running jobs.
@@ -294,7 +319,7 @@ class _WorkerServer:
         with self._token_lock:
             token = self._tokens[req_id]
         try:
-            stage = PipelineStage.MATCH if req["cmd"] == "match" else PipelineStage.ALIGN
+            stage = PipelineStage.MATCH if req["cmd"] in ("match", "score_pairs") else PipelineStage.ALIGN
             token.check_cancelled(stage)
             reply = self._dispatch(req, req_id, token)
             self._send({"kind": "result", "req_id": req_id, "ok": True, "data": reply})
@@ -354,10 +379,27 @@ class _WorkerServer:
         if cmd == "vram":
             return _worker_vram_snapshot()
         if cmd == "clear":
+            self._close_score_cache()
             if self._work is not None:
                 self._work.close()
                 self._work.runner.cache = BoundedMemoryCache()
             return {"cleared": True}
+        if cmd == "score_pairs":
+            work = self._ensure_work(req["cfg"], req["models"])
+            cache = self._ensure_score_cache(req.get("feature_folder"))
+            engine = MatchEngine(work.sessions(), batch_size=8, cache=cache)
+            steps = Steps(req["cfg"], token, PipelineStage.MATCH)
+            raw = req["raw"]
+            tops = req["tops"]
+            drawer = bool(req.get("drawer"))
+            matrix = engine.similarity(raw[:1] if drawer else raw, tops, req["matcher"], token, steps=steps)
+            values = [float(v) for v in (matrix[0] if drawer else matrix.diagonal())]
+            return {
+                "scores": values,
+                "device": engine.device,
+                "extracted": engine.extracted,
+                "pid": os.getpid(),
+            }
         if cmd == "match":
             work = self._ensure_work(req["cfg"], req["models"])
             work.runner.progress = self._progress_cb(req_id)
@@ -381,6 +423,7 @@ class _WorkerServer:
                     break
                 self._handle_job(req)
         finally:
+            self._close_score_cache()
             if self._work is not None:
                 try:
                     self._work.close()
@@ -613,7 +656,7 @@ class WorkerProcessClient:
                 progress(msg.get("stage"), msg.get("i"), msg.get("total"))
 
     def request(self, payload: dict[str, Any], *, token: CancelToken | None = None, progress=None) -> Any:
-        stage = PipelineStage.MATCH if payload["cmd"] == "match" else PipelineStage.ALIGN
+        stage = PipelineStage.MATCH if payload["cmd"] in ("match", "score_pairs") else PipelineStage.ALIGN
         if token is not None:
             token.check_cancelled(stage)
         with self._request_lock:
@@ -800,6 +843,36 @@ class RemoteWorkspace:
     def vram_stats(self) -> dict[str, Any]:
         data = self._client.request_if_idle({"cmd": "vram"})
         return data if isinstance(data, dict) else {}
+
+    def score_pairs(
+        self,
+        raw,
+        tops,
+        matcher,
+        *,
+        drawer=False,
+        feature_folder=None,
+        token=None,
+        cfg=None,
+        models=None,
+    ) -> dict[str, Any] | None:
+        if self._use_inproc_fallback():
+            return None
+        token = token or CancelToken()
+        token.check_cancelled(PipelineStage.MATCH)
+        return self._client.request(
+            {
+                "cmd": "score_pairs",
+                "cfg": cfg or self.runner.config,
+                "models": models or self.models,
+                "matcher": matcher,
+                "raw": raw,
+                "tops": tops,
+                "drawer": bool(drawer),
+                "feature_folder": feature_folder,
+            },
+            token=token,
+        )
 
     def match(self, raw, top, strategy, *, manual=None, token=None, outputs=(),
               excluded_raw=(), preview=None, feature_folder=None, with_matrix=False):

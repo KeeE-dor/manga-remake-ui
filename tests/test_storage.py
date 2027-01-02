@@ -532,3 +532,267 @@ def test_cli_render_routes_non_dry_render_through_flow(tmp_path, monkeypatch):
         ("execute", "render", True),
         ("execute", "copy", False),
     ]
+
+
+def _decode_packbits_row(buf: bytes, start: int, byte_count: int, width: int) -> np.ndarray:
+    pos = start
+    end = start + byte_count
+    row = bytearray()
+    while pos < end:
+        hdr = buf[pos]
+        pos += 1
+        n = hdr if hdr < 128 else hdr - 256
+        if 0 <= n <= 127:
+            lit_len = n + 1
+            assert pos + lit_len <= end
+            row.extend(buf[pos : pos + lit_len])
+            pos += lit_len
+        elif -127 <= n <= -1:
+            assert pos < end
+            row.extend((buf[pos],) * (1 - n))
+            pos += 1
+        # n == -128 is a PackBits no-op
+    assert pos == end
+    assert len(row) == width
+    return np.frombuffer(bytes(row), dtype=np.uint8)
+
+
+def _decode_packbits_channel(
+    buf: bytes, offset: int, row_lengths: bytes, h: int, w: int
+) -> tuple[np.ndarray, int]:
+    from struct import unpack_from
+
+    counts = unpack_from(f">{h}H", row_lengths, 0)
+    rows = []
+    cursor = offset
+    for count in counts:
+        rows.append(_decode_packbits_row(buf, cursor, count, w))
+        cursor += count
+    return np.vstack(rows), cursor
+
+
+def _parse_psd_v1(data: bytes) -> dict:
+    from struct import unpack_from
+
+    sig, version, channels, h, w, depth, color_mode = unpack_from(">4sH6xHIIHH", data, 0)
+    assert sig == b"8BPS"
+    assert version == 1
+    assert data[6:12] == b"\x00" * 6
+    assert (channels, depth, color_mode) == (3, 8, 3)
+
+    (color_len,) = unpack_from(">I", data, 26)
+    (res_len,) = unpack_from(">I", data, 30)
+    assert (color_len, res_len) == (0, 0)
+
+    (lm_len,) = unpack_from(">I", data, 34)
+    lm_end = 38 + lm_len
+    (layer_info_len,) = unpack_from(">I", data, 38)
+    assert layer_info_len % 2 == 0
+    layer_info_start = 42
+    layer_info_end = layer_info_start + layer_info_len
+    (layer_count,) = unpack_from(">h", data, layer_info_start)
+    assert layer_count == 3
+
+    pos = layer_info_start + 2
+    records = []
+    for _ in range(layer_count):
+        top, left, bottom, right, num_ch = unpack_from(">4iH", data, pos)
+        assert (top, left, bottom, right) == (0, 0, h, w)
+        pos += 18
+        ch_meta = []
+        for _ in range(num_ch):
+            ch_id, ch_len = unpack_from(">hI", data, pos)
+            pos += 6
+            ch_meta.append((ch_id, ch_len))
+        assert data[pos : pos + 8] == b"8BIMnorm"
+        opacity = data[pos + 8]
+        pos += 12
+        (extra_len,) = unpack_from(">I", data, pos)
+        pos += 4
+        extra_end = pos + extra_len
+        (mask_len,) = unpack_from(">I", data, pos)
+        pos += 4 + mask_len
+        (blend_len,) = unpack_from(">I", data, pos)
+        pos += 4 + blend_len
+        pascal_len = data[pos]
+        ascii_name = data[pos + 1 : pos + 1 + pascal_len]
+        pos += (1 + pascal_len + 3) & ~3
+        assert data[pos : pos + 8] == b"8BIMluni"
+        (luni_len,) = unpack_from(">I", data, pos + 8)
+        (u_chars,) = unpack_from(">I", data, pos + 12)
+        unicode_name = data[pos + 16 : pos + 16 + u_chars * 2].decode("utf-16be")
+        assert pos + 12 + luni_len == extra_end
+        pos = extra_end
+        records.append((ascii_name, unicode_name, opacity, ch_meta))
+
+    assert [(a, u, op, [cid for cid, _ in meta]) for a, u, op, meta in records] == [
+        (b"OriginalHD", "高清原图", 255, [0, 1, 2]),
+        (b"OverlayMask", "汉化覆盖蒙版", 0, [0, 1, 2, -2]),
+        (b"TranslatedOverlay", "汉化覆盖层", 255, [0, 1, 2, -2]),
+    ]
+
+    decoded_layers = {}
+    for ascii_name, _, _, ch_meta in records:
+        layer_channels = {}
+        for ch_id, ch_len in ch_meta:
+            ch_start = pos
+            (comp,) = unpack_from(">H", data, pos)
+            assert comp == 1
+            row_lengths = data[pos + 2 : pos + 2 + 2 * h]
+            plane, pos = _decode_packbits_channel(data, pos + 2 + 2 * h, row_lengths, h, w)
+            assert pos - ch_start == ch_len
+            layer_channels[ch_id] = plane
+        decoded_layers[ascii_name] = layer_channels
+
+    pad_len = layer_info_end - pos
+    assert pad_len in (0, 1)
+    assert data[pos:layer_info_end] == b"\x00" * pad_len
+    (global_mask_len,) = unpack_from(">I", data, layer_info_end)
+    assert global_mask_len == 0
+    assert layer_info_end + 4 == lm_end
+
+    (comp_flag,) = unpack_from(">H", data, lm_end)
+    assert comp_flag == 1
+    table_start = lm_end + 2
+    cursor = table_start + 3 * 2 * h
+    comp_channels = []
+    for c in range(3):
+        row_lengths = data[table_start + c * 2 * h : table_start + (c + 1) * 2 * h]
+        plane, cursor = _decode_packbits_channel(data, cursor, row_lengths, h, w)
+        comp_channels.append(plane)
+    assert cursor == len(data)
+    return {"layers": decoded_layers, "composite": np.stack(comp_channels, axis=-1)}
+
+
+def _assert_psd_roundtrip(layers: PageLayers):
+    import io
+    from manga_remake import export
+    from manga_remake.storage.files import opaque_mask
+
+    data = export.psd(layers)
+    parsed = _parse_psd_v1(data)
+    expected_mask = opaque_mask(layers)
+
+    orig = parsed["layers"][b"OriginalHD"]
+    ov_mask = parsed["layers"][b"OverlayMask"]
+    trans = parsed["layers"][b"TranslatedOverlay"]
+
+    for c in range(3):
+        assert np.array_equal(orig[c], layers.base[..., c])
+        assert np.array_equal(ov_mask[c], expected_mask)
+        assert np.array_equal(trans[c], layers.top[..., c])
+    assert np.array_equal(ov_mask[-2], expected_mask)
+    assert np.array_equal(trans[-2], expected_mask)
+    assert np.array_equal(parsed["composite"], layers.flattened)
+
+    with Image.open(io.BytesIO(data)) as img:
+        pil_rgb = np.asarray(img.convert("RGB"))
+    assert np.array_equal(pil_rgb, layers.flattened)
+    return data
+
+
+def test_psd_packbits_full_color_strict_roundtrip():
+    rng = np.random.default_rng(42)
+    h, w = 97, 131
+    y, x = np.mgrid[0:h, 0:w]
+    base = np.empty((h, w, 3), dtype=np.uint8)
+    base[..., 0] = (x * 2 + y) % 256
+    base[..., 1] = ((x // 8 + y // 8) % 2) * 200 + 20
+    base[..., 2] = rng.integers(0, 256, size=(h, w), dtype=np.uint8)
+
+    top = np.empty((h, w, 3), dtype=np.uint8)
+    top[..., 0] = rng.integers(0, 256, size=(h, w), dtype=np.uint8)
+    top[..., 1] = np.where((x % 13) < 6, 255, 17)
+    top[..., 2] = (y * 3) % 256
+
+    mask = np.where(y < 30, 0, np.where(y < 60, (x * 2) % 256, 255)).astype(np.uint8)
+    flattened = np.clip(
+        (base.astype(np.uint16) * (255 - mask[..., None]) + top.astype(np.uint16) * mask[..., None]) // 255,
+        0,
+        255,
+    ).astype(np.uint8)
+    _assert_psd_roundtrip(PageLayers(base, top, mask, None, flattened))
+
+
+def test_psd_packbits_grayscale_deduplication(monkeypatch):
+    from manga_remake import export
+
+    rng = np.random.default_rng(7)
+    h, w = 64, 80
+    base_g = np.where((np.arange(w)[None, :] // 16) % 2 == 0, 240, 30).astype(np.uint8)
+    base_g = np.broadcast_to(base_g, (h, w)).copy()
+    top_g = rng.integers(0, 256, size=(h, w), dtype=np.uint8)
+    mask = np.where(np.arange(h)[:, None] < 32, 0, 255).astype(np.uint8)
+    mask = np.broadcast_to(mask, (h, w)).copy()
+    flat_g = np.where(mask > 0, top_g, base_g)
+
+    base = np.repeat(base_g[..., None], 3, axis=-1)
+    top = np.repeat(top_g[..., None], 3, axis=-1)
+    flattened = np.repeat(flat_g[..., None], 3, axis=-1)
+
+    encode_calls = []
+    real_pack = export._packbits_plane
+
+    def spy_pack(plane):
+        encode_calls.append(plane.shape)
+        return real_pack(plane)
+
+    monkeypatch.setattr(export, "_packbits_plane", spy_pack)
+    _assert_psd_roundtrip(PageLayers(base, top, mask, None, flattened))
+    # Only 4 unique planes (base_g, top_g, flat_g, mask) instead of 14 channels.
+    assert len(encode_calls) == 4
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (1, 17), (17, 1)])
+def test_psd_packbits_edge_dimensions_and_none_mask(shape):
+    rng = np.random.default_rng(123)
+    h, w = shape
+    base = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+    top = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+    flattened = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+    _assert_psd_roundtrip(PageLayers(base, top, None, None, flattened))
+
+
+def test_parse_tiff_strips_supports_big_endian_mm_inline_and_offset():
+    from struct import pack
+    from manga_remake.export import _parse_tiff_strips
+
+    # Big-endian ("MM") single-row TIFF with inline SHORT tags (count=1, <= 4 bytes)
+    mm_inline = (
+        b"MM" + pack(">HI", 42, 8)
+        + pack(">H", 2)
+        + pack(">HHI", 273, 3, 1) + pack(">HH", 64, 0)
+        + pack(">HHI", 279, 3, 1) + pack(">HH", 9, 0)
+        + pack(">I", 0)
+    )
+    assert _parse_tiff_strips(mm_inline, 1) == ((64,), (9,))
+
+    # Big-endian ("MM") multi-row TIFF with offset-referenced LONG arrays (count=3, > 4 bytes)
+    ifd_start = 8
+    array_offset = ifd_start + 2 + 2 * 12 + 4
+    mm_offset = (
+        b"MM" + pack(">HI", 42, ifd_start)
+        + pack(">H", 2)
+        + pack(">HHI", 273, 4, 3) + pack(">I", array_offset)
+        + pack(">HHI", 279, 4, 3) + pack(">I", array_offset + 12)
+        + pack(">I", 0)
+        + pack(">3I", 100, 110, 125)
+        + pack(">3I", 10, 15, 8)
+    )
+    assert _parse_tiff_strips(mm_offset, 3) == ((100, 110, 125), (10, 15, 8))
+
+
+def test_psd_packbits_manga_page_compression_ratio():
+    h, w = 1024, 768
+    base = np.full((h, w, 3), 255, dtype=np.uint8)
+    base[100:400, 80:300] = 0
+    base[520:900, 350:680] = 16
+    top = np.full((h, w, 3), 255, dtype=np.uint8)
+    top[120:380, 110:270] = 0
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[100:400, 80:300] = 255
+    flattened = np.where(mask[..., None] > 0, top, base)
+
+    data = _assert_psd_roundtrip(PageLayers(base, top, mask, None, flattened))
+    raw_bytes = 14 * h * w
+    assert len(data) * 3 <= raw_bytes

@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import threading
 from time import monotonic
 from uuid import uuid4
 
@@ -408,6 +409,7 @@ class Tasks:
             worker_mode or os.environ.get("MANGA_UI_WORKER_MODE") or "process"
         ).strip().lower()
         self.work = self.current = None
+        self._work_lock = threading.Lock()
         self.stale = []
         self.progress = ""
 
@@ -415,6 +417,17 @@ class Tasks:
         if self.worker_mode == "inproc":
             return Workspace(cfg, self.models)
         return RemoteWorkspace(cfg, self.models, extensions=self.extensions)
+
+    def is_busy(self) -> bool:
+        return self.current is not None
+
+    def score_workspace(self, cfg) -> RemoteWorkspace | None:
+        if self.worker_mode != "process":
+            return None
+        with self._work_lock:
+            if self.work is None:
+                self.work = self._new_workspace(cfg)
+            return self.work if isinstance(self.work, RemoteWorkspace) else None
 
     def submit(self, name, cfg, run, done, *, preview_read=None):
         if self.current:
@@ -438,13 +451,17 @@ class Tasks:
                     stage = label
                 self.progress = f"{stage}   {i}/{total}"
         def task():
-            if self.work is None or self.work.runner.config.resource != cfg.resource:
-                if self.work:
-                    self.work.close()
-                self.work = self._new_workspace(cfg)
-            self.work.runner.config = cfg
-            self.work.runner.progress = notify
-            return run(self.work, token, notify)
+            old_work = None
+            with self._work_lock:
+                if self.work is None or self.work.runner.config.resource != cfg.resource:
+                    old_work = self.work
+                    self.work = self._new_workspace(cfg)
+                work = self.work
+                work.runner.config = cfg
+                work.runner.progress = notify
+            if old_work is not None:
+                old_work.close()
+            return run(work, token, notify)
         if preview_read is None:
             future = self.pool.submit(task)
         else:
@@ -479,7 +496,8 @@ class Tasks:
     def close(self):
         self.cancel()
         self.stale.clear()
-        work, self.work = self.work, None
+        with self._work_lock:
+            work, self.work = self.work, None
         if work is not None:
             if isinstance(work, RemoteWorkspace):
                 work.abort()

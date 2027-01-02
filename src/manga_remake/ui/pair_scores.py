@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from math import isfinite
 from queue import Empty, SimpleQueue
 import os
+import time
 
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..engines.match import MatchEngine
@@ -51,9 +52,12 @@ class _ScoreSessions(OnnxSessionManager):
 class PairScores:
     """Only the scoring thread touches the inference session and disk cache."""
 
-    def __init__(self, changed, folder):
+    def __init__(self, changed, folder, *, remote_provider=None, is_busy=None):
         self.changed = changed
         self.folder = folder
+        self._remote_provider = remote_provider
+        self._is_busy = is_busy
+        self._closed = False
         self._manager = None
         self._policy = None
         self._features = None
@@ -180,28 +184,59 @@ class PairScores:
         self._manager.verified = {}
         return MatchEngine(self._manager, batch_size=8, cache=self._features)
 
+    def _yield_if_busy(self, token) -> bool:
+        while self._is_busy is not None and self._is_busy():
+            if token.is_cancelled() or self._closed:
+                return False
+            time.sleep(0.04)
+        return not token.is_cancelled() and not self._closed
+
+    def _retry_single_items(self, engine, steps, matcher, token, batch, *, remote=None, config=None, models=None):
+        last_device, total_extracted = "", 0
+        for entry in batch:
+            item_res = self._score_batch(
+                engine, steps, matcher, token, [entry],
+                remote=remote, config=config, models=models,
+            )
+            if isinstance(item_res, dict):
+                last_device = item_res.get("device") or last_device
+                total_extracted += int(item_res.get("extracted") or 0)
+        return {"device": last_device, "extracted": total_extracted}
+
     def _run(self, token, config, models, missing):
-        if token.is_cancelled():
+        if token.is_cancelled() or self._closed:
             return
         start = 0
         try:
-            engine = self._engine(config, models)
-            steps = Steps(config, token, PipelineStage.MATCH)
+            remote = self._remote_provider(config) if self._remote_provider is not None else None
+            use_inproc = getattr(remote, "_use_inproc_fallback", None)
+            if remote is not None and callable(use_inproc) and use_inproc():
+                remote = None
             matcher = config.matching.matcher_id
             log("info", "pair_scores_started", count=len(missing), matcher=matcher)
+            engine = None if remote is not None else self._engine(config, models)
+            steps = None if remote is not None else Steps(config, token, PipelineStage.MATCH)
+            last_device, total_extracted = "", 0
             for start in range(0, len(missing), 4):
-                if token.is_cancelled():
+                if token.is_cancelled() or self._closed:
                     return
                 batch = missing[start:start + 4]
-                self._score_batch(engine, steps, matcher, token, batch)
-            log("info", "pair_scores_finished", device=engine.device, extracted=engine.extracted,
-                count=len(missing))
+                res = self._score_batch(
+                    engine, steps, matcher, token, batch,
+                    remote=remote, config=config, models=models,
+                )
+                if isinstance(res, dict):
+                    last_device = res.get("device") or last_device
+                    total_extracted += int(res.get("extracted") or 0)
+            device = engine.device if engine is not None else last_device
+            extracted = engine.extracted if engine is not None else total_extracted
+            log("info", "pair_scores_finished", device=device, extracted=extracted, count=len(missing))
         except Exception as exc:
-            if not token.is_cancelled():
+            if not token.is_cancelled() and not self._closed:
                 log("warning", "pair_scores_failed", reason=str(exc))
                 self._send(token, missing[start:], None)
 
-    def _score_batch(self, engine, steps, matcher, token, batch):
+    def _score_batch(self, engine, steps, matcher, token, batch, *, remote=None, config=None, models=None):
         # Both paths run on the same worker. Give the drawer a turn
         # between main-table batches even during a long initial scan.
         job = self.drawer_job
@@ -212,26 +247,43 @@ class PairScores:
                 chunk = list(islice(remaining, 8))
                 if chunk:
                     self._run(drawer_token, *context, chunk)
-        if token.is_cancelled():
-            return
+        if token.is_cancelled() or self._closed:
+            return None
         raw = [pair.raw for _, _, pair in batch]
         tops = [pair.top for _, _, pair in batch]
+        drawer = token is self.candidate_token
         try:
-            drawer = token is self.candidate_token
-            matrix = engine.similarity(raw[:1] if drawer else raw, tops, matcher, token, steps=steps)
+            res = None
+            if remote is not None:
+                if not self._yield_if_busy(token):
+                    return None
+                res = remote.score_pairs(
+                    raw, tops, matcher, drawer=drawer, feature_folder=self.folder,
+                    token=token, cfg=config, models=models,
+                )
+            if res is None:
+                if engine is None:
+                    engine = self._engine(config, models)
+                    steps = Steps(config, token, PipelineStage.MATCH)
+                matrix = engine.similarity(raw[:1] if drawer else raw, tops, matcher, token, steps=steps)
+                values = [float(v) for v in (matrix[0] if drawer else matrix.diagonal())]
+                self._send(token, batch, values)
+                return {"scores": values, "device": engine.device, "extracted": engine.extracted}
         except (EngineError, OSError) as exc:
-            if token.is_cancelled():
-                return
+            if token.is_cancelled() or self._closed:
+                return None
             if isinstance(exc, EngineError) and exc.code not in (ErrorCode.IO, ErrorCode.INPUT_CHANGED):
                 raise
             if len(batch) > 1:
-                for entry in batch:
-                    self._score_batch(engine, steps, matcher, token, [entry])
-                return
+                return self._retry_single_items(
+                    engine, steps, matcher, token, batch,
+                    remote=remote, config=config, models=models,
+                )
             log("warning", "pair_score_failed", row=batch[0][0], reason=str(exc))
             self._send(token, batch, None)
-            return
-        self._send(token, batch, [float(v) for v in (matrix[0] if drawer else matrix.diagonal())])
+            return None
+        self._send(token, batch, res["scores"])
+        return res
 
     def receive(self):
         while True:
@@ -258,6 +310,9 @@ class PairScores:
             self.changed(batch[0][0], batch[-1][0])
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         self.cancel_candidates()
         if self.token:
             self.token.cancel()

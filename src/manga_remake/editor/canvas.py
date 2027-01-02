@@ -26,6 +26,44 @@ def _qimage(arr):
     return QImage(arr.data, arr.shape[1], arr.shape[0], arr.strides[0], fmt)
 
 
+def _dirty_rects(dirty_tiles, w, h) -> list[tuple[int, int, int, int]]:
+    by_row: dict[int, list[int]] = {}
+    for tx, ty in dirty_tiles:
+        by_row.setdefault(ty, []).append(tx)
+    runs: list[tuple[int, int, int, int]] = []
+    for ty in sorted(by_row):
+        ry0, ry1 = max(0, ty), min(h, ty + TILE)
+        if ry0 >= ry1:
+            continue
+        run_x0 = run_x1 = None
+        for tx in sorted(by_row[ty]):
+            if run_x0 is None:
+                run_x0, run_x1 = tx, tx + TILE
+            elif tx <= run_x1:
+                run_x1 = max(run_x1, tx + TILE)
+            else:
+                cx0, cx1 = max(0, run_x0), min(w, run_x1)
+                if cx0 < cx1:
+                    runs.append((cx0, ry0, cx1, ry1))
+                run_x0, run_x1 = tx, tx + TILE
+        if run_x0 is not None:
+            cx0, cx1 = max(0, run_x0), min(w, run_x1)
+            if cx0 < cx1:
+                runs.append((cx0, ry0, cx1, ry1))
+    if not runs:
+        return []
+    min_x0 = min(r[0] for r in runs)
+    min_y0 = min(r[1] for r in runs)
+    max_x1 = max(r[2] for r in runs)
+    max_y1 = max(r[3] for r in runs)
+    union_rect = (min_x0, min_y0, max_x1, max_y1)
+    run_area = sum((rx1 - rx0) * (ry1 - ry0) for rx0, ry0, rx1, ry1 in runs)
+    union_area = (max_x1 - min_x0) * (max_y1 - min_y0)
+    if len(runs) <= 1 or run_area >= 0.65 * union_area:
+        return [union_rect]
+    return runs
+
+
 def _build_pyramid(source, stop, budget):
     """Build Format_RGB32 half-step mipmap levels within budget (worker-safe)."""
     current = _qimage(source).convertToFormat(QImage.Format.Format_RGB32)
@@ -192,6 +230,7 @@ class Canvas(_PageCanvas):
         self._stroke_base_version = None
         self._overlay_img = None
         self._images = ()
+        self._doc_buffer_gen = None
 
     @property
     def layer(self):
@@ -215,10 +254,23 @@ class Canvas(_PageCanvas):
         self._overlay_img = None
         self._images = tuple(map(_qimage, (doc.composite, doc.layers.base, doc.layers.top,
                                            doc.mask, doc.auto))) if doc else ()
+        self._doc_buffer_gen = getattr(doc, "_buffer_gen", 0) if doc else None
         self._sync_cursor()
         self.fit()
 
+    def _sync_doc_buffers(self):
+        if self.doc is None:
+            return
+        gen = getattr(self.doc, "_buffer_gen", 0)
+        if gen == self._doc_buffer_gen:
+            return
+        self._doc_buffer_gen = gen
+        self._overlay_img = None
+        self._images = tuple(map(_qimage, (self.doc.composite, self.doc.layers.base, self.doc.layers.top,
+                                           self.doc.mask, self.doc.auto)))
+
     def composite_image(self):
+        self._sync_doc_buffers()
         return self._images[0]
 
     def fit(self):
@@ -261,6 +313,7 @@ class Canvas(_PageCanvas):
         self._wheel_zoom(e)
 
     def _ensure_overlay(self):
+        self._sync_doc_buffers()
         # Indexed8 reads the live mask. Only its 256-entry color table is allocated.
         if self._overlay_img is None:
             mask = self.doc.mask
@@ -337,6 +390,7 @@ class Canvas(_PageCanvas):
         painter.restore()
 
     def _frame_layers(self):
+        self._sync_doc_buffers()
         name = {0: "result", 1: "base", 2: "top"}.get(self.layer)
         if self.layer == 0 and (
             self.doc.before
@@ -364,28 +418,27 @@ class Canvas(_PageCanvas):
             self.resultLevelsStale.emit(doc)
             return
         h, w = doc.mask.shape
-        x0 = max(0, min(tx for tx, _ in dirty_tiles))
-        y0 = max(0, min(ty for _, ty in dirty_tiles))
-        x1 = min(w, max(tx + TILE for tx, _ in dirty_tiles))
-        y1 = min(h, max(ty + TILE for _, ty in dirty_tiles))
-        if x0 >= x1 or y0 >= y1:
+        rects = _dirty_rects(dirty_tiles, w, h)
+        if not rects:
             return
+        self._sync_doc_buffers()
         src_img = self._images[0]
         for level_img in result_levels:
             lw, lh = level_img.width(), level_img.height()
             sx, sy = lw / w, lh / h
-            dx0 = max(0, int(math.floor(x0 * sx)) - 1)
-            dy0 = max(0, int(math.floor(y0 * sy)) - 1)
-            dx1 = min(lw, int(math.ceil(x1 * sx)) + 1)
-            dy1 = min(lh, int(math.ceil(y1 * sy)) + 1)
-            if dx0 >= dx1 or dy0 >= dy1:
-                continue
-            dst_rect = QRectF(dx0, dy0, dx1 - dx0, dy1 - dy0)
-            src_rect = QRectF(dx0 / sx, dy0 / sy, (dx1 - dx0) / sx, (dy1 - dy0) / sy)
             p = QPainter(level_img)
             p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            p.drawImage(dst_rect, src_img, src_rect)
+            for rx0, ry0, rx1, ry1 in rects:
+                dx0 = max(0, int(math.floor(rx0 * sx)) - 1)
+                dy0 = max(0, int(math.floor(ry0 * sy)) - 1)
+                dx1 = min(lw, int(math.ceil(rx1 * sx)) + 1)
+                dy1 = min(lh, int(math.ceil(ry1 * sy)) + 1)
+                if dx0 >= dx1 or dy0 >= dy1:
+                    continue
+                dst_rect = QRectF(dx0, dy0, dx1 - dx0, dy1 - dy0)
+                src_rect = QRectF(dx0 / sx, dy0 / sy, (dx1 - dx0) / sx, (dy1 - dy0) / sy)
+                p.drawImage(dst_rect, src_img, src_rect)
             p.end()
         doc._result_levels_version = doc.version
 
@@ -407,6 +460,7 @@ class Canvas(_PageCanvas):
         end = self.position(p)
         val = self._active_value(self._stroke_button)
         dirty = self.doc.paint(self.pen, end, self.radius, val, self.hardness)
+        self._sync_doc_buffers()
         if dirty:
             self._stroke_dirty.update(dirty)
         self._update_tiles(dirty)
@@ -529,6 +583,7 @@ class Canvas(_PageCanvas):
             return
         previous = self.doc.version
         dirty = self.doc.clear_mask()
+        self._sync_doc_buffers()
         if dirty:
             self._sync_result_levels(dirty, previous)
             self.update()
@@ -538,6 +593,7 @@ class Canvas(_PageCanvas):
         if self.doc:
             prev_ver = self.doc.version
             dirty = self.doc.change(redo)
+            self._sync_doc_buffers()
             if dirty:
                 self._sync_result_levels(dirty, prev_ver)
                 self._update_tiles(dirty)

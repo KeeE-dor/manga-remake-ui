@@ -99,7 +99,12 @@ class Table(QAbstractTableModel):
         self.cache_bytes = 0
         self.pool = ThreadPoolExecutor(self.workers, "thumb")
         self.wakeup = Wakeup(self.receive)
-        self.pair_scores = PairScores(self._scores_changed, self.disk.path.parent)
+        self.pair_scores = PairScores(
+            self._scores_changed,
+            self.disk.path.parent,
+            remote_provider=owner.tasks.score_workspace,
+            is_busy=owner.tasks.is_busy,
+        )
         self._scroll_timers = {}
         self._score_range = None
         self._score_flush = QTimer(self)

@@ -35,8 +35,10 @@ class Document:
         self.meta = dict(meta or {})
         self.id = uuid4().hex
         self.auto = opaque_mask(layers)
-        self.mask = self.auto.copy()
-        self.composite = layers.flattened.copy()
+        self.mask = self.auto
+        self.composite = layers.flattened
+        self._cow = True
+        self._buffer_gen = 0
         self.version = self.saved = layers.edit_version
         self._state_id = 0
         self._saved_state_id = 0
@@ -65,6 +67,13 @@ class Document:
     def region(self, x, y):
         return np.s_[y:y+TILE,x:x+TILE]
 
+    def _ensure_mutable(self):
+        if self._cow:
+            self.mask = self.mask.copy()
+            self.composite = self.composite.copy()
+            self._cow = False
+            self._buffer_gen += 1
+
     def _remember(self, x, y):
         if (x, y) not in self.before:
             self.before[x, y] = self.mask[self.region(x, y)].copy()
@@ -82,6 +91,8 @@ class Document:
         if np.array_equal(blended, tile):
             return False
         self._remember(x, y)
+        self._ensure_mutable()
+        tile = self.mask[roi]
         np.copyto(tile, blended, where=alpha > 0.0)
         self.blend(roi)
         return True
@@ -105,6 +116,8 @@ class Document:
         if not np.any(changed):
             return False
         self._remember(x, y)
+        self._ensure_mutable()
+        tile = self.mask[roi]
         np.copyto(tile, target, where=changed, casting="unsafe")
         self.blend(roi)
         return True
@@ -127,6 +140,7 @@ class Document:
         return dirty
 
     def blend(self, roi):
+        self._ensure_mutable()
         base = self.layers.base[roi]
         top = self.layers.top[roi]
         mask = self.mask[roi]
@@ -148,6 +162,7 @@ class Document:
                     self._remember(x, y)
         dirty = tuple(self.before)
         if dirty:
+            self._ensure_mutable()
             self.mask.fill(0)
             np.copyto(self.composite, self.layers.base)
             self.finish(keep_latest=True)
@@ -177,6 +192,7 @@ class Document:
         src_states, dst_states = (self._redo_states, self._undo_states) if redo else (self._undo_states, self._redo_states)
         if not src:
             return
+        self._ensure_mutable()
         step = src.pop()
         for pos, old in step.items():
             roi = self.region(*pos)

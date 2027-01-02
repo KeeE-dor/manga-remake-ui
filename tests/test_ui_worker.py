@@ -1,6 +1,7 @@
 """Tests for the isolated inference worker subprocess (SharedMemory, cancel, crash recovery)."""
 from __future__ import annotations
 
+import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -10,17 +11,21 @@ import socket
 import sys
 import threading
 from time import monotonic, sleep
+from types import SimpleNamespace
 
 import numpy as np
 from PIL import Image
 import pytest
 
-from manga_remake.application.workflow import Workspace
+from manga_remake.application.workflow import Pair, Workspace
 from manga_remake.domain.config import AlgorithmId, ConfigV2
-from manga_remake.domain.errors import EngineError, ErrorCode
-from manga_remake.domain.types import PageLayers, PageOutcome
+from manga_remake.domain.errors import EngineError, ErrorCode, PipelineStage
+from manga_remake.domain.types import MatchStatus, PageLayers, PageOutcome, PairDecision
+from manga_remake.engines.match import scan_pages
 from manga_remake.pipeline import CancelToken
-from manga_remake.ui.model import Tasks
+from manga_remake.ui.model import Pairs, Tasks
+from manga_remake.ui.pair_scores import PairScores
+from conftest import wait_for
 from manga_remake.ui.worker_proc import (
     RemoteWorkspace,
     WorkerProcessClient,
@@ -512,3 +517,186 @@ def test_tasks_close_returns_promptly_when_worker_midflight(tmp_path, monkeypatc
 
     assert elapsed < 2.5
     assert tasks.work is None
+
+
+def _fake_onnx_score_worker_entry(port, token, trusted=(), models=None, stderr_log_path=None):
+    import manga_remake.ui.worker_proc as wp
+
+    class _FakeScoreManager:
+        def get_session(self, model):
+            return SimpleNamespace(actual_device="cpu", key=(model, "fake", "cpu", "fp32"))
+
+        def run_batch(self, model, tensor, cancel_token=None):
+            means = tensor.mean(axis=(2, 3)).astype(np.float32)
+            emb = np.zeros((len(tensor), 2048), dtype=np.float32)
+            emb[:, :3] = means + 1.0
+            return {"embedding": emb}
+
+    fake_mgr = _FakeScoreManager()
+    Workspace.sessions = lambda self: fake_mgr
+    wp.serve_socket(port, token, trusted, models, stderr_log_path)
+
+
+def test_remote_workspace_score_pairs_runs_in_worker_process(tmp_path, monkeypatch):
+    import manga_remake.ui.worker_proc as wp
+
+    monkeypatch.setattr(wp, "serve_socket", _fake_onnx_score_worker_entry)
+    raw_dir, top_dir, cache_dir = tmp_path / "raw", tmp_path / "top", tmp_path / "cache"
+    raw_dir.mkdir()
+    top_dir.mkdir()
+    for i, (raw_rgb, top_rgb) in enumerate((((20, 40, 60), (25, 45, 65)), ((200, 100, 50), (190, 110, 55)))):
+        Image.new("RGB", (64, 64), raw_rgb).save(raw_dir / f"{i:03d}.png")
+        Image.new("RGB", (64, 64), top_rgb).save(top_dir / f"{i:03d}.png")
+
+    raws = scan_pages(raw_dir, "raw")
+    tops = scan_pages(top_dir, "top")
+    cfg = ConfigV2()
+    cfg = replace(cfg, resource=replace(cfg.resource, use_gpu_directml=False))
+    work = RemoteWorkspace(cfg, tmp_path)
+    try:
+        res1 = work.score_pairs(raws, tops, cfg.matching.matcher_id, drawer=False, feature_folder=cache_dir)
+        assert res1 is not None
+        assert res1["pid"] != os.getpid()
+        assert res1["device"] == "cpu"
+        assert res1["extracted"] == 4
+        assert len(res1["scores"]) == 2
+        assert all(math.isfinite(s) for s in res1["scores"])
+
+        # Repeat with the same feature_folder: hits subprocess FeatureCache (0 extractions).
+        res2 = work.score_pairs(raws, tops, cfg.matching.matcher_id, drawer=False, feature_folder=cache_dir)
+        assert res2["pid"] == res1["pid"]
+        assert res2["extracted"] == 0
+        assert res2["scores"] == pytest.approx(res1["scores"])
+
+        # Drawer mode scores 1 raw page against all candidate tops.
+        res_drawer = work.score_pairs([raws[0]], tops, cfg.matching.matcher_id, drawer=True, feature_folder=cache_dir)
+        assert len(res_drawer["scores"]) == 2
+        assert res_drawer["scores"][0] == pytest.approx(res1["scores"][0])
+        assert all(math.isfinite(s) for s in res_drawer["scores"])
+    finally:
+        work.close()
+
+
+def test_pair_scores_routes_to_remote_without_gui_onnx(tmp_path, app):
+    raw_dir, top_dir = tmp_path / "raw", tmp_path / "top"
+    raw_dir.mkdir()
+    top_dir.mkdir()
+    for i in range(3):
+        Image.new("RGB", (32, 32), (30 * i, 40, 50)).save(raw_dir / f"{i:03d}.png")
+        Image.new("RGB", (32, 32), (30 * i, 45, 55)).save(top_dir / f"{i:03d}.png")
+    raws = scan_pages(raw_dir, "raw")
+    tops = scan_pages(top_dir, "top")
+    book = Pairs()
+    rows = [
+        Pair(r, t, PairDecision.auto(r.page_id, t.page_id, None, status=MatchStatus.CONFIRMED))
+        for r, t in zip(raws, tops)
+    ]
+    book.install(rows, tops)
+
+    class _MockRemote:
+        def _use_inproc_fallback(self):
+            return False
+
+        def score_pairs(self, raw, cand_tops, matcher, *, drawer=False, feature_folder=None, token=None, cfg=None, models=None):
+            if drawer:
+                return {
+                    "scores": [0.91 - 0.1 * int(t.path.stem) for t in cand_tops],
+                    "device": "cpu",
+                    "extracted": len(cand_tops),
+                }
+            if any(p.path.stem == "001" for p in raw):
+                raise EngineError(PipelineStage.MATCH, ErrorCode.IO, "simulated io failure")
+            return {
+                "scores": [0.85 + 0.01 * int(p.path.stem) for p in raw],
+                "device": "cpu",
+                "extracted": len(raw),
+            }
+
+    mock_remote = _MockRemote()
+    changes = []
+    scores = PairScores(
+        lambda lo, hi: changes.append((lo, hi)),
+        tmp_path / "cache",
+        remote_provider=lambda _cfg: mock_remote,
+        is_busy=lambda: False,
+    )
+    cfg = ConfigV2()
+    try:
+        scores.reset(book, cfg, tmp_path, True)
+        wait_for(lambda: 0 in scores.scores and 1 in scores.failed and 2 in scores.scores)
+        assert scores._manager is None
+        assert scores.scores[0] == pytest.approx(0.85)
+        assert scores.scores[2] == pytest.approx(0.87)
+        assert 1 in scores.failed
+        assert changes
+
+        cand_items = [(t, None) for t in tops]
+        cand_results = {}
+        scores.score_candidates(raws[0], cand_items, lambda row, val: cand_results.__setitem__(row, val))
+        wait_for(lambda: len(cand_results) == 2)
+        assert scores._manager is None
+        assert cand_items[0][1] == pytest.approx(0.85)
+        assert cand_results[1] == pytest.approx(0.81)
+        assert cand_results[2] == pytest.approx(0.71)
+    finally:
+        scores.close()
+        scores.pool.shutdown(wait=True)
+
+
+def test_pair_scores_yields_when_foreground_busy(tmp_path, app):
+    raw_dir, top_dir = tmp_path / "raw", tmp_path / "top"
+    raw_dir.mkdir()
+    top_dir.mkdir()
+    Image.new("RGB", (32, 32), (10, 20, 30)).save(raw_dir / "000.png")
+    Image.new("RGB", (32, 32), (15, 25, 35)).save(top_dir / "000.png")
+    raws = scan_pages(raw_dir, "raw")
+    tops = scan_pages(top_dir, "top")
+
+    book = Pairs()
+    book.install(
+        [Pair(raws[0], tops[0], PairDecision.auto(raws[0].page_id, tops[0].page_id, None, status=MatchStatus.CONFIRMED))],
+        tops,
+    )
+
+    calls = []
+    busy = True
+
+    class _MockRemote:
+        def _use_inproc_fallback(self):
+            return False
+
+        def score_pairs(self, raw, cand_tops, matcher, **kwargs):
+            calls.append(len(raw))
+            return {"scores": [0.88 for _ in raw], "device": "cpu", "extracted": 1}
+
+    scores = PairScores(
+        lambda _lo, _hi: None,
+        tmp_path / "cache",
+        remote_provider=lambda _cfg: _MockRemote(),
+        is_busy=lambda: busy,
+    )
+    cfg = ConfigV2()
+    try:
+        scores.reset(book, cfg, tmp_path, True)
+        sleep(0.15)
+        assert calls == []
+        assert 0 not in scores.scores
+
+        busy = False
+        wait_for(lambda: 0 in scores.scores)
+        assert calls == [1]
+        assert scores.scores[0] == pytest.approx(0.88)
+
+        # Cancelling while foreground is busy must exit promptly without invoking remote.
+        busy = True
+        scores.reset(book, cfg, tmp_path, True)
+        sleep(0.08)
+        assert calls == [1]
+        t0 = monotonic()
+        scores.close()
+        scores.pool.shutdown(wait=True)
+        assert monotonic() - t0 < 1.0
+        assert calls == [1]
+    finally:
+        scores.close()
+        scores.pool.shutdown(wait=True)
