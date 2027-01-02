@@ -212,7 +212,7 @@ class Window(Editor, QMainWindow):
         self.anim_driver = AnimationDriver(self, reduce_motion=False)
         self.tooltips = TooltipController(self, self.anim_driver, self.palette, self.zoom)
 
-        self.setWindowTitle("manga-remake-py")
+        self.setWindowTitle("manga-remake-ui")
         self.setMinimumSize(690, 540)
         self.setWindowIcon(app_icon())
         self.resize(1440, 900)
@@ -558,7 +558,6 @@ class Window(Editor, QMainWindow):
         self.strategy = self.remake_view.strategy
         strat = self.prefs.ui.get("strategy", "name")
         self.strategy.setCurrentIndex(max(0, self.strategy.findData(strat)))
-        self.recalc = self.remake_view.recalc
         self.candidate = self.remake_view.candidate
         self.listing = self.remake_view.candidate.listing
 
@@ -2847,6 +2846,8 @@ class Window(Editor, QMainWindow):
 
 def launch(path, models, *, extensions=()):
     app = QApplication(sys.argv[:1])
+    app.setApplicationName("manga-remake-ui")
+    app.setApplicationDisplayName("manga-remake-ui")
     window = Window(path, models, extensions=extensions)
     window.show()
     return app.exec()

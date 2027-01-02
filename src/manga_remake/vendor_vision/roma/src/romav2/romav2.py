@@ -89,16 +89,17 @@ class RoMaV2(nn.Module):
     threshold: float | None
     balanced_sampling: bool
 
-    def __init__(self, cfg: Cfg | None = None):
+    def __init__(self, cfg: Cfg | None = None, *, weights: dict | None = None):
         super().__init__()
         if cfg is None:
             # default
             cfg = RoMaV2.Cfg()
-            
-        weights = torch.hub.load_state_dict_from_url(
-            "https://github.com/Parskatt/RoMaV2/releases/download/v2.0.1/romav2.0.1.pt",
-            map_location=device
-        )
+
+        if weights is None:
+            weights = torch.hub.load_state_dict_from_url(
+                "https://github.com/Parskatt/RoMaV2/releases/download/v2.0.1/romav2.0.1.pt",
+                map_location=device,
+            )
         self.f = Descriptor(cfg.descriptor)
         self.matcher = Matcher(cfg.matcher)
         self.cfg = cfg

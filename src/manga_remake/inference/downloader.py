@@ -8,7 +8,7 @@ from typing import Any, Sequence
 from urllib.parse import urlsplit
 
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
-from .manifest import ModelSpec, verify_all_models, verify_model_file
+from .manifest import ModelSpec, compute_sha256_cached, verify_all_models, verify_model_file
 
 DEFAULT_MIRROR_BASES: tuple[str, ...] = (
     "https://huggingface.co/datasets/manga-remake/models/resolve/main",
@@ -39,7 +39,7 @@ def validate_model_filename(filename: str) -> str:
 
 
 def validate_download_url(url: str) -> str:
-    """Allow only whitespace-free http(s) URLs that do not start with '-'."""
+    """Allow only whitespace-free https URLs that do not start with '-'."""
     if not url or url.startswith("-") or any(ch.isspace() for ch in url):
         raise EngineError(
             PipelineStage.CONFIG,
@@ -47,11 +47,11 @@ def validate_download_url(url: str) -> str:
             f"unsafe download URL rejected: {url!r}",
         )
     parsed = urlsplit(url)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
         raise EngineError(
             PipelineStage.CONFIG,
             ErrorCode.INVALID_CONFIG,
-            f"download URL must be absolute http(s): {url!r}",
+            f"download URL must be absolute https: {url!r}",
         )
     return url
 
@@ -77,6 +77,12 @@ def build_mirror_candidates(
     urls: list[str] = []
     seen: set[str] = set()
     for base in ordered_bases:
+        if "?" in base or "#" in base:
+            raise EngineError(
+                PipelineStage.CONFIG,
+                ErrorCode.INVALID_CONFIG,
+                f"download base URL must not contain query or fragment: {base!r}",
+            )
         candidate = validate_download_url(f"{base.rstrip('/')}/{safe_name}")
         if candidate not in seen:
             seen.add(candidate)
@@ -90,7 +96,13 @@ def part_file_path(dest: Path | str) -> Path:
     return target.with_name(f"{target.name}.part")
 
 
-def atomic_install_file(src_part: Path | str, dest: Path | str) -> Path:
+def atomic_install_file(
+    src_part: Path | str,
+    dest: Path | str,
+    *,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+) -> Path:
     """Atomically install `src_part` onto `dest` using `.bak` backup with rollback on error."""
     src = Path(src_part)
     dst = Path(dest)
@@ -100,6 +112,20 @@ def atomic_install_file(src_part: Path | str, dest: Path | str) -> Path:
             ErrorCode.IO,
             f"staging part file does not exist: {src}",
         )
+    if expected_size is not None or expected_sha256 is not None:
+        actual_size, actual_sha = compute_sha256_cached(src)
+        if expected_size is not None and actual_size != int(expected_size):
+            raise EngineError(
+                PipelineStage.CONFIG,
+                ErrorCode.MISSING_MODEL,
+                f"staging file size mismatch for {dst.name}: got {actual_size}, expected {expected_size}",
+            )
+        if expected_sha256 is not None and actual_sha.lower() != expected_sha256.strip().lower():
+            raise EngineError(
+                PipelineStage.CONFIG,
+                ErrorCode.MISSING_MODEL,
+                f"staging file sha256 mismatch for {dst.name}",
+            )
     dst.parent.mkdir(parents=True, exist_ok=True)
     bak = dst.with_name(f"{dst.name}.bak")
     had_existing = dst.exists()
@@ -110,12 +136,19 @@ def atomic_install_file(src_part: Path | str, dest: Path | str) -> Path:
     try:
         os.replace(src, dst)
     except OSError as exc:
+        rollback_error: OSError | None = None
         if had_existing and bak.exists():
-            os.replace(bak, dst)
+            try:
+                os.replace(bak, dst)
+            except OSError as rb_exc:
+                rollback_error = rb_exc
+        detail = f"atomic install failed for {dst.name}: {exc}"
+        if rollback_error is not None:
+            detail += f" (rollback failed: {rollback_error})"
         raise EngineError(
             PipelineStage.CONFIG,
             ErrorCode.IO,
-            f"atomic install failed for {dst.name}: {exc}",
+            detail,
         ) from exc
     if bak.exists():
         bak.unlink()

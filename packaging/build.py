@@ -19,7 +19,7 @@ _PKG_DIR = Path(__file__).resolve().parent
 if str(_PKG_DIR) not in sys.path:
     sys.path.insert(0, str(_PKG_DIR))
 
-from audit import audit_release_dir, sha256_file
+from audit import audit_release_dir, sha256_file  # noqa: E402
 
 IGNORE = shutil.ignore_patterns(
     "__pycache__",
@@ -89,16 +89,28 @@ def _overlay_missing_packages(site: Path) -> None:
             raise ValueError(f"Required package {sentinel} missing in runtime and host purelib")
 
 
-def _validate_and_write_lock(dest: Path, site: Path, *, update_lock: bool) -> tuple[dict[str, str], str]:
+def _resolve_lock_path(backend: str, *, for_write: bool = False) -> Path:
+    specific = ROOT / "packaging" / f"runtime-lock.{backend}.json"
+    default = ROOT / "packaging" / "runtime-lock.json"
+    if for_write:
+        return default if backend == "cu130" else specific
+    if specific.is_file():
+        return specific
+    return default
+
+
+def _validate_and_write_lock(
+    dest: Path, site: Path, *, backend: str = "cu130", update_lock: bool
+) -> tuple[dict[str, str], str]:
     packages = {d.metadata["Name"]: d.version for d in distributions(path=[str(site)]) if d.metadata["Name"]}
     cv = [k for k in packages if k.lower().startswith("opencv")]
     if len(cv) != 1 or not packages[cv[0]].startswith("4."):
         raise ValueError(f"Require exactly one OpenCV 4.x distribution, found {cv}")
     lock_text = json.dumps(packages, sort_keys=True, indent=2) + "\n"
-    pin = ROOT / "packaging" / "runtime-lock.json"
+    pin = _resolve_lock_path(backend, for_write=update_lock)
     if pin.is_file() and not update_lock:
         if json.loads(pin.read_text(encoding="utf-8")) != packages:
-            raise ValueError("Installed runtime packages differ from packaging/runtime-lock.json")
+            raise ValueError(f"Installed runtime packages differ from {pin.relative_to(ROOT).as_posix()}")
     elif update_lock:
         pin.write_text(lock_text, encoding="utf-8", newline="\n")
     dest_lock = dest / "runtime-lock.json"
@@ -166,7 +178,7 @@ def assemble(
     _copy_tree_filtered(runtime_dir, runtime_dest)
     site = runtime_dest / "Lib" / "site-packages"
     _overlay_missing_packages(site)
-    packages, lock_sha = _validate_and_write_lock(dest, site, update_lock=update_lock)
+    packages, lock_sha = _validate_and_write_lock(dest, site, backend=backend, update_lock=update_lock)
     _copy_tree_filtered(ROOT / "src" / "manga_remake", dest / "src" / "manga_remake")
     for folder in ("models", "config", "logs"):
         (dest / folder).mkdir()
@@ -191,7 +203,7 @@ def assemble(
     audit = audit_release_dir(
         dest,
         expect_models=bool(models_dir),
-        runtime_lock_path=ROOT / "packaging" / "runtime-lock.json",
+        runtime_lock_path=_resolve_lock_path(backend),
         verify_sums=verify_sums,
     )
     if not audit["passed"]:

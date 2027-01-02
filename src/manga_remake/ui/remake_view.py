@@ -30,7 +30,6 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .controls import combo
 from .delegates import CandidateCardDelegate, MatchRowDelegate
 from .match_progress import MatchProgress
 from .table import (
@@ -64,12 +63,6 @@ _STRATEGY_OPTIONS = (
     ("model", ("按算法", "By AI")),
     ("name", ("按名字", "By Name")),
     ("order", ("按页数", "By Order")),
-)
-
-_RECALC_OPTIONS = (
-    ("align.geometry", ("重新对齐", "Realign")),
-    ("mask.coverage", ("重生成蒙版", "Remask")),
-    ("blend.soft_alpha", ("重新合成", "Reblend")),
 )
 
 
@@ -1049,20 +1042,12 @@ class RemakeView(QWidget):
         root.setContentsMargins(16, 12, 16, 12)
         root.setSpacing(12)
 
-        self._build_compat_combos()
         root.addWidget(self._build_header())
         root.addLayout(self._build_workspace(), 1)
 
         self.apply_palette(self._palette)
         self.set_rows_state(0, 0, 0, 0)
         self.set_selection_count(0)
-
-    def _build_compat_combos(self) -> None:
-        self.recalc = combo(
-            [(self._tr(cn, en), key) for key, (cn, en) in _RECALC_OPTIONS],
-            "mask.coverage",
-        )
-        self.recalc.hide()
 
     def _build_header(self) -> QWidget:
         header = _ResponsiveHeader(self)
@@ -1807,8 +1792,6 @@ class RemakeView(QWidget):
             self.sort_combo.setItemText(idx, tr(cn, en))
         for idx, (_key, (cn, en)) in enumerate(_STRATEGY_OPTIONS):
             self.strategy.setItemText(idx, tr(cn, en))
-        for idx, (_key, (cn, en)) in enumerate(_RECALC_OPTIONS):
-            self.recalc.setItemText(idx, tr(cn, en))
         self._refresh_tools()
         self.find.setAccessibleName(tr("搜索文件名或状态", "Search filename or state"))
         self._refresh_stats_text()

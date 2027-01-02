@@ -216,41 +216,32 @@ def _set_roma_device(target_device):
 
 @serialized_roma
 def create_roma_instance(root, *, target_device=None, allow_cpu_fallback=True):
-    """懒加载全局单例 RoMaV2；劫持 torch.hub 以完全离线地从本地仓库加载 DINOv3 与权重。"""
-    global _ROMA, _ROMA_DEVICE
-    if True:
-        t0 = time.perf_counter()
-        from unittest.mock import patch
-        vision_override = os.environ.get('MANGA_VISION_DIR', '').strip()
-        lib = Path(vision_override) if vision_override else Path(__file__).resolve().parents[1] / 'vendor_vision'
-        roma_src = str(lib / 'roma/src')
-        if roma_src not in sys.path:
-            sys.path.insert(0, roma_src)
-        from romav2 import RoMaV2
-        resolved_dev = _resolve_device(target_device, allow_cpu_fallback=allow_cpu_fallback)
-        _set_roma_device(resolved_dev)
-        path = _resolve_model_path(root, 'MANGA_ROMA_WEIGHTS', 'roma.pt')
-        verify_file_integrity(path, ROMA_WEIGHT_SIZE, ROMA_WEIGHT_SHA)
-        hub_load = torch.hub.load
-
-        def local_backbone(*args, **kw):
-            return hub_load(str(lib / 'dino'), 'dinov3_vitl16', source='local', pretrained=False)
-
-        with patch.object(torch.hub, 'load', local_backbone), patch.object(
-            torch.hub, 'load_state_dict_from_url', lambda *a, **kw: torch.load(path, map_location='cpu', weights_only=True)
-        ):
-            roma_model = RoMaV2(RoMaV2.Cfg(setting="base")).eval()
-        param = next(roma_model.parameters(), None)
-        actual_dev = param.device.type if param is not None else resolved_dev
-        free_mb, total_mb = _cuda_vram_mb()
-        _log(
-            'info',
-            'roma_loaded',
-            device=actual_dev,
-            elapsed_ms=round((time.perf_counter() - t0) * 1000),
-            vram_free_mb=free_mb,
-            vram_total_mb=total_mb,
-        )
+    """创建独立 RoMaV2 实例；直接从本地 vendor_vision 导入 DINOv3 并离线加载权重。"""
+    t0 = time.perf_counter()
+    vision_override = os.environ.get('MANGA_VISION_DIR', '').strip()
+    lib = Path(vision_override) if vision_override else Path(__file__).resolve().parents[1] / 'vendor_vision'
+    for vendor_dir in (str(lib / 'dino'), str(lib / 'roma/src')):
+        if vendor_dir not in sys.path:
+            sys.path.insert(0, vendor_dir)
+    from romav2 import RoMaV2
+    resolved_dev = _resolve_device(target_device, allow_cpu_fallback=allow_cpu_fallback)
+    _set_roma_device(resolved_dev)
+    path = _resolve_model_path(root, 'MANGA_ROMA_WEIGHTS', 'roma.pt')
+    verify_file_integrity(path, ROMA_WEIGHT_SIZE, ROMA_WEIGHT_SHA)
+    weights = torch.load(path, map_location='cpu', weights_only=True)
+    roma_model = RoMaV2(RoMaV2.Cfg(setting="base"), weights=weights).eval()
+    del weights
+    param = next(roma_model.parameters(), None)
+    actual_dev = param.device.type if param is not None else resolved_dev
+    free_mb, total_mb = _cuda_vram_mb()
+    _log(
+        'info',
+        'roma_loaded',
+        device=actual_dev,
+        elapsed_ms=round((time.perf_counter() - t0) * 1000),
+        vram_free_mb=free_mb,
+        vram_total_mb=total_mb,
+    )
     return roma_model
 
 

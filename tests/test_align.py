@@ -75,7 +75,8 @@ def test_ransac_outliers_inverse_partial_cell(tps):
 def test_reject_flip_degenerate_few_and_nonfinite():
     points = np.array([[0., 0.], [0., 4.], [3., 2.], [4., 4.]])
     args = ((5, 5), (5, 5), 5, {})
-    flip = lambda xy: xy * [-1, 1]
+    def flip(xy):
+        return xy * [-1, 1]
     assert geometry.quality(points, flip(points), flip, *args) == "flipped_or_extreme_scale"
     assert geometry.quality(points, points, lambda p: p*np.nan, *args) == "invalid_projection"
     line = np.ones_like(points)
@@ -329,7 +330,9 @@ def test_warp_exact_noncontiguous_narrow_and_tail_blocks():
     rng = np.random.default_rng(404)
     raw = rng.integers(0, 256, (120, 110, 3), np.uint8)
     matrix = np.array([[1.02, -0.03, 1.25], [0.02, 0.98, -0.75], [2e-4, -1e-4, 1.0]])
-    inv = lambda xy: geometry.project(matrix, xy)
+    def inv(xy):
+        return geometry.project(matrix, xy)
+
     for view in (raw[:, ::-1, :], raw[::2, ::2, :], np.transpose(raw, (1, 0, 2))):
         base = rng.integers(0, 256, view.shape, np.uint8)
         _assert_warp_exact(view, view.shape[:2], inv, base)
@@ -351,7 +354,8 @@ def test_warp_exact_white_checkerboard_thin_strokes_and_tps():
     pattern[29, :] = 0
     pattern[np.arange(min(h, w)), np.arange(min(h, w))] = 0
 
-    shift = lambda xy: xy + np.array([0.5, -0.25])
+    def shift(xy):
+        return xy + np.array([0.5, -0.25])
     _assert_warp_exact(white, (h, w), shift, base)
     _assert_warp_exact(pattern, (h, w), shift, base)
 
@@ -368,7 +372,8 @@ def test_warp_exact_block_rows_and_parallel_workers():
     rgb = rng.integers(0, 256, (*shape, 3), np.uint8)
     base = rng.integers(0, 256, (*shape, 3), np.uint8)
     matrix = np.array([[1.01, -0.02, 2.5], [0.015, 0.99, -1.75], [1e-4, -1.5e-4, 1.0]])
-    inv = lambda xy: geometry.project(matrix, xy)
+    def inv(xy):
+        return geometry.project(matrix, xy)
 
     for fill in (None, base):
         expected = _reference_warp(rgb, shape, inv, fill=fill)

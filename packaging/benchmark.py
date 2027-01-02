@@ -13,12 +13,12 @@ import time
 
 _PROC_START = time.perf_counter()
 
-import argparse
-import ctypes
-from dataclasses import replace
-import json
-from pathlib import Path
-import runpy
+import argparse  # noqa: E402
+import ctypes  # noqa: E402
+from dataclasses import replace  # noqa: E402
+import json  # noqa: E402
+from pathlib import Path  # noqa: E402
+import runpy  # noqa: E402
 
 
 def _peak_rss_bytes() -> int:

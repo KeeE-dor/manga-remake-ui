@@ -391,8 +391,9 @@ def test_runtime_manifest_warning_sys_path_dedup_and_load_roma_lock(
             def __init__(self, setting: str = "base") -> None:
                 self.setting = setting
 
-        def __init__(self, _cfg) -> None:
+        def __init__(self, _cfg, *, weights=None) -> None:
             self._p = torch.zeros(1)
+            self._weights = weights
 
         def eval(self):
             return self

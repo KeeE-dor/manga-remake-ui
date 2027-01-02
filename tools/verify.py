@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -23,7 +24,7 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from manga_remake.inference.manifest import verify_all_models
+from manga_remake.inference.manifest import verify_all_models  # noqa: E402
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
@@ -166,19 +167,53 @@ def _check_fixture_dirs(raw_dir: Path, top_dir: Path) -> dict[str, Any]:
     }
 
 
+def _run_source_audit() -> dict[str, Any]:
+    pkg_dir = PROJECT_ROOT / "packaging"
+    if str(pkg_dir) not in sys.path:
+        sys.path.insert(0, str(pkg_dir))
+    from audit import audit_production_sources
+
+    return audit_production_sources(SRC_DIR)
+
+
+def _run_ruff_check() -> dict[str, Any]:
+    ruff_bin = shutil.which("ruff")
+    if ruff_bin is None:
+        return {"passed": True, "skipped": True, "reason": "ruff_not_installed"}
+    proc = subprocess.run(
+        [ruff_bin, "check", "src/manga_remake", "tests", "packaging", "tools"],
+        cwd=str(PROJECT_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    return {
+        "passed": proc.returncode == 0,
+        "skipped": False,
+        "exit_code": proc.returncode,
+        "output": (proc.stdout + proc.stderr).strip()[:2000],
+    }
+
+
 def run_verify(profile: str, models_dir: Path, raw_dir: Path, top_dir: Path, run_dir: Path) -> tuple[int, dict[str, Any]]:
     iso = _run_import_isolation_check()
+    audit = _run_source_audit()
+    ruff_res = _run_ruff_check()
     pytest_res = _run_pytest_all()
     models_res, models_missing = _check_models(models_dir, verify_hash=(profile == "full"))
     checks: dict[str, Any] = {
         "import_isolation": iso,
+        "source_audit": audit,
+        "ruff": ruff_res,
         "pytest": pytest_res,
         "models": models_res,
     }
     executed = int(pytest_res.get("executed", 0))
 
     exit_code = EXIT_PASS
-    if not iso["passed"] or not pytest_res["passed"]:
+    if not iso["passed"] or not audit["passed"] or not ruff_res["passed"] or not pytest_res["passed"]:
         exit_code = EXIT_FAIL
     elif not models_res["all_ok"]:
         exit_code = EXIT_ENV_MISSING if models_missing else EXIT_FAIL
