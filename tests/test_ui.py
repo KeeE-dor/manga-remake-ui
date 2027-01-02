@@ -408,3 +408,100 @@ def test_path_cache_stale_snapshot_cannot_overwrite_newer_folder(tmp_path: Path)
     cache.remember_folder("raw_dir", str(dir_b))
     assert cache.persist_snapshot(text1, rev=rev1) is False
     assert PathCache(cache_path).get("raw_dir") == str(dir_b)
+
+
+def _click_destructive_box(monkeypatch):
+    def fake_exec(box):
+        for btn in box.buttons():
+            if box.buttonRole(btn) == QMessageBox.ButtonRole.DestructiveRole:
+                btn.click()
+                return 0
+        raise AssertionError("No destructive button found in QMessageBox")
+
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+
+
+def test_leave_discards_multiple_failed_saves_and_closes(window: Window, tmp_path: Path, monkeypatch):
+    from weakref import ref
+    from manga_remake.editor import Document
+    from manga_remake.editor.saves import Save
+
+    p0, p1 = window.pairs.rows[0], window.pairs.rows[1]
+    doc0 = Document(_fake_outcome(p0).layers, p0.raw, p0.top)
+    doc1 = Document(_fake_outcome(p1).layers, p1.raw, p1.top)
+    doc0.paint((10, 20), (30, 20), 4, 255)
+    doc0.finish()
+    doc1.paint((10, 20), (30, 20), 4, 255)
+    doc1.finish()
+    window.canvas.attach(doc0)
+    k0 = (doc0.id, doc0.version, tmp_path / "f0.mrp")
+    k1 = (doc1.id, doc1.version, tmp_path / "f1.mrp")
+    window.saves.failed[k0] = Save(ref(doc0), doc0.freeze(), p0.raw, p0.top, {}, k0[2])
+    window.saves.failed[k1] = Save(ref(doc1), doc1.freeze(), p1.raw, p1.top, {}, k1[2])
+    window.sync_editor_chrome()
+    assert not window.ed_failed_pill.isHidden()
+
+    _click_destructive_box(monkeypatch)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+    try:
+        assert window.leave() is True
+        assert not window.saves.failed
+        assert window.canvas.doc is None
+        assert window.ed_failed_pill.isHidden() is True
+    finally:
+        window.saves.failed.clear()
+
+
+def test_leave_cancels_when_user_declines_discard_all_failed_saves(window: Window, tmp_path: Path, monkeypatch):
+    from weakref import ref
+    from manga_remake.editor import Document
+    from manga_remake.editor.saves import Save
+
+    p0, p1 = window.pairs.rows[0], window.pairs.rows[1]
+    doc0 = Document(_fake_outcome(p0).layers, p0.raw, p0.top)
+    doc1 = Document(_fake_outcome(p1).layers, p1.raw, p1.top)
+    doc0.paint((10, 20), (30, 20), 4, 255)
+    doc0.finish()
+    doc1.paint((10, 20), (30, 20), 4, 255)
+    doc1.finish()
+    k0 = (doc0.id, doc0.version, tmp_path / "f0.mrp")
+    k1 = (doc1.id, doc1.version, tmp_path / "f1.mrp")
+    window.saves.failed[k0] = Save(ref(doc0), doc0.freeze(), p0.raw, p0.top, {}, k0[2])
+    window.saves.failed[k1] = Save(ref(doc1), doc1.freeze(), p1.raw, p1.top, {}, k1[2])
+
+    _click_destructive_box(monkeypatch)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.No)
+    try:
+        assert window.leave() is False
+        assert set(window.saves.failed) == {k0, k1}
+    finally:
+        window.saves.failed.clear()
+
+
+def test_leave_resolves_autosave_permission_error_in_same_close(window: Window, monkeypatch):
+    from manga_remake.editor import Document
+    from manga_remake.ui.window import _ReplaceSave
+
+    pair = window.pairs.rows[0]
+    doc = Document(_fake_outcome(pair).layers, pair.raw, pair.top)
+    doc.paint((10, 20), (30, 20), 4, 255)
+    doc.finish()
+    window.canvas.attach(doc)
+    window.controls.desktop["auto_save"].setChecked(True)
+
+    def fail_write(_self, _token):
+        raise PermissionError("read-only target")
+
+    monkeypatch.setattr(_ReplaceSave, "write", fail_write)
+    calls = []
+    orig_resolve = window.resolve_failed_save
+    monkeypatch.setattr(window, "resolve_failed_save", lambda: (calls.append(1), orig_resolve())[1])
+    _click_destructive_box(monkeypatch)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes)
+    try:
+        assert window.leave() is True
+        assert calls == [1]
+        assert not window.saves.failed
+        assert window.canvas.doc is None
+    finally:
+        window.saves.failed.clear()

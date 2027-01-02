@@ -1208,36 +1208,66 @@ class Editor:
     def save_as(self):
         self._save_as_checked()
 
+    def _detach_dismissed_doc(self, key, item) -> None:
+        doc = item.owner()
+        if doc and self.canvas.doc is doc and doc.version == key[1] and not doc.before:
+            self.canvas.attach(None)
+
+    def _dismiss_all_failed_saves(self) -> bool:
+        count = len(self.saves.failed)
+        prompt = self.trx(f"确定放弃全部 {count} 项未保存的修改？", f"Discard all {count} unsaved revisions?")
+        if QMessageBox.question(self, "MRP", prompt, defaultButton=QMessageBox.StandardButton.No
+                                ) != QMessageBox.StandardButton.Yes:
+            return False
+        for key, item in list(self.saves.failed.items()):
+            del self.saves.failed[key]
+            log("warning", "save_dismissed", version=key[1])
+            self._detach_dismissed_doc(key, item)
+        self.sync_editor_chrome()
+        return True
+
+    def _redirect_failed_save(self, key, item) -> None:
+        initial = self.path_cache.dialog_file_target(
+            self.path_cache.mrp_start_dir(self.paths[2].text().strip()), item.raw.display_name + ".mrp"
+        )
+        choice = self._choose_save_target(initial)
+        if choice is not None:
+            target, previous = choice
+            try:
+                self.saves.redirect(key, target, previous=previous)
+            except OSError as exc:
+                self.say(str(exc))
+        self.sync_editor_chrome()
+
     def resolve_failed_save(self):
+        if not self.saves.failed:
+            return True
+        count = len(self.saves.failed)
         key, item = next(iter(self.saves.failed.items()))
         tr = self.trx
         box = QMessageBox(self)
         box.setWindowTitle("MRP")
-        box.setText(tr("保存失败", "Save failed") + f" · {item.raw.display_name} v{key[1]}")
+        if count == 1:
+            box.setText(tr("保存失败", "Save failed") + f" · {item.raw.display_name} v{key[1]}")
+            label = tr("放弃未保存的版本", "Discard unsaved revision")
+        else:
+            box.setText(tr(f"共有 {count} 项保存失败（当前：{item.raw.display_name} v{key[1]}）",
+                           f"{count} saves failed (current: {item.raw.display_name} v{key[1]})"))
+            label = tr("放弃全部未保存的版本", "Discard all unsaved revisions")
         role = QMessageBox.ButtonRole
         retry = box.addButton(tr("重试", "Retry"), role.ActionRole)
         save = box.addButton(tr("另存为", "Save as"), role.ActionRole)
-        label = tr(
-            "放弃未保存的版本", "Discard unsaved revision")
         dismiss = box.addButton(label, role.DestructiveRole)
         box.setDefaultButton(box.addButton(QMessageBox.StandardButton.Cancel))
         box.exec()
         chosen = box.clickedButton()
         if chosen is retry:
             self.saves.retry()
+            self.sync_editor_chrome()
         elif chosen is save:
-            initial = self.path_cache.dialog_file_target(
-                self.path_cache.mrp_start_dir(self.paths[2].text().strip()), item.raw.display_name + ".mrp"
-            )
-            choice = self._choose_save_target(initial)
-            if choice is not None:
-                target, previous = choice
-                try:
-                    self.saves.redirect(key, target, previous=previous)
-                except OSError as exc:
-                    self.say(str(exc))
+            self._redirect_failed_save(key, item)
         elif chosen is dismiss:
-            return self.dismiss_failed_save(key, item)
+            return self._dismiss_all_failed_saves() if count > 1 else self.dismiss_failed_save(key, item)
         return False
 
     def dismiss_failed_save(self, key, item):
@@ -1247,10 +1277,16 @@ class Editor:
             return False
         del self.saves.failed[key]
         log("warning", "save_dismissed", version=key[1])
-        doc = item.owner()
-        if doc and self.canvas.doc is doc and doc.version == key[1] and not doc.before:
-            self.canvas.attach(None)
+        self._detach_dismissed_doc(key, item)
+        self.sync_editor_chrome()
         return not self.saves.failed
+
+    def _flush_pending_saves(self) -> None:
+        if not self.saves.pending:
+            return
+        wait([future for future, _, _ in self.saves.pending.values()])
+        self.saves.poll(self.say)
+        self.sync_editor_chrome()
 
     def leave(self):
         self.saves.poll(self.say)
@@ -1261,9 +1297,9 @@ class Editor:
             return False
         if not self._confirm_discard_edits():
             return False
-        if self.saves.pending:
-            wait([future for future, _, _ in self.saves.pending.values()])
-            self.saves.poll(self.say)
+        self._flush_pending_saves()
+        if self.saves.failed and not self.resolve_failed_save():
+            return False
         if self.saves.failed or self.saves.pending:
             return False
         if self.tasks.current or self.queue:
