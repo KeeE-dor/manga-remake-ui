@@ -447,5 +447,10 @@ class Tasks:
     def close(self):
         self.cancel()
         self.stale.clear()
-        self.pool.submit(lambda: self.work.close() if self.work else None)
+        work, self.work = self.work, None
+        if work is not None:
+            if isinstance(work, RemoteWorkspace):
+                work.abort()
+            else:
+                self.pool.submit(work.close)
         self.pool.shutdown(wait=False)

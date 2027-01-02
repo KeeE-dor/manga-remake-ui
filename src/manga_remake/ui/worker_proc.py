@@ -19,7 +19,10 @@ import select
 import socket
 import struct
 import sys
+import tempfile
 import threading
+from time import monotonic, perf_counter
+import traceback
 from typing import Any
 
 import numpy as np
@@ -100,16 +103,22 @@ def _pack_arrays(arrays: dict[str, np.ndarray | None]) -> tuple[dict[str, Any], 
     if total == 0:
         return {"shm": None, "specs": {}}, None
     shm = SharedMemory(create=True, size=total)
-    specs: dict[str, tuple[tuple[int, ...], str, int, int]] = {}
-    offset = 0
-    for name, c_arr in contiguous:
-        nbytes = c_arr.nbytes
-        dst = np.frombuffer(shm.buf, dtype=np.uint8, count=nbytes, offset=offset)
-        dst[:] = c_arr.view(np.uint8).reshape(-1)
-        del dst
-        specs[name] = (tuple(c_arr.shape), c_arr.dtype.str, offset, nbytes)
-        offset += nbytes
-    return {"shm": shm.name, "specs": specs}, shm
+    dst = None
+    try:
+        specs: dict[str, tuple[tuple[int, ...], str, int, int]] = {}
+        offset = 0
+        for name, c_arr in contiguous:
+            nbytes = c_arr.nbytes
+            dst = np.frombuffer(shm.buf, dtype=np.uint8, count=nbytes, offset=offset)
+            dst[:] = c_arr.view(np.uint8).reshape(-1)
+            dst = None
+            specs[name] = (tuple(c_arr.shape), c_arr.dtype.str, offset, nbytes)
+            offset += nbytes
+        return {"shm": shm.name, "specs": specs}, shm
+    except BaseException:
+        dst = None
+        _release_owned(shm)
+        raise
 
 
 def _release_owned(shm: SharedMemory) -> None:
@@ -381,21 +390,68 @@ class _WorkerServer:
             self._release_all_shm()
 
 
-def serve_socket(port: int, token: bytes, trusted=(), models=None) -> None:
+def _attach_stderr_log(stderr_log_path: str | Path) -> tuple[Any, Any, Any]:
+    prev_out, prev_err = sys.stdout, sys.stderr
+    fd = os.open(os.fspath(stderr_log_path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.dup2(fd, 2)
+    finally:
+        if fd != 2:
+            os.close(fd)
+    stream = open(2, "w", encoding="utf-8", errors="replace", buffering=1, closefd=False)
+    sys.stderr = sys.stdout = stream
+    return prev_out, prev_err, stream
+
+
+def _read_and_remove_stderr_log(path: Path | None) -> str:
+    if path is None:
+        return ""
+    try:
+        if not path.is_file():
+            return ""
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    tail = "\n".join(text.splitlines()[-12:]).strip()
+    return tail[-1500:] if len(tail) > 1500 else tail
+
+
+def serve_socket(port: int, token: bytes, trusted=(), models=None, stderr_log_path=None) -> None:
     """Entry point executed inside the isolated inference worker process."""
-    sys.stdout = sys.stderr
-    os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    with socket.create_connection(("127.0.0.1", port), timeout=15.0) as sock:
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        _authenticate(sock, token, parent=False)
-        if trusted:
-            # Trust comes exclusively from this launch, never from a preset or a job.
-            from ..pipeline.plugins import enable
-            loaded = enable([folder for folder, _, _ in trusted], models)
-            if tuple((ext.folder, ext.name, ext.version) for ext in loaded) != trusted:
-                raise ValueError("Plugin changed since launch. Review and restart.")
-        _WorkerServer(sock).serve()
+    prev_out, prev_err, log_stream = sys.stdout, sys.stderr, None
+    if stderr_log_path is not None:
+        prev_out, prev_err, log_stream = _attach_stderr_log(stderr_log_path)
+    else:
+        sys.stdout = sys.stderr
+    try:
+        os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        with socket.create_connection(("127.0.0.1", port), timeout=15.0) as sock:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            _authenticate(sock, token, parent=False)
+            if trusted:
+                # Trust comes exclusively from this launch, never from a preset or a job.
+                from ..pipeline.plugins import enable
+                loaded = enable([folder for folder, _, _ in trusted], models)
+                if tuple((ext.folder, ext.name, ext.version) for ext in loaded) != trusted:
+                    raise ValueError("Plugin changed since launch. Review and restart.")
+            _WorkerServer(sock).serve()
+    except BaseException:
+        if log_stream is not None:
+            traceback.print_exc(file=log_stream)
+        raise
+    finally:
+        if log_stream is not None:
+            try:
+                log_stream.flush()
+            finally:
+                sys.stdout, sys.stderr = prev_out, prev_err
+                log_stream.close()
 
 
 def _reconstruct_error(err: dict[str, Any]) -> Exception:
@@ -422,15 +478,19 @@ class _DeviceStub:
 class WorkerProcessClient:
     """Manages one lazy persistent inference worker process with cancel & crash recovery."""
 
-    def __init__(self, models_dir: Path, *, extensions=()) -> None:
+    def __init__(self, models_dir: Path, *, extensions=(), cancel_timeout_sec: float = 5.0) -> None:
         self._trusted = tuple((ext.folder, ext.name, ext.version) for ext in extensions)
         self._models_dir = models_dir
+        self._cancel_timeout_sec = float(cancel_timeout_sec)
         self._proc: multiprocessing.Process | None = None
         self._sock: socket.socket | None = None
+        self._stderr_log: Path | None = None
+        self._request_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._req_seq = 0
         self._last_spawn_ms: float = 0.0
         self.spawn_count = 0
+        self.last_stderr_tail: str = ""
 
     @property
     def pid(self) -> int | None:
@@ -443,8 +503,8 @@ class WorkerProcessClient:
     def ensure_started(self) -> socket.socket:
         if self._proc is not None and self._proc.is_alive() and self._sock is not None:
             return self._sock
-        from time import perf_counter
-
+        if self._proc is not None or self._sock is not None or self._stderr_log is not None:
+            self._cleanup_dead()
         t0 = perf_counter()
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.bind(("127.0.0.1", 0))
@@ -452,10 +512,12 @@ class WorkerProcessClient:
         srv.listen(1)
         srv.settimeout(30.0)
         token = secrets.token_bytes(32)
+        with tempfile.NamedTemporaryFile(prefix="manga-worker-", suffix=".log", delete=False) as tmp:
+            stderr_log = Path(tmp.name)
         ctx = multiprocessing.get_context("spawn")
         proc = ctx.Process(
             target=serve_socket,
-            args=(port, token, self._trusted, self._models_dir),
+            args=(port, token, self._trusted, self._models_dir, str(stderr_log)),
             name="manga-inference-worker",
             daemon=True,
         )
@@ -469,16 +531,17 @@ class WorkerProcessClient:
         except Exception:
             if conn is not None:
                 conn.close()
-            if proc.pid is None:
-                raise
-            if proc.is_alive():
-                proc.kill()
-            proc.join(timeout=3.0)
+            if proc.pid is not None:
+                if proc.is_alive():
+                    proc.kill()
+                proc.join(timeout=3.0)
+            self.last_stderr_tail = _read_and_remove_stderr_log(stderr_log)
             raise
         finally:
             srv.close()
         self._proc = proc
         self._sock = conn
+        self._stderr_log = stderr_log
         self.spawn_count += 1
         self._last_spawn_ms = round((perf_counter() - t0) * 1000.0, 2)
         log("info", "inference_worker_started", pid=proc.pid, spawn_ms=self._last_spawn_ms)
@@ -491,33 +554,57 @@ class WorkerProcessClient:
         with self._write_lock:
             _write_frame(sock, msg)
 
-    def _cleanup_dead(self) -> int | None:
-        proc, sock = self._proc, self._sock
+    def _cleanup_dead(self) -> tuple[int | None, str]:
+        proc, sock, log_path = self._proc, self._sock, self._stderr_log
         self._proc = None
         self._sock = None
+        self._stderr_log = None
+        self._req_seq = 0
         if sock is not None:
             try:
                 sock.close()
             except OSError:
                 pass
-        if proc is None:
-            return None
-        proc.join(timeout=1.0)
-        if proc.is_alive():
-            proc.kill()
-            proc.join(timeout=2.0)
-        return proc.exitcode
+        rc: int | None = None
+        if proc is not None:
+            proc.join(timeout=0.1)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=0.5)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=2.0)
+            rc = proc.exitcode
+        if log_path is not None:
+            self.last_stderr_tail = _read_and_remove_stderr_log(log_path)
+        return rc, self.last_stderr_tail
 
     def _wait_reply(self, sock, req_id, token, progress):
         # Only the pipeline thread writes requests/cancellation. Qt merely sets the token.
+        cancel_deadline: float | None = None
         while True:
             if token is not None:
                 if token.is_cancelled():
                     self._send({"cmd": "cancel", "req_id": req_id})
+                    cancel_deadline = monotonic() + self._cancel_timeout_sec
                     token = None
                 elif not select.select([sock], [], [], 0.025)[0]:
                     continue
-            msg = _read_frame(sock)
+            if cancel_deadline is not None:
+                remaining = cancel_deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("worker cancel timed out")
+                if not select.select([sock], [], [], min(0.025, remaining))[0]:
+                    continue
+                sock.settimeout(max(0.05, remaining))
+            try:
+                msg = _read_frame(sock)
+            finally:
+                if cancel_deadline is not None:
+                    try:
+                        sock.settimeout(None)
+                    except OSError:
+                        pass
             if msg.get("req_id") != req_id:
                 raise ValueError("Unexpected worker reply")
             if msg.get("kind") == "result":
@@ -529,26 +616,77 @@ class WorkerProcessClient:
         stage = PipelineStage.MATCH if payload["cmd"] == "match" else PipelineStage.ALIGN
         if token is not None:
             token.check_cancelled(stage)
-        sock = self.ensure_started()
-        if token is not None:
-            token.check_cancelled(stage)
-        self._req_seq += 1
-        req_id = self._req_seq
+        with self._request_lock:
+            if token is not None:
+                token.check_cancelled(stage)
+            sock = self.ensure_started()
+            if token is not None:
+                token.check_cancelled(stage)
+            self._req_seq += 1
+            req_id = self._req_seq
+            try:
+                self._send({**payload, "req_id": req_id})
+                reply = self._wait_reply(sock, req_id, token, progress)
+            except (TimeoutError, socket.timeout) as exc:
+                rc, tail = self._cleanup_dead()
+                log(
+                    "warning",
+                    "inference_worker_cancel_timeout",
+                    timeout_sec=self._cancel_timeout_sec,
+                    returncode=rc,
+                    stderr_tail=tail,
+                )
+                raise EngineError(
+                    stage,
+                    ErrorCode.CANCELLED,
+                    "任务已取消，已重置超时推理子进程",
+                ) from exc
+            except (EOFError, OSError, ValueError, pickle.UnpicklingError) as exc:
+                rc, tail = self._cleanup_dead()
+                log(
+                    "error",
+                    "inference_worker_crashed",
+                    returncode=rc,
+                    reason=type(exc).__name__,
+                    stderr_tail=tail,
+                )
+                raise EngineError(
+                    stage,
+                    ErrorCode.EXTERNAL_TOOL_FAILED,
+                    f"推理子进程异常退出 (exit={rc})，下次操作将自动重启",
+                ) from exc
+            # Application errors are valid replies. Keep the worker and its model cache.
+            if not reply["ok"]:
+                raise _reconstruct_error(reply["error"])
+            return reply["data"]
+
+    def request_if_idle(self, payload: dict[str, Any]) -> Any | None:
+        if not self._request_lock.acquire(blocking=False):
+            return None
         try:
-            self._send({**payload, "req_id": req_id})
-            reply = self._wait_reply(sock, req_id, token, progress)
-        except (EOFError, OSError, ValueError, pickle.UnpicklingError) as exc:
-            rc = self._cleanup_dead()
-            log("error", "inference_worker_crashed", returncode=rc, reason=type(exc).__name__)
-            raise EngineError(
-                stage,
-                ErrorCode.EXTERNAL_TOOL_FAILED,
-                f"推理子进程异常退出 (exit={rc})，下次操作将自动重启",
-            ) from exc
-        # Application errors are valid replies. Keep the worker and its model cache.
-        if not reply["ok"]:
-            raise _reconstruct_error(reply["error"])
-        return reply["data"]
+            if not self.alive:
+                return None
+            sock = self._sock
+            if sock is None:
+                return None
+            self._req_seq += 1
+            req_id = self._req_seq
+            try:
+                self._send({**payload, "req_id": req_id})
+                reply = self._wait_reply(sock, req_id, None, None)
+            except (TimeoutError, socket.timeout, EOFError, OSError, ValueError, pickle.UnpicklingError) as exc:
+                rc, tail = self._cleanup_dead()
+                log(
+                    "error",
+                    "inference_worker_crashed",
+                    returncode=rc,
+                    reason=type(exc).__name__,
+                    stderr_tail=tail,
+                )
+                return None
+            return reply["data"] if reply.get("ok") else None
+        finally:
+            self._request_lock.release()
 
     def release_shm(self, name: str | None) -> None:
         if not name or not self.alive:
@@ -558,11 +696,41 @@ class WorkerProcessClient:
         except OSError:
             pass
 
+    def abort(self) -> None:
+        log_path, self._stderr_log = self._stderr_log, None
+        self._req_seq = 0
+        proc, self._proc = self._proc, None
+        if proc is None:
+            _read_and_remove_stderr_log(log_path)
+            return
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        try:
+            if proc.is_alive():
+                proc.kill()
+            proc.join(timeout=2.0)
+        finally:
+            if log_path is not None:
+                self.last_stderr_tail = _read_and_remove_stderr_log(log_path)
+            log("info", "inference_worker_aborted", pid=proc.pid)
+
     def close(self) -> None:
-        proc, sock = self._proc, self._sock
+        proc, sock, log_path = self._proc, self._sock, self._stderr_log
         self._proc = None
         self._sock = None
+        self._stderr_log = None
+        self._req_seq = 0
         if proc is None:
+            if log_path is not None:
+                _read_and_remove_stderr_log(log_path)
             return
         try:
             if proc.is_alive() and sock is not None:
@@ -585,6 +753,8 @@ class WorkerProcessClient:
                     sock.close()
                 except OSError:
                     pass
+            if log_path is not None:
+                _read_and_remove_stderr_log(log_path)
             log("info", "inference_worker_closed", pid=proc.pid)
 
 
@@ -628,12 +798,8 @@ class RemoteWorkspace:
         return self._fallback_work().sessions()
 
     def vram_stats(self) -> dict[str, Any]:
-        if not self._client.alive:
-            return {}
-        try:
-            return self._client.request({"cmd": "vram"})
-        except Exception:
-            return {}
+        data = self._client.request_if_idle({"cmd": "vram"})
+        return data if isinstance(data, dict) else {}
 
     def match(self, raw, top, strategy, *, manual=None, token=None, outputs=(),
               excluded_raw=(), preview=None, feature_folder=None, with_matrix=False):
@@ -724,6 +890,13 @@ class RemoteWorkspace:
         finally:
             if shm is not None:
                 _release_owned(shm)
+
+    def abort(self) -> None:
+        if self._inproc_fallback is not None:
+            self._inproc_fallback.close()
+            self._inproc_fallback = None
+        self._client.abort()
+        self.match_cache = BoundedMemoryCache(max_entries=4096)
 
     def close(self) -> None:
         if self._inproc_fallback is not None:

@@ -5,7 +5,9 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from multiprocessing import AuthenticationError
+from multiprocessing.shared_memory import SharedMemory
 import socket
+import sys
 import threading
 from time import monotonic, sleep
 
@@ -23,8 +25,11 @@ from manga_remake.ui.worker_proc import (
     RemoteWorkspace,
     WorkerProcessClient,
     _WorkerServer,
+    _attach_stderr_log,
     _authenticate,
+    _pack_arrays,
     _pack_layers,
+    _read_frame,
     _release_owned,
     _unpack_layers,
 )
@@ -288,3 +293,222 @@ def test_remote_workspace_use_cache_flag_and_restore(tmp_path, monkeypatch):
         ]
     finally:
         work.close()
+
+
+def _wedged_worker_entry(port, token, trusted=(), models=None, stderr_log_path=None):
+    if stderr_log_path is not None:
+        _attach_stderr_log(stderr_log_path)
+    with socket.create_connection(("127.0.0.1", port), timeout=15.0) as sock:
+        _authenticate(sock, token, parent=False)
+        _read_frame(sock)
+        # Deliberately ignore incoming cancel frames and sleep past cancel_timeout_sec.
+        sleep(10.0)
+
+
+def _crashing_stderr_worker_entry(port, token, trusted=(), models=None, stderr_log_path=None):
+    _, _, stream = _attach_stderr_log(stderr_log_path) if stderr_log_path else (None, None, None)
+    with socket.create_connection(("127.0.0.1", port), timeout=15.0) as sock:
+        _authenticate(sock, token, parent=False)
+        _read_frame(sock)
+        sys.stderr.write("py-stderr-crash-line\n")
+        sys.stderr.flush()
+        os.write(2, b"native-fd2-crash-line\n")
+        if stream is not None:
+            stream.flush()
+        os._exit(7)
+
+
+def test_pack_arrays_releases_shm_on_midpack_error(monkeypatch):
+    import manga_remake.ui.worker_proc as wp
+
+    created = []
+    orig_shm = wp.SharedMemory
+    orig_frombuffer = wp.np.frombuffer
+
+    class TrackedSharedMemory(orig_shm):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.unlinked = False
+            self.closed = False
+            created.append(self)
+
+        def unlink(self):
+            self.unlinked = True
+            super().unlink()
+
+        def close(self):
+            self.closed = True
+            super().close()
+
+    calls = 0
+
+    def fail_on_second(buf, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("mid-pack copy failure")
+        return orig_frombuffer(buf, *args, **kwargs)
+
+    monkeypatch.setattr(wp, "SharedMemory", TrackedSharedMemory)
+    monkeypatch.setattr(wp.np, "frombuffer", fail_on_second)
+
+    with pytest.raises(RuntimeError, match="mid-pack copy failure"):
+        _pack_arrays({
+            "first": np.zeros((4, 4), dtype=np.uint8),
+            "second": np.ones((4, 4), dtype=np.uint8),
+        })
+
+    assert len(created) == 1
+    assert created[0].unlinked and created[0].closed
+    with pytest.raises(FileNotFoundError):
+        SharedMemory(name=created[0].name, create=False)
+
+
+def test_vram_stats_and_request_if_idle_nonblocking_when_busy(tmp_path, monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    work = RemoteWorkspace(ConfigV2(), tmp_path)
+    client = work._client
+    a, b = socket.socketpair()
+    server = _WorkerServer(b)
+
+    class _FakeAliveProc:
+        pid = 99999
+
+        def is_alive(self):
+            return True
+
+    client._proc = _FakeAliveProc()
+    client._sock = a
+    monkeypatch.setattr(client, "ensure_started", lambda: a)
+
+    def slow_dispatch(req, req_id, token):
+        if req["cmd"] == "render":
+            entered.set()
+            assert release.wait(timeout=5.0)
+            return {"ok": True}
+        if req["cmd"] == "vram":
+            return {"pid": 99999, "cuda_used_mb": 12.5}
+        return {"pid": 99999}
+
+    monkeypatch.setattr(server, "_dispatch", slow_dispatch)
+
+    with a, b, ThreadPoolExecutor(2) as pool:
+        serving = pool.submit(server.serve)
+        try:
+            idle_vram = work.vram_stats()
+            assert idle_vram == {"pid": 99999, "cuda_used_mb": 12.5}
+
+            inflight = pool.submit(client.request, {"cmd": "render"})
+            assert entered.wait(timeout=3.0)
+
+            t0 = monotonic()
+            assert client.request_if_idle({"cmd": "vram"}) is None
+            assert work.vram_stats() == {}
+            assert monotonic() - t0 < 0.2
+
+            release.set()
+            assert inflight.result(timeout=5.0) == {"ok": True}
+            assert work.vram_stats() == {"pid": 99999, "cuda_used_mb": 12.5}
+        finally:
+            client._send({"cmd": "shutdown"})
+            client._proc = None
+            client._sock = None
+            serving.result(timeout=5.0)
+
+
+def test_cancel_timeout_kills_wedged_worker_and_respawns(tmp_path, monkeypatch):
+    import manga_remake.ui.worker_proc as wp
+
+    real_serve = wp.serve_socket
+    monkeypatch.setattr(wp, "serve_socket", _wedged_worker_entry)
+
+    client = WorkerProcessClient(tmp_path, cancel_timeout_sec=0.25)
+    try:
+        client.ensure_started()
+        old_pid = client.pid
+        assert old_pid is not None
+        token = CancelToken()
+        timer = threading.Timer(0.05, token.cancel)
+        timer.start()
+        try:
+            t0 = monotonic()
+            with pytest.raises(EngineError) as exc_info:
+                client.request({"cmd": "ping"}, token=token)
+            elapsed = monotonic() - t0
+        finally:
+            timer.cancel()
+
+        assert exc_info.value.code == ErrorCode.CANCELLED
+        assert elapsed < 3.0
+        assert not client.alive
+        assert client._req_seq == 0
+
+        # Restore real worker entrypoint and verify clean respawn on next ping.
+        monkeypatch.setattr(wp, "serve_socket", real_serve)
+        res = client.request({"cmd": "ping"})
+        assert res["pid"] not in (os.getpid(), old_pid)
+        assert client.alive and client.spawn_count == 2
+        assert client._req_seq == 1
+    finally:
+        client.close()
+
+
+def test_worker_crash_captures_stderr_and_cleans_temp_log(tmp_path, monkeypatch):
+    import manga_remake.ui.worker_proc as wp
+
+    real_serve = wp.serve_socket
+    monkeypatch.setattr(wp, "serve_socket", _crashing_stderr_worker_entry)
+
+    client = WorkerProcessClient(tmp_path)
+    try:
+        client.ensure_started()
+        crashed_log = client._stderr_log
+        assert crashed_log is not None and crashed_log.exists()
+        with pytest.raises(EngineError) as exc_info:
+            client.request({"cmd": "ping"})
+        assert exc_info.value.code == ErrorCode.EXTERNAL_TOOL_FAILED
+        assert "py-stderr-crash-line" in client.last_stderr_tail
+        assert "native-fd2-crash-line" in client.last_stderr_tail
+        assert client._stderr_log is None
+        assert not crashed_log.exists()
+
+        # Verify normal worker close also unlinks its per-spawn temp log file.
+        monkeypatch.setattr(wp, "serve_socket", real_serve)
+        assert client.request({"cmd": "ping"})["pid"] != os.getpid()
+        log_path = client._stderr_log
+        assert log_path is not None and log_path.exists()
+        client.close()
+        assert not log_path.exists()
+        assert client._stderr_log is None
+    finally:
+        client.close()
+
+
+def test_tasks_close_returns_promptly_when_worker_midflight(tmp_path, monkeypatch):
+    import manga_remake.ui.worker_proc as wp
+
+    monkeypatch.setattr(wp, "serve_socket", _wedged_worker_entry)
+    tasks = Tasks(tmp_path, worker_mode="process")
+    started = threading.Event()
+
+    def run(work, token, notify):
+        work._client.ensure_started()
+        orig_send = work._client._send
+
+        def mark_sent(msg):
+            orig_send(msg)
+            started.set()
+
+        work._client._send = mark_sent
+        return work._client.request({"cmd": "ping"}, token=token)
+
+    assert tasks.submit("preview", ConfigV2(), run, None)
+    assert started.wait(timeout=5.0)
+
+    t0 = monotonic()
+    tasks.close()
+    elapsed = monotonic() - t0
+
+    assert elapsed < 2.5
+    assert tasks.work is None
