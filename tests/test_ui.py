@@ -94,6 +94,8 @@ def test_reset_settings_restores_defaults_and_cancel_guard(window: Window, monke
     assert cfg.output.jpeg_quality == ConfigV2().output.jpeg_quality
     assert ui["undo"] == "Ctrl+Z" and ui["theme"] == "dark" and ui["color"] == "coral"
     assert [p.text() for p in window.paths] == paths
+    assert cfg.align == ConfigV2().align
+    assert window._settings_timer.isActive()
     assert window.controls.stack.currentIndex() == 2
     window._settings_timer.stop()
 

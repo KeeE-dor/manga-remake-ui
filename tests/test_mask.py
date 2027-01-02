@@ -243,11 +243,25 @@ def test_blend_soft_alpha_rounding_bounds_and_manual_mask():
         )
 
 
+@pytest.mark.parametrize("pixels", [-64, -3, 0, 3, 64])
+def test_mask_pixel_preset_and_cache_roundtrip(pixels):
+    from manga_remake.domain.config import load_config_dict
+    from manga_remake.pipeline.cache import align_params_fingerprint, mask_params_fingerprint
+    from manga_remake.pipeline.plan import apply_preset, export_preset
+    from manga_remake.storage.files import config_dict
+
+    cfg = ConfigV2()
+    changed = replace(cfg, mask=replace(cfg.mask, mask_expand_px=pixels))
+    assert load_config_dict(config_dict(changed)).mask.mask_expand_px == pixels
+    restored = apply_preset(cfg, export_preset(changed, include_params=True))
+    assert restored.mask == changed.mask
+    assert align_params_fingerprint(restored) == align_params_fingerprint(cfg)
+    assert (mask_params_fingerprint(restored) == mask_params_fingerprint(cfg)) == (pixels == 0)
+
+
 def test_mask_expand_px_morphology_and_config():
     from manga_remake.domain.config import load_config_dict
     from manga_remake.layout.apex_mask import compose_apex_result
-    from manga_remake.pipeline.cache import align_params_fingerprint, mask_params_fingerprint
-    from manga_remake.storage.files import config_dict
 
     mask = np.zeros((31, 31), np.uint8)
     mask[10:21, 10:21] = 255
@@ -256,14 +270,12 @@ def test_mask_expand_px_morphology_and_config():
     grow = adjust_mask_pixels(mask, 3, valid)
     shrink = adjust_mask_pixels(mask, -3, valid)
     assert np.count_nonzero(grow) > np.count_nonzero(mask) > np.count_nonzero(shrink)
+    assert grow[7, 15] == 255 and grow[6, 15] == 0
+    assert shrink[13, 15] == 255 and shrink[12, 15] == 0
+    assert not adjust_mask_pixels(mask, -16, valid).any()
     valid[:, :10] = False
     assert not adjust_mask_pixels(mask, 3, valid)[:, :10].any()
 
-    cfg = ConfigV2()
-    changed = replace(cfg, mask=replace(cfg.mask, mask_expand_px=-3))
-    assert load_config_dict(config_dict(changed)).mask.mask_expand_px == -3
-    assert align_params_fingerprint(changed) == align_params_fingerprint(cfg)
-    assert mask_params_fingerprint(changed) != mask_params_fingerprint(cfg)
     for bad in (True, 1.5, "3", -65, 65):
         with pytest.raises(EngineError):
             load_config_dict({"version": 2, "mask": {"mask_expand_px": bad}})
