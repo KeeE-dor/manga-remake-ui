@@ -1,4 +1,5 @@
 """Portable settings, verified atomic writes and legacy MRP1 projects."""
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from hashlib import file_digest, sha256
@@ -7,13 +8,14 @@ import json
 import os
 from pathlib import Path
 from struct import pack
+import threading
 from uuid import uuid4
 
 import numpy as np
 from PIL import Image
 
-from ..domain.config import load_config_dict
-from ..domain.config import RETIRED_SETTINGS
+from ..domain.config import RETIRED_SETTINGS, load_config_dict
+from ..domain.errors import EngineError, ErrorCode
 from ..domain.types import CropRegion, PageLayers, PageRef
 from ..engines.blend import blend_soft_alpha
 from ..engines.match import load_rgb
@@ -21,6 +23,20 @@ from ..inference.device import emit_inference_log as log
 
 LIMIT = 256 * 1024 * 1024
 REGION = {CropRegion.FULL: "full"}
+_ENCODE_POOL_LOCK = threading.Lock()
+_ENCODE_POOL: ThreadPoolExecutor | None = None
+
+
+def encode_pool() -> ThreadPoolExecutor:
+    global _ENCODE_POOL
+    if _ENCODE_POOL is not None:
+        return _ENCODE_POOL
+    with _ENCODE_POOL_LOCK:
+        if _ENCODE_POOL is None:
+            pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="png-encode")
+            atexit.register(pool.shutdown, wait=False)
+            _ENCODE_POOL = pool
+        return _ENCODE_POOL
 
 
 def digest(path):
@@ -127,7 +143,7 @@ def opaque_mask(layers):
     return layers.mask if layers.mask is not None else np.full(layers.base.shape[:2], 255, np.uint8)
 
 
-def project_bytes(layers, raw, top=None, saved=None, metadata=None):
+def project_bytes(layers, raw, top=None, saved=None, metadata=None, *, preencoded=None):
     if not raw.path.is_file():
         raise FileNotFoundError(raw.path.name)
     if digest(raw.path) != raw.content_fingerprint:
@@ -144,19 +160,21 @@ def project_bytes(layers, raw, top=None, saved=None, metadata=None):
     if any(set("\r\n") & set(str(v)) or set("\r\n=") & set(k) for k, v in meta.items()):
         raise ValueError("Invalid MRP metadata")
     header = "".join(f"{k}={v}\n" for k, v in meta.items()).encode()
-    tasks = [("mask", opaque_mask(layers)), ("top", layers.top)]
+    wanted = [("mask", opaque_mask(layers)), ("top", layers.top)]
     if layers.review_text is not None:
-        tasks.append(("review", layers.review_text))
+        wanted.append(("review", layers.review_text))
+    cached = preencoded or {}
+    encoded = {name: cached[name] for name, _ in wanted if name in cached}
+    tasks = [(name, arr) for name, arr in wanted if name not in encoded]
     if len(tasks) > 1:
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            encoded = dict(
-                zip(
-                    (name for name, _ in tasks),
-                    pool.map(lambda item: image_bytes(item[1], compress_level=1), tasks),
-                )
+        encoded.update(
+            zip(
+                (name for name, _ in tasks),
+                encode_pool().map(lambda item: image_bytes(item[1], compress_level=1), tasks),
             )
-    else:
-        encoded = {tasks[0][0]: image_bytes(tasks[0][1], compress_level=1)}
+        )
+    elif len(tasks) == 1:
+        encoded[tasks[0][0]] = image_bytes(tasks[0][1], compress_level=1)
     chunks = (header, encoded["mask"], encoded.get("review", b""), encoded["top"])
     if max(map(len, chunks)) > LIMIT:
         raise ValueError("MRP chunk exceeds 256 MiB")
@@ -224,18 +242,25 @@ def open_project(path, *, expected_digest=None, expected_raw=None):
         raw = path.parent / raw
     if not raw.is_file():
         raise FileNotFoundError(f"缺少工程原图 {raw.name}")
-    # load_rgb validates the exact bytes it decodes. Keep legacy standalone checks.
-    fingerprint = digest(raw) if expected_raw is None else expected_raw.content_fingerprint
-    if "raw_sha256" not in meta:
+    has_sha = "raw_sha256" in meta
+    if expected_raw is not None:
+        fingerprint = expected_raw.content_fingerprint
+    elif has_sha:
+        fingerprint = meta["raw_sha256"]
+    else:
         log("warning", "project_original_unverified", reason="legacy_no_fingerprint")
-    elif meta["raw_sha256"] != fingerprint:
-        log("error", "project_original_changed", reason="fingerprint_mismatch")
-        raise ValueError("工程原图内容已改变 / Project original changed")
+        fingerprint = digest(raw)
     page = PageRef("raw", raw.name, raw.stem, fingerprint, path=raw)
     size = (int(meta.get("width", 0)), int(meta.get("height", 0)))
 
     def read_base():
-        base = load_rgb(page)
+        try:
+            base = load_rgb(page)
+        except EngineError as exc:
+            if exc.code == ErrorCode.INPUT_CHANGED and expected_raw is None and has_sha:
+                log("error", "project_original_changed", reason="fingerprint_mismatch")
+                raise ValueError("工程原图内容已改变 / Project original changed") from exc
+            raise
         if size != base.shape[1::-1]:
             raise ValueError("Original dimensions changed")
         return base

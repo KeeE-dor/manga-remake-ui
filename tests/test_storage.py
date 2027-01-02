@@ -324,3 +324,211 @@ def test_invalid_receipt_header_cannot_authorize_reuse(setup, invalid):
     receipt.write_bytes(files.json_bytes({**files.read_json(receipt), **invalid}))
     check, = batch.preflight(work, pairs, root)
     assert check.status == "conflict"
+
+
+@pytest.mark.parametrize("bad_level", [-1, 10, True])
+def test_config_rejects_invalid_png_compress_level(bad_level):
+    from manga_remake.domain.config import ConfigV2, OutputConfig, load_config_dict
+
+    with pytest.raises(EngineError):
+        ConfigV2(output=OutputConfig(png_compress_level=bad_level))
+    with pytest.raises(EngineError):
+        load_config_dict({"version": 2, "output": {"png_compress_level": bad_level}})
+
+
+def test_signature_scopes_models_to_active_render_config(tmp_path):
+    from manga_remake.domain.config import AlgorithmId, ConfigV2
+
+    for name in (
+        "apexD1.safetensors",
+        "roma.pt",
+        "xfeat_backbone.onnx",
+        "xfeat_backbone.onnx.data",
+        "dinov2_vits14.onnx",
+        "matcher_resnet50.onnx",
+    ):
+        (tmp_path / name).write_bytes(b"v1-" + name.encode())
+
+    work = SimpleNamespace(models=tmp_path, runner=SimpleNamespace(config=ConfigV2()))
+    base_sig = batch._signature(work, "render")
+    # Matcher models are never part of the render signature.
+    (tmp_path / "dinov2_vits14.onnx").write_bytes(b"changed")
+    (tmp_path / "matcher_resnet50.onnx").write_bytes(b"changed")
+    assert batch._signature(work, "render") == base_sig
+    assert batch._render_model_names(work.runner.config) == ("apexD1.safetensors", "roma.pt")
+
+    # MASK_FULL_TOP with DIRECT_RESIZE hashes zero models.
+    full_top_cfg = replace(
+        ConfigV2(),
+        mask=replace(ConfigV2().mask, model_id=AlgorithmId.MASK_FULL_TOP),
+    )
+    assert batch._render_model_names(full_top_cfg) == ()
+    work.runner.config = full_top_cfg
+    full_sig = batch._signature(work, "render")
+    (tmp_path / "apexD1.safetensors").write_bytes(b"changed-apex")
+    assert batch._signature(work, "render") == full_sig
+
+    # ALIGN_XFEAT_HOMOGRAPHY includes xfeat + companion.
+    xfeat_cfg = replace(
+        ConfigV2(),
+        align=replace(ConfigV2().align, algorithm_id=AlgorithmId.ALIGN_XFEAT_HOMOGRAPHY),
+    )
+    assert batch._render_model_names(xfeat_cfg) == (
+        "apexD1.safetensors",
+        "roma.pt",
+        "xfeat_backbone.onnx",
+        "xfeat_backbone.onnx.data",
+    )
+
+
+def test_export_edge_cases_and_preencoded_mrp_reuse(setup, monkeypatch):
+    import json
+    from manga_remake import export
+    from manga_remake.domain.config import AlgorithmId, OutputConfig
+
+    work, pairs, root = setup
+    layers = work.render.return_value.layers
+
+    # PSD > 30000 limit
+    oversized = np.zeros((30001, 1, 3), np.uint8)
+    with pytest.raises(ValueError, match="PSD dimensions exceed"):
+        export.psd(PageLayers(oversized, oversized, None, None, oversized))
+
+    # Unsupported format
+    with pytest.raises(ValueError, match="Unsupported output"):
+        export.encode(layers.base, "bmp", OutputConfig())
+
+    # layered with mask=None
+    no_mask_layers = PageLayers(layers.base, layers.top, None, None, layers.flattened)
+    parts = dict(export.layered(no_mask_layers, OutputConfig(exporter_id=AlgorithmId.EXPORT_LAYERED_DIR)))
+    assert list(parts) == ["base.png", "top.png", "preview.png", "manifest.json"]
+    assert json.loads(parts["manifest.json"])["files"] == ["base.png", "top.png", "preview.png"]
+
+    # layered(compress=1) + project_bytes preencoded reuse yields identical decoded MRP layers
+    work.runner.config = replace(
+        configured(work.runner.config, "apex", "layers"),
+        output=replace(configured(work.runner.config, "apex", "layers").output, png_compress_level=1),
+    )
+    job, = batch.preflight(work, pairs, root)
+    encode_calls = []
+    real_image_bytes = files.image_bytes
+
+    def spy_image_bytes(array, fmt="PNG", **kwargs):
+        encode_calls.append(kwargs.get("compress_level"))
+        return real_image_bytes(array, fmt, **kwargs)
+
+    monkeypatch.setattr(files, "image_bytes", spy_image_bytes)
+    monkeypatch.setattr(export, "image_bytes", spy_image_bytes)
+    artifacts = dict(batch._artifacts(job, layers, work.runner.config, "render"))
+    # 4 PNGs from layered (base, top, preview, mask) + 0 redundant encodes in project_bytes
+    assert len(encode_calls) == 4
+    mrp_path = root / "reused.mrp"
+    files.atomic(mrp_path, artifacts["project"])
+    _, decoded = files.open_project(mrp_path)
+    np.testing.assert_array_equal(decoded.base, layers.base)
+    np.testing.assert_array_equal(decoded.top, layers.top)
+    np.testing.assert_array_equal(decoded.mask, layers.mask)
+    np.testing.assert_array_equal(decoded.flattened, layers.flattened)
+
+    # compress_level != 1 must NOT reuse preencoded bytes in project_bytes
+    encode_calls.clear()
+    work.runner.config = replace(
+        work.runner.config,
+        output=replace(work.runner.config.output, png_compress_level=6),
+    )
+    dict(batch._artifacts(job, layers, work.runner.config, "render"))
+    assert encode_calls.count(6) == 4 and encode_calls.count(1) == 2
+
+
+def test_open_project_single_read_mismatch(setup, monkeypatch):
+    work, pairs, root = setup
+    page = pairs[0].raw
+    mrp_path = root / "single_read.mrp"
+    files.atomic(mrp_path, files.project_bytes(work.render.return_value.layers, page))
+    Image.new("RGB", (21, 15), "white").save(page.path)
+    monkeypatch.setattr(files, "digest", lambda *_a: pytest.fail("redundant digest() read"))
+    with pytest.raises(ValueError, match="工程原图内容已改变"):
+        files.open_project(mrp_path)
+
+
+def test_flow_lookahead_skips_reused_excluded_and_custom_renderer(tmp_path, monkeypatch):
+    from manga_remake.application import flow as flow_mod
+    from manga_remake.domain.config import ConfigV2
+    from manga_remake.domain.types import PageBusinessStatus, PageOutcome, VersionGuard
+    from manga_remake.pipeline import CancelToken
+
+    raw, top = tmp_path / "raw", tmp_path / "top"
+    raw.mkdir()
+    top.mkdir()
+    for name in ("01.png", "02.png", "03.png", "04.png"):
+        Image.new("RGB", (12, 12), (20, 30, 40)).save(raw / name)
+        Image.new("RGB", (12, 12), (120, 130, 140)).save(top / name)
+
+    work = Workspace(ConfigV2(), tmp_path)
+    pairs, _ = work.match(raw, top, "name")
+    base = np.full((12, 12, 3), 20, np.uint8)
+    mask = np.full((12, 12), 255, np.uint8)
+    layers = PageLayers(base, base, mask, None, base)
+    work.render_inputs = lambda pair, token, inputs: PageOutcome(
+        pair.raw.page_id, PageBusinessStatus.COMPLETED, VersionGuard("r", 1, 0), layers=layers
+    )
+
+    jobs = batch.preflight(work, pairs, tmp_path / "out")
+    # 01: excluded, 02: reused, 03: custom renderer, 04: normal ready
+    jobs[0].status = "excluded"
+    batch.commit(jobs[1], batch._artifacts(jobs[1], layers, work.runner.config, "render"), CancelToken())
+    jobs[1] = batch.preflight(work, pairs, tmp_path / "out")[1]
+    assert jobs[1].status == "reused"
+    jobs[2].renderer = lambda pair, token: PageOutcome(
+        pair.raw.page_id, PageBusinessStatus.COMPLETED, VersionGuard("r", 1, 0), layers=layers
+    )
+
+    decoded_names = []
+    real_decode = flow_mod.decode
+
+    def spy_decode(pair):
+        decoded_names.append(pair.raw.display_name)
+        return real_decode(pair)
+
+    monkeypatch.setattr(flow_mod, "decode", spy_decode)
+    res = flow_mod.Flow().run(work, jobs, "fail", CancelToken(), lambda *_a: None)
+    assert res["ok"]
+    assert decoded_names == ["04"]
+
+
+def test_cli_render_routes_non_dry_render_through_flow(tmp_path, monkeypatch):
+    import manga_remake.__main__ as cli_main
+    from manga_remake.application.flow import Flow
+
+    raw, top = tmp_path / "raw", tmp_path / "top"
+    raw.mkdir()
+    top.mkdir()
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(raw / "01.png")
+    Image.new("RGB", (8, 8), (40, 50, 60)).save(top / "01.png")
+    work = Workspace(files.settings(tmp_path / "s.json")[0], tmp_path)
+    pairs, _ = work.match(raw, top, "name")
+    plan = tmp_path / "plan.json"
+    save_state(plan, match_state(pairs, raw, top))
+
+    calls = []
+    monkeypatch.setattr(
+        Flow,
+        "run",
+        lambda self, w, j, policy, token, notify: calls.append(("flow", policy)) or {"ok": True, "counts": {}},
+    )
+    monkeypatch.setattr(
+        cli_main,
+        "execute",
+        lambda w, j, action, dry, policy: calls.append(("execute", action, dry)) or {"ok": True, "counts": {}},
+    )
+
+    base_cmd = ["render", "--plan", str(plan), "--out", str(tmp_path / "out"),
+                "--settings", str(tmp_path / "s.json"), "--models", str(tmp_path)]
+    assert cli_main.run(cli_main.parser().parse_args(base_cmd))["ok"]
+    assert cli_main.run(cli_main.parser().parse_args([*base_cmd, "--dry-run"]))["ok"]
+    assert cli_main.run(cli_main.parser().parse_args([*base_cmd, "--action", "copy"]))["ok"]
+    assert calls == [
+        ("flow", "fail"),
+        ("execute", "render", True),
+        ("execute", "copy", False),
+    ]

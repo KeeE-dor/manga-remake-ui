@@ -6,7 +6,7 @@ from time import monotonic
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 from PyQt6.QtCore import QEvent
 from PyQt6.QtGui import QImage
 from PyQt6.QtTest import QTest
@@ -32,7 +32,21 @@ from manga_remake.pipeline import BoundedMemoryCache, CancelToken, PipelineGraph
 from manga_remake.storage.files import digest, open_project
 from manga_remake.ui.cache import Thumbnails
 from manga_remake.ui.window import Window
-from tools.reference.cli_checks import fixture
+
+
+def _fixture(run):
+    raw, top = run / "base", run / "translation"
+    image = Image.new("RGB", (384, 512), "white")
+    pen = ImageDraw.Draw(image)
+    for y in range(30, 480, 35):
+        pen.rectangle((y // 5, y, 365, y + 17), outline="black", width=2)
+    pen.ellipse((60, 50, 260, 230), fill="white", outline="black", width=3)
+    for directory, message in ((raw, "123"), (top, "ABC")):
+        directory.mkdir()
+        pen.rectangle((100, 100, 200, 160), fill="white")
+        pen.text((120, 120), message, fill="black", font_size=24)
+        image.save(directory / "001.png")
+    return raw, top
 
 
 @pytest.fixture(scope="session")
@@ -141,7 +155,7 @@ def test_failed_save_recovery(doc,tmp_path):
 
 
 def test_queue_pause_cancel_resume(tmp_path):
-    raw,top = fixture(tmp_path)
+    raw,top = _fixture(tmp_path)
     work = Workspace(ConfigV2(),tmp_path)
     pairs,_ = work.match(raw,top,"name")
     flow = Flow()
@@ -158,7 +172,7 @@ def test_queue_pause_cancel_resume(tmp_path):
 
 
 def test_edited_receipt_and_manual(tmp_path):
-    raw,top = fixture(tmp_path)
+    raw,top = _fixture(tmp_path)
     cfg = ConfigV2()
     work = Workspace(cfg,tmp_path)
     pairs,_ = work.match(raw,top,"name")
@@ -180,7 +194,7 @@ def test_edited_receipt_and_manual(tmp_path):
 
 
 def test_race_slow_preview_a_superseded_by_b_preserves_b_edits(tmp_path, qt_app, monkeypatch):
-    raw, top = fixture(tmp_path)
+    raw, top = _fixture(tmp_path)
     for folder in (raw, top):
         Image.new("RGB", (64, 64), (20, 40, 60)).save(folder / "002.png")
     win = Window(tmp_path / "config" / "settings.json", tmp_path)
@@ -230,7 +244,7 @@ def test_race_slow_preview_a_superseded_by_b_preserves_b_edits(tmp_path, qt_app,
 
 
 def test_race_save_failure_does_not_block_batch_queue(doc, tmp_path):
-    raw, top = fixture(tmp_path)
+    raw, top = _fixture(tmp_path)
     work = Workspace(ConfigV2(), tmp_path)
     pairs, _ = work.match(raw, top, "name")
     base_b = np.asarray(Image.open(pairs[0].raw.path))
@@ -256,7 +270,7 @@ def test_race_save_failure_does_not_block_batch_queue(doc, tmp_path):
 
 
 def test_race_stale_preview_failure_during_active_batch(tmp_path, qt_app):
-    raw, top = fixture(tmp_path)
+    raw, top = _fixture(tmp_path)
     win = Window(tmp_path / "config" / "settings.json", tmp_path)
     try:
         for field, path in zip(win.paths, (raw, top, tmp_path / "out")):
@@ -293,7 +307,7 @@ def test_race_stale_preview_failure_during_active_batch(tmp_path, qt_app):
 
 
 def test_race_cancel_restart_and_model_change_selective_reuse(tmp_path):
-    raw, top = fixture(tmp_path)
+    raw, top = _fixture(tmp_path)
     for folder in (raw, top):
         Image.new("RGB", (64, 64), (10, 20, 30)).save(folder / "002.png")
     models_dir = tmp_path / "models"
@@ -334,7 +348,7 @@ def test_race_cancel_restart_and_model_change_selective_reuse(tmp_path):
 
 
 def test_race_conflict_batch_retry_zero_inference_and_no_overwrite_escalation(tmp_path):
-    raw, top = fixture(tmp_path)
+    raw, top = _fixture(tmp_path)
     out = tmp_path / "out"
     work = Workspace(ConfigV2(), tmp_path)
     pairs, _ = work.match(raw, top, "name")

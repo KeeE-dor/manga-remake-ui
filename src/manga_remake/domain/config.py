@@ -344,6 +344,12 @@ class ConfigV2:
                 ErrorCode.INVALID_CONFIG,
                 f"output.jpeg_quality must be in 1..=100, got {out.jpeg_quality}",
             )
+        if type(out.png_compress_level) is not int or not (0 <= out.png_compress_level <= 9):
+            raise EngineError(
+                PipelineStage.CONFIG,
+                ErrorCode.INVALID_CONFIG,
+                f"output.png_compress_level must be an integer in 0..=9, got {out.png_compress_level}",
+            )
         if out.output_root is not None:
             if out.output_root == "":
                 raise EngineError(
@@ -452,6 +458,8 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
         manual_mode=bool(mk.get("manual_mode", False)),
         mask_expand_px=mk.get("mask_expand_px", 0),
     )
+    raw_png = ou.get("png_compress_level", 6)
+    png_level = raw_png if isinstance(raw_png, bool) else int(raw_png)
     output = OutputConfig(
         output_root=ou.get("output_root"),
         blend_id=_normalize_id(
@@ -466,7 +474,7 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
         ),
         output_format=_parse_str_enum(ou.get("output_format", OutputFormat.PNG), OutputFormat, "output.output_format"),
         jpeg_quality=int(ou.get("jpeg_quality", 95)),
-        png_compress_level=int(ou.get("png_compress_level", 6)),
+        png_compress_level=png_level,
         conflict_policy=_parse_str_enum(ou.get("conflict_policy", ConflictPolicy.FAIL_ON_CONFLICT), ConflictPolicy, "output.conflict_policy"),
         rename_copy=bool(ou.get("rename_copy", False)),
         overwrite_existing_remake=bool(ou.get("overwrite_existing_remake", False)),

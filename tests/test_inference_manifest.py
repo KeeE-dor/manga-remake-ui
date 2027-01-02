@@ -265,3 +265,54 @@ def test_cpu_runtime_hybrid_cores_padded_buffer_and_cache():
     ctx.cancel_token.cancel()
     with pytest.raises(EngineError):
         run()
+
+
+def test_device_selection_and_normalize_edge_cases() -> None:
+    from manga_remake.inference.device import normalize_requested_device, select_ort_providers
+
+    assert normalize_requested_device(None) == "auto"
+    assert normalize_requested_device(" CUDA ") == "cuda"
+    assert normalize_requested_device("MPS") == "mps"
+    assert normalize_requested_device("cpu") == "cpu"
+    with pytest.raises(ValueError, match="unsupported requested_device"):
+        normalize_requested_device("tpu")
+
+    assert select_ort_providers("cpu", ["CUDAExecutionProvider", "CoreMLExecutionProvider"]) == (
+        ["CPUExecutionProvider"],
+        "cpu",
+        [],
+    )
+    assert select_ort_providers("cuda", ["CUDAExecutionProvider", "CPUExecutionProvider"]) == (
+        ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        "cuda",
+        [],
+    )
+    assert select_ort_providers("cuda", ["CPUExecutionProvider"]) == (
+        ["CPUExecutionProvider"],
+        "cpu",
+        ["cuda_provider_unavailable_fallback_cpu"],
+    )
+    assert select_ort_providers("mps", ["CoreMLExecutionProvider", "CPUExecutionProvider"]) == (
+        ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        "mps",
+        [],
+    )
+    assert select_ort_providers("mps", ["CPUExecutionProvider"]) == (
+        ["CPUExecutionProvider"],
+        "cpu",
+        ["coreml_provider_unavailable_fallback_cpu"],
+    )
+    assert select_ort_providers(
+        "auto",
+        ["TensorrtExecutionProvider", "CUDAExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider"],
+    ) == (
+        ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        "cuda",
+        ["tensorrt_skipped_unverified_runtime_dll"],
+    )
+    assert select_ort_providers("auto", ["CoreMLExecutionProvider"]) == (
+        ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        "mps",
+        [],
+    )
+    assert select_ort_providers("auto", []) == (["CPUExecutionProvider"], "cpu", [])

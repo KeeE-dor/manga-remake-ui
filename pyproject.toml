@@ -15,7 +15,8 @@ dependencies = [
 desktop = ["PyQt6==6.9.1"]
 inference = [
     "onnxruntime>=1.18",
-    "opencv-python-headless>=4.9",
+    "opencv-python-headless>=4.10.0,<5",
+    "rich>=13.0.0",
     "Pillow>=10.0",
     "torch>=2.2",
     "torchvision",

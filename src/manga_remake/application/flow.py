@@ -189,7 +189,8 @@ class Flow:
         on_page_done = settle
         rows = [_row(job) for job in jobs]
         pending_write = None
-        decoded = None
+        upcoming_idx = None
+        upcoming_fut = None
         render_count = sum(1 for j in jobs if eligible(j) and len(j.done) < len(j.paths) - 1)
         with (batch_stage_cache(work, render_count),
               ThreadPoolExecutor(1, "decode") as reader,
@@ -206,11 +207,15 @@ class Flow:
                         break
                     notify("render", i + 1, len(jobs))
                     initial_status = job.status
-                    next_job = jobs[i + 1] if i + 1 < len(jobs) else None
-                    upcoming = None
-                    if next_job and eligible(next_job) and not token.is_cancelled():
-                        upcoming = reader.submit(decode, next_job.pair)
-                    self.peak = max(self.peak, 1 + int(upcoming is not None) + int(pending_write is not None))
+                    decoded = upcoming_fut if upcoming_idx == i else None
+                    if upcoming_idx == i:
+                        upcoming_idx = upcoming_fut = None
+                    if upcoming_fut is None and not token.is_cancelled():
+                        next_idx = next((k for k in range(i + 1, len(jobs)) if _needs_decode(jobs[k])), None)
+                        if next_idx is not None:
+                            upcoming_idx = next_idx
+                            upcoming_fut = reader.submit(decode, jobs[next_idx].pair)
+                    self.peak = max(self.peak, 1 + int(upcoming_fut is not None) + int(pending_write is not None))
                     if initial_status in ("ready", "resume", "reused"):
                         if eligible(job) and len(job.done) < len(job.paths) - 1:
                             pending_write = self._run_async_page(
@@ -220,8 +225,9 @@ class Flow:
                         else:
                             pending_write = _settle_write(pending_write, on_page_done)
                             self._run_sync_page(work, job, rows[i], i, len(jobs), token, notify, on_page_done)
-                    decoded = upcoming
             finally:
+                if upcoming_fut is not None:
+                    upcoming_fut.cancel()
                 pending_write = _settle_write(pending_write, on_page_done)
         self.total_elapsed_sec = self.active_time(start)
         return _finish(rows, policy, self.peak, elapsed_sec=self.total_elapsed_sec,
@@ -230,6 +236,10 @@ class Flow:
 
 def eligible(job):
     return job.status in ("ready", "resume") and job.edited is None
+
+
+def _needs_decode(job) -> bool:
+    return eligible(job) and job.renderer is None and len(job.done) < len(job.paths) - 1
 
 
 def decode(pair):

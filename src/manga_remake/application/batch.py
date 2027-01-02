@@ -10,7 +10,7 @@ from .workflow import PlanFailure
 from ..domain.config import AlgorithmId as Id
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..pipeline.plan import BUILTINS, compile_plan
-from ..inference.manifest import compute_sha256_cached, load_models_manifest, model_path
+from ..inference.manifest import APEX_D1_FILENAME, compute_sha256_cached, model_path
 from ..pipeline import CancelToken, NoopCache
 from ..storage.files import atomic, config_dict, digest, json_bytes, log, project_bytes, read_json
 
@@ -64,6 +64,20 @@ def _render_paths(root, rel, stem, cfg):
     return outputs
 
 
+def _render_model_names(cfg) -> tuple[str, ...]:
+    mk = cfg.mask
+    manual = mk.manual_mode or mk.model_id == Id.MASK_BLANK_PROJECT
+    full_top = mk.model_id == Id.MASK_FULL_TOP and not manual
+    names: list[str] = []
+    if not full_top and (not manual or mk.roma_refine):
+        names.append(APEX_D1_FILENAME)
+    if not full_top and mk.roma_refine:
+        names.append("roma.pt")
+    if cfg.align.algorithm_id != Id.ALIGN_DIRECT_RESIZE:
+        names.extend(("xfeat_backbone.onnx", "xfeat_backbone.onnx.data"))
+    return tuple(names)
+
+
 def _signature(work, action):
     cfg = config_dict(work.runner.config)
     cfg.pop("desktop", None)
@@ -73,7 +87,7 @@ def _signature(work, action):
     if action == "render":
         cfg["page_plan_digest"] = compile_plan(work.runner.config).digest
         cfg["encoder_version"] = BUILTINS.resolve("export", work.runner.config.output.exporter_id).version
-        for name in sorted(load_models_manifest()):
+        for name in _render_model_names(work.runner.config):
             path = model_path(work.models, name)
             models[name] = compute_sha256_cached(path)[1] if path.is_file() else None
     return sha256(json_bytes([VERSION, action, cfg, models])).hexdigest()
@@ -222,9 +236,14 @@ def _artifacts(job, layers, cfg, action):
         yield "copy", source.path.read_bytes()
         return
     encoder = BUILTINS.resolve("export", cfg.output.exporter_id)
-    yield from encoder.factory(layers, cfg.output)
+    reuse = cfg.output.exporter_id == Id.EXPORT_LAYERED_DIR and cfg.output.png_compress_level == 1
+    preencoded = {} if reuse else None
+    for name, data in encoder.factory(layers, cfg.output):
+        if preencoded is not None and name in ("top.png", "mask.png"):
+            preencoded[name[:-4]] = data
+        yield name, data
     saved = job.paths.get("image", job.paths.get("preview.png"))
-    yield "project", project_bytes(layers, a, b, saved)
+    yield "project", project_bytes(layers, a, b, saved, preencoded=preencoded)
 
 
 def _receipt(job, complete):
@@ -387,7 +406,7 @@ def execute(work, jobs, action="render", dry=False, policy="fail", token=None, p
                 continue
             try:
                 token.check_cancelled(PipelineStage.EXPORT)
-                notify = lambda stage: progress(stage, i+1, len(jobs)) if progress else None
+                notify = lambda stage, idx=i + 1: progress(stage, idx, len(jobs)) if progress else None
                 row.update(_run(work, job, token, action, notify))
             except (OSError, EngineError, ValueError) as exc:
                 fail_row(row, exc, i)

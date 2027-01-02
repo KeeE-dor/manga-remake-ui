@@ -352,3 +352,72 @@ def test_batch_stage_cache_in_flow_and_execute(tmp_path) -> None:
         assert work.runner.cache is orig_cache
     finally:
         work.close()
+
+
+def test_plugins_manifest_validation_and_symlink_rejection(tmp_path) -> None:
+    import json
+    from pathlib import Path
+    from manga_remake.pipeline import plugins
+
+    def write_plugin(folder: Path, manifest: dict[str, Any], code: str = "def run(v, p):\n    return v\n") -> Path:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (folder / "plugin.py").write_text(code, encoding="utf-8")
+        return folder
+
+    valid_manifest = {
+        "api": 1,
+        "id": "local.demo_filter",
+        "version": "1.0.0",
+        "slot": "top.sharpen",
+        "ports": ["rgb8.base", "rgb8.base"],
+        "entry": "plugin.py:run",
+        "params": {"strength": 2},
+        "models": [],
+        "sample": {"strength": 2},
+    }
+
+    good = write_plugin(tmp_path / "good", valid_manifest)
+    assert plugins.inspect_manifest(good)["id"] == "local.demo_filter"
+
+    bad_cases = [
+        {**valid_manifest, "api": 2},
+        {**valid_manifest, "api": True},
+        {**valid_manifest, "id": "remote.bad"},
+        {**valid_manifest, "version": "1.0"},
+        {**valid_manifest, "slot": "unknown.slot"},
+        {**valid_manifest, "ports": ["wrong"]},
+        {**valid_manifest, "entry": "plugin.py:other"},
+        {**valid_manifest, "params": {"strength": 1.5}},
+        {**valid_manifest, "sample": {}},
+    ]
+    for idx, bad in enumerate(bad_cases):
+        bad_dir = write_plugin(tmp_path / f"bad_{idx}", bad)
+        with pytest.raises(ValueError):
+            plugins.inspect_manifest(bad_dir)
+
+    with pytest.raises(ValueError):
+        plugins._local(r"\\server\share\plugin")
+
+    # Symlink / path-escape rejection (skip only if OS denies symlink creation)
+    outside = tmp_path / "outside.py"
+    outside.write_text("def run(v, p):\n    return v\n", encoding="utf-8")
+    escaped = write_plugin(tmp_path / "escaped", valid_manifest)
+    (escaped / "plugin.py").unlink()
+    try:
+        (escaped / "plugin.py").symlink_to(outside)
+    except OSError:
+        pass
+    else:
+        with pytest.raises(ValueError):
+            plugins.Extension(escaped)
+
+    scan_root = tmp_path / "scan_root"
+    scan_root.mkdir()
+    write_plugin(scan_root / "ok", valid_manifest)
+    try:
+        (scan_root / "link_dir").symlink_to(good, target_is_directory=True)
+    except OSError:
+        pass
+    scanned = plugins.scan(scan_root)
+    assert [entry["id"] for entry in scanned] == ["local.demo_filter"]

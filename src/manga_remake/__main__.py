@@ -7,11 +7,13 @@ from pathlib import Path
 import sys
 
 from .application.batch import execute, preflight
+from .application.flow import Flow
 from .application.workflow import Workspace, match_state, read_plan, save_state
 from .domain.config import AlgorithmId as Id, OutputFormat
 from .domain.errors import EngineError
 from .inference.manifest import verify_all_models
 from .paths import portable_config_dir
+from .pipeline import CancelToken
 from .pipeline.operations import SLOTS
 from .pipeline.plan import BUILTINS, apply_preset, compile_plan
 from .storage.files import read_json
@@ -136,6 +138,8 @@ def run(args):
             save_state(args.plan, plan)
             return dict(ok=True, pages=len(pairs), paired=sum(p.top is not None for p in pairs))
         jobs = preflight(work, read_plan(args.plan, isolate=True), args.out, args.action, args.policy)
+        if args.cmd == "render" and args.action == "render" and not args.dry_run:
+            return Flow().run(work, jobs, args.policy, CancelToken(), lambda *_a: None)
         return execute(work, jobs, args.action, args.dry_run, args.policy)
     finally:
         work.close()

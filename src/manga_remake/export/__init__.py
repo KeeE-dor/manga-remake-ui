@@ -1,7 +1,7 @@
 """RGB image, review PSD and editable directory encoders."""
 from struct import pack
 
-from ..storage.files import image_bytes, json_bytes, opaque_mask
+from ..storage.files import encode_pool, image_bytes, json_bytes, opaque_mask
 
 
 def _block(data):
@@ -60,7 +60,6 @@ def layered(layers, output):
     parts = {"base.png": layers.base, "top.png": layers.top, "preview.png": layers.flattened}
     if layers.mask is not None:
         parts["mask.png"] = layers.mask
-    for name, array in parts.items():
-        yield name, encode(array, "png", output)
+    yield from encode_pool().map(lambda item: (item[0], encode(item[1], "png", output)), parts.items())
     yield "manifest.json", json_bytes(dict(version=1, files=list(parts), width=layers.base.shape[1],
                                          height=layers.base.shape[0], exporter_id=output.exporter_id))
