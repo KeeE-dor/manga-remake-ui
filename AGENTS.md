@@ -9,7 +9,7 @@
 - **独立模型目录**：`D:\manga-remake\manga-remake-py\models\`（共 6 个必需模型文件：`apexD1.safetensors`、`dinov2_vits14.onnx`、`matcher_resnet50.onnx`、`roma.pt`、`xfeat_backbone.onnx`、`xfeat_backbone.onnx.data`）
 - **只读测试图集**（已加入 `.gitignore`，严禁修改或写入源文件）：
   - 快速烟雾图集（底图 / 顶图）：`D:\manga-remake\manga-remake-py\测试图集\底图`、`D:\manga-remake\manga-remake-py\测试图集\顶图`
-  - **三本完整实测漫画库**（395 页有效配对，含 9 页问题页回归集 + 138 页开发集 + 60 页三书盲测集，严格只读）：详见 [docs/testing/three-manga-benchmark.md](file:///D:/manga-remake/manga-remake-py/docs/testing/three-manga-benchmark.md)
+  - **三本完整实测漫画库**（395 页有效配对，日常默认只跑 **L1-Fast 15 页快速哨兵 ~30s**，按改动类型分级触发，禁止每次全跑 60p/138p，严格只读）：详见 [docs/testing/three-manga-benchmark.md](file:///D:/manga-remake/manga-remake-py/docs/testing/three-manga-benchmark.md)
     - Book A：`D:\manga\R18\[でこちんハンマー] 思春期RIOT [DL版]`（183 页，密集拟声词/黑底白字/未改背景日文）
     - Book B：`D:\manga\R18\[さじぺん] イジメられッ娘 [DL版]`（68 页，常规对白与细网点，检验正常图集零误伤）
     - Book C：`D:\manga\R18\[梅田ノーチラス] ぴーすふるふぇいす！ [DL版]`（144 页，高对比线稿与共享汉字对白）
@@ -51,5 +51,5 @@ D:\Anaconda\envs\manga-env\python.exe -m manga_remake doctor --models models
 - [coding-constraints.md](file:///D:/manga-remake/manga-remake-py/.agents/rules/coding-constraints.md) — 编码硬约束与投入产出比（ROI）原则
 - [logging-integration.md](file:///D:/manga-remake/manga-remake-py/.agents/rules/logging-integration.md) — 结构化 `@INFER_LOG` 日志接入规范
 - [health-test-smoke.md](file:///D:/manga-remake/manga-remake-py/.agents/rules/health-test-smoke.md) — 改动后 `pytest` / `tools/verify.py` / 测试图集验证规范
-- [three-manga-benchmark.md](file:///D:/manga-remake/manga-remake-py/docs/testing/three-manga-benchmark.md) — 三本实测漫画库（9 页问题页 / 138 页开发集 / 60 页三书盲测集）评测指标、基线与实跑方法
+- [three-manga-benchmark.md](file:///D:/manga-remake/manga-remake-py/docs/testing/three-manga-benchmark.md) — 三本实测漫画库分级快测规范（T0–T4 路由、L1-Fast 15 页哨兵、138p CPU 缓存回放与 60p 终验盲测）
 - [git-commit-push.md](file:///D:/manga-remake/manga-remake-py/.agents/rules/git-commit-push.md) — Git 原子提交与推送规范
