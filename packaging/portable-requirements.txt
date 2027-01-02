@@ -1,0 +1,15 @@
+# Runtime dependencies for Manga Remake 2.0 standalone portable Python (Windows x64).
+# torch / torchvision are installed separately by packaging/build_runtime.ps1 from
+# https://download.pytorch.org/whl/<backend> (cu130 | cu128 | cu126 | cpu).
+# onnxruntime-gpu (for cu*) or onnxruntime (for cpu) is also selected by -Backend.
+PyQt6==6.9.1
+PyQt6-Qt6==6.9.2
+PyQt6_sip==13.11.0
+safetensors>=0.8.0
+# OpenCV 5.x changes warpAffine boundary rounding; enforce a single verified 4.x headless build.
+opencv-python-headless>=4.10.0,<5
+numpy>=2.0.0,<3
+scipy>=1.14.0,<2
+pillow>=10.0.0,<14
+einops>=0.8.0
+rich>=13.0.0

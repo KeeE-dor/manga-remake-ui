@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 常见问题与使用说明 / README FAQ
+    url: https://github.com/KeeE-dor/manga-remake-ui#常见问题-faq
+    about: 缺少模型、显卡兼容与日志排查等常见疑问请先查看 README FAQ。

@@ -1,0 +1,19 @@
+{
+  "api": 1,
+  "id": "local.stats",
+  "version": "1.0.0",
+  "slot": "mask.observe",
+  "ports": [
+    "counts",
+    "statistics"
+  ],
+  "params": {},
+  "entry": "plugin.py:run",
+  "models": [],
+  "sample": {
+    "mask_px": 4,
+    "total_px": 16,
+    "full_top": false,
+    "ratio": 0.25
+  }
+}

@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - python-modular
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync locked dependencies (CPU verification environment)
+        run: uv sync --locked --no-install-project --extra desktop --extra inference --extra dev
+
+      - name: Ruff lint check
+        run: uv run --no-project --with ruff ruff check src tests packaging tools
+
+      - name: Import isolation check
+        env:
+          PYTHONPATH: src
+        run: >
+          .\.venv\Scripts\python.exe -c
+          "import sys; import manga_remake, manga_remake.domain, manga_remake.pipeline, manga_remake.inference; bad = [m for m in ('PyQt6', 'PySide6', 'torch', 'onnxruntime', 'cv2') if m in sys.modules]; assert not bad, f'forbidden: {bad}'"
+
+      - name: Static source dependency audit
+        run: >
+          .\.venv\Scripts\python.exe -c
+          "import sys; sys.path.insert(0, 'packaging'); from audit import audit_production_sources; res = audit_production_sources('src'); assert res['passed'], res['issues']"
+
+      - name: Run pytest suite
+        env:
+          PYTHONPATH: src
+          QT_QPA_PLATFORM: offscreen
+        run: .\.venv\Scripts\python.exe -m pytest

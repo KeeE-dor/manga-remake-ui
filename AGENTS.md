@@ -1,77 +1,62 @@
-# AGENTS.md — manga-remake-rs
+# AGENTS.md — Manga Remake (Pure Python)
 
-Rust + GPUI desktop app (`manga-remake-ui`) paired with a persistent Python inference worker (`scripts/koharu_layout.py`) for aligning, masking, editing, and remaking manga pages.
+**所有 Agent 必须遵守：仅在 `D:\manga-remake\manga-remake-py` 内写入项目文件。临时文件、测试输出和缓存放在项目内 `.local/runs/<任务唯一名>/`，禁止在外层新建目录。启动、恢复、委派任务时先读 `D:\manga-remake\manga-remake-py\.agents\rules\output-paths.md`。**
 
-## Workspace & Package Boundaries
+`manga-remake-py` 是独立运行的纯 Python 桌面应用（**PyQt6 + PyTorch + ONNX Runtime + OpenCV**），负责漫画翻修的自动匹配、几何对齐、版面/蒙版分割、交互式画笔精修与 PNG/PSD/MRP 导出。
 
-- **Actual repo root**: `manga-remake-rs/` (when opened from outer workspace `D:\manga-remake`, run all `cargo`, `git`, and Python commands inside `manga-remake-rs/`).
-- `crates/manga-core` (`manga-core`): headless core — page matching (`matcher.rs`), alignment (`align/`, `registration.rs`), segmentation/blending (`segment.rs`, `blend.rs`), Python worker IPC (`layout_worker.rs`), `.mrp` storage (`project.rs`), export/PSD (`adapters/export/`, `psd_writer.rs`), ORT sessions & model downloads (`ort_session.rs`, `model_download.rs`), and dual-stream logging (`logging.rs`).
-- `crates/manga-gui` (`manga-remake-ui`): GPUI desktop UI — app shell (`app.rs`), `AppState` & background event bus (`state/`), canvas & brush editor (`editor.rs`, `views/editor/`), match list & settings (`views/match_list/`, `views/settings_view.rs`), thumbnail LRU (`thumbs.rs`).
-- `scripts/koharu_layout.py` + `scripts/vision/`: resident Python worker for Koharu text/bubble segmentation and RoMa dense/homography/panel-affine registration.
-- `vendor/xattr`: vendored `[patch.crates-io]` override in root `Cargo.toml` fixing Linux `libc::ENOATTR` -> `ENODATA`; keep intact.
-- **Unified pipeline only**: legacy "normal mode" and `bubble_unet.onnx` / `mangajanai_x2.onnx` have been removed. Active model checksums live in `scripts/models_manifest.json` (`ctd.onnx`, `dinov2_vits14.onnx`, `koharu.safetensors`, `matcher_resnet50.onnx`, `roma.pt`, `xfeat_backbone.onnx`, `xfeat_backbone.onnx.data`).
+## 关键路径与环境
 
-## Build, Lint & Test Commands
+- **仓库根目录**：`D:\manga-remake\manga-remake-py`（所有 `pytest`、Python 验证与 `git` 命令均在此目录执行）
+- **本地 Python 环境**：`.\.venv\Scripts\python.exe`
+- **独立模型目录**：`D:\manga-remake\manga-remake-py\models\`（共 6 个必需模型文件：`apexD1.safetensors`、`dinov2_vits14.onnx`、`matcher_resnet50.onnx`、`roma.pt`、`xfeat_backbone.onnx`、`xfeat_backbone.onnx.data`）
+- **只读测试图集**（已加入 `.gitignore`，严禁修改或写入源文件）：
+  - 快速烟雾图集（底图 / 顶图）：`D:\manga-remake\manga-remake-py\测试图集\底图`、`D:\manga-remake\manga-remake-py\测试图集\顶图`
+  - **三本完整实测漫画库**（395 页有效配对，日常默认只跑 **L1-Fast 15 页快速哨兵 ~30s**，按改动类型分级触发，禁止每次全跑 60p/138p，严格只读）：详见 [docs/testing/three-manga-benchmark.md](file:///D:/manga-remake/manga-remake-py/docs/testing/three-manga-benchmark.md)
+    - Book A：`D:\manga\R18\[でこちんハンマー] 思春期RIOT [DL版]`（183 页，密集拟声词/黑底白字/未改背景日文）
+    - Book B：`D:\manga\R18\[さじぺん] イジメられッ娘 [DL版]`（68 页，常规对白与细网点，检验正常图集零误伤）
+    - Book C：`D:\manga\R18\[梅田ノーチラス] ぴーすふるふぇいす！ [DL版]`（144 页，高对比线稿与共享汉字对白）
+- **桌面启动脚本**：`启动新版.bat`（设置 `PYTHONPATH=%~dp0src`、`PYTHONUTF8=1`、`QT_QPA_PLATFORM=windows` 并启动 `python -m manga_remake gui --models "%CD%\models"`）
 
-Run inside `manga-remake-rs/`:
+## 架构与模块边界
 
-- **Rust lint** (must pass cleanly):
-  `cargo clippy --workspace --all-targets --locked -- -D warnings`
-- **Rust unit & integration tests** (fast default suite; heavy live-Python/model GUI tests are `#[ignore]`):
-  `cargo test --workspace --locked`
-- **Ignored live-model GUI E2E tests** (run when modifying editor preview/remake flow):
-  `cargo test -p manga-remake-ui --locked -- --ignored`
-- **Single crate / test**:
-  `cargo test -p manga-core --locked <test_name>`
-  `cargo test -p manga-remake-ui --locked <test_name>`
-- **Real-manga E2E smoke / full bench** (`crates/manga-core/tests/real_manga_e2e.rs`, defaults to `测试图集/底图` & `测试图集/顶图`, overridable via `MANGA_E2E_RAW_DIR`, `MANGA_E2E_TOP_DIR`, `MANGA_E2E_SMOKE=1`, `MANGA_E2E_MAX_PAGES`, `MANGA_E2E_USE_GPU`):
-  `cargo test --release -p manga-core --test real_manga_e2e --locked -- --ignored --nocapture`
-- **Release build** (Windows produces `target/release/manga-remake-ui.exe` + `DirectML.dll`):
-  `cargo build --release --locked`
-- **Windows portable package** (`scripts/package_release.ps1`, flags `-SkipBuild`, `-SkipModels`, `-SkipPython`, `-PythonBackend cu130|cu128|cu126|cpu`, `-RebuildPython`, `-Archive none|7z|zip`):
-  - `scripts/build_portable_python.ps1` builds the standalone runtime into `dist/python-cache/<backend>/` via `uv` + python-build-standalone + `scripts/portable-requirements.txt` (default backend `cu130`).
-  - `package_release.ps1` bundles MSVC App-Local CRT DLLs, creates empty `config/` + `logs/` placeholders, copies `python/`, writes `SHA256SUMS.txt`, and sandbox-verifies the staged package with host `PATH`/`PYTHON*`/`CONDA_*` stripped and `APPDATA`/`LOCALAPPDATA`/`USERPROFILE` redirected to empty decoys.
-- **Python verification** (use the configured manga Python env, e.g. `MANGA_LAYOUT_PYTHON` or `D:\Anaconda\envs\manga-env\python.exe` on Windows):
-  - `python -m py_compile scripts/koharu_layout.py scripts/test_koharu_layout_policy.py`
-  - `python -m unittest scripts/test_koharu_layout_policy.py -v`
-  - `python scripts/verify_onnx.py`
-  - `python scripts/koharu_layout.py --check-deps`
-- **Windows CLI smoke test caveat**: release builds enable `#![windows_subsystem = "windows"]`, so running `manga-remake-ui.exe --check-models` directly in PowerShell detaches immediately; use `Start-Process ... -Wait -PassThru` to assert exit code `0`.
-- **CI gap**: `.github/workflows/release.yml` builds and packages on `v*` tags (`scripts/koharu_layout.py`, `scripts/models_manifest.json`, `scripts/vision/*.py`), but does **not** run `cargo test`, `clippy`, or Python `unittest` — verify locally before pushing or tagging.
+- `src/manga_remake/domain/`：配置 Schema（`ConfigV2`）、错误码与不可变数据类型（禁止提前导入 `PyQt6`/`torch`/`onnxruntime`/`cv2`）。
+- `src/manga_remake/pipeline/`：阶段图编排、串行流水线执行器、有界内存缓存与插件加载（保持导入隔离）。
+- `src/manga_remake/inference/`：ONNX 会话管理、设备策略、模型清单校验与结构化 stderr 日志（`emit_inference_log`）。
+- `src/manga_remake/layout/` & `src/manga_remake/engines/`：配准、版面检测（Koharu / apexD1）、蒙版合成、图像增强与软透明混合。
+- `src/manga_remake/storage/` & `src/manga_remake/export/`：原子写盘、设置持久化、`.mrp` 项目读写与 PNG/PSD/分层目录导出。
+- `src/manga_remake/ui/` & `src/manga_remake/editor/`：PyQt6 桌面窗口、异步工作进程桥接与交互式蒙版画布编辑器。
 
-## Architecture Invariants & Gotchas
+## 常用测试与验证命令
 
-- **KHL1 binary IPC over `stdout`**: `scripts/koharu_layout.py` speaks binary `KHL1` framing over `sys.stdout` with `layout_worker.rs`. Never `print()` or write logs to `stdout` in Python; use `_log(level, event, **fields)` which writes `@KHL_LOG <json>` to `sys.stderr`.
-- **Worker environment contract**: `layout_worker.rs` resolves Python via `MANGA_LAYOUT_PYTHON`, then the bundled portable runtime (`<app_root>/python/` or `venv/`, strictly locked with no host fallback when present), then dev-mode conda/venv/PATH fallbacks; it supports `MANGA_LAYOUT_FORCE_CPU`, strips host `PYTHON*`/`CONDA_*`/`VIRTUAL_ENV` for bundled Python, sets `PYTHONNOUSERSITE=1`/UTF-8, and passes explicit weight paths via `MANGA_KOHARU_WEIGHTS`, `MANGA_ROMA_WEIGHTS`, and `MANGA_MODELS_DIR`. Keep `scripts/models_manifest.json`, `scripts/models.sha256`, and `manga-core` download lists in sync when changing models.
-- **GPU/ORT resilience**: `ort_session.rs` must fall back to CPU with a warning if DirectML/CoreML EP initialization fails rather than hard-failing. Python CUDA/MPS VRAM residency and OOM downgrade rules are verified by `scripts/test_koharu_layout_policy.py`.
-- **Editor brush performance**: GPUI 0.2 `DirectXAtlas` reallocates GPU textures for `RenderImage` larger than `1024x1024`. Brush drag uses `256x256` single-pass composite `stroke_tiles` (`editor.rs` + `views/editor/canvas.rs`) and settles to full-page images on idle — do not revert to rebuilding full-page BGRA images per mouse-move event.
-- **Editor job & save synchronization**: single-page editor remakes run through a background FIFO queue (`dispatch_next_editor_remake`), guarded against stale overwrites by `preview_seq` and against concurrent jobs by `has_non_preview_running_job()`. Failed `PendingSaveSnapshot` entries must never head-of-line block queued remakes, and idle editor workers release VRAM when finished.
-- **Logging & hot-path red line**:
-  - Always-portable layout: dual streams (`app.log` + `events.jsonl`) live under `<app_root>/logs/` (next to the executable, or next to the `.app` bundle on macOS), settings under `<app_root>/config/settings.json`, and models under `<app_root>/models/` (`manga_core::paths`). Never read/write `AppData` or `~/.config`; during development they resolve under `target/<profile>/`.
-  - Never log inside UI frame render, `on_mouse_move`, brush capsule/tile loops, or per-pixel loops.
+在 `D:\manga-remake\manga-remake-py` 下执行（设 `$env:PYTHONPATH = 'src'` 或直接借助 `pyproject.toml` 中的 `pythonpath = ["src"]`）：
 
-## Mandatory Project Rules
+```powershell
+# 1. 全量单元测试
+.\.venv\Scripts\python.exe -m pytest
 
-All agents (Antigravity, `dsh`, WorkBuddy/CodeBuddy, Codex, Cursor, etc.) MUST follow these hard rules (full Chinese text in `.agents/rules/*.md`):
+# 2. 轻量验证（导入隔离 + 全量 pytest + 模型存在与大小检查）
+.\.venv\Scripts\python.exe tools/verify.py --profile fast
 
-1. **Coding & ROI** (`.agents/rules/coding-constraints.md`):
-   - Search existing code before writing; never reinvent reusable helpers/types/constants.
-   - Minimal diff only — touch only files/logic required by the task; do not opportunistically refactor unrelated code or change public signatures.
-   - Keep functions <= 50 lines and nesting <= 3 (prefer early `return`).
-   - No defensive bloat: never wrap `try/catch` to swallow errors, no unnecessary fallbacks or dead compatibility branches.
-   - Never add new third-party dependencies without prior explanation and explicit user approval.
-   - Enforce ROI discipline: do not trade algorithm accuracy/functionality for speed, and do not add 90% complexity for 10% gain.
-2. **Logging Integration** (`.agents/rules/logging-integration.md`):
-   - Every new feature, background job, pipeline stage, IO/download, or key state transition must emit structured `snake_case` logs via `tracing::*!` (Rust) or `_log(level, event, **fields)` writing `@KHL_LOG <json>` to `sys.stderr` (Python — never `stdout`).
-   - Keep business modules decoupled from `manga_core::logging` internals; no production `eprintln!`/`println!` (CLI output excepted); never log secrets or raw pixels; zero logging in frame render, `on_mouse_move`, brush/tile loops, or per-pixel loops.
-3. **Post-Change Health-Test Verification** (`.agents/rules/health-test-smoke.md`):
-   - Whenever runtime code changes (`manga-core`, `manga-gui`, `scripts/koharu_layout.py`, `scripts/vision/`), run local health-test E2E after `clippy` and unit tests and **before** `git commit`/`push` (docs/rules-only edits may skip, stated explicitly):
-     - General engineering/UI/IO/perf changes: `MANGA_E2E_SMOKE=1` + `cargo test --release -p manga-core --test real_manga_e2e --locked -- --ignored --nocapture` (5-page match + 2-page full render/PSD/PNG/`.mrp` + GPU).
-     - Alignment/mask algorithm changes (`scripts/koharu_layout.py`, `scripts/vision/`, `align/`, `segment.rs`): set `MANGA_E2E_SMOKE=0` and run full >=3 pages.
-     - Editor preview/remake state changes (`crates/manga-gui/src/state/`): also run `cargo test -p manga-remake-ui --locked -- --ignored`.
-   - Default local fixture dataset: `测试图集/底图` and `测试图集/顶图` (gitignored; overridable via `MANGA_E2E_RAW_DIR`/`MANGA_E2E_TOP_DIR`). Never mutate source test folders; report mode, page count, exit code, and timings (or explicitly report if `测试图集` is absent).
-4. **Git Commit & Push** (`.agents/rules/git-commit-push.md`):
-   - After every verified change (unless the user explicitly asks not to commit or the task is read-only), stage only the exact modified paths (never blind `git add -A`), commit with Conventional Commits (`feat`, `fix`, `perf`, `refactor`, `docs`, `chore`), and `git push` to `origin/master`.
-   - Never commit/push with failing checks or conflicts; never force-push `master`; verify remote SHA and report the commit hash.
+# 3. 完整验证（含模型 SHA-256 校验、ONNX 会话烟雾测试与测试图集可用性检查）
+.\.venv\Scripts\python.exe tools/verify.py --profile full
 
-Mandatory before work (including GPU tests and shared edits): read and follow .agents/rules/parallel-development.md. All worktrees share one local queue.
+# 4. 模型与运行环境自检
+$env:PYTHONPATH = 'src'
+.\.venv\Scripts\python.exe -m manga_remake doctor --models models
+```
+
+## 配套规范（必读）
+
+工作前、修改源码或执行并行任务时，必须阅读并遵守 `.agents/rules/` 下的规范：
+
+- [parallel-development.md](file:///D:/manga-remake/manga-remake-py/.agents/rules/parallel-development.md) — 多代理/Worktree 并行开发、共享文件互斥锁与 GPU 排队（开工与 GPU 测试前必读）
+- [coding-constraints.md](file:///D:/manga-remake/manga-remake-py/.agents/rules/coding-constraints.md) — 编码硬约束与投入产出比（ROI）原则
+- [logging-integration.md](file:///D:/manga-remake/manga-remake-py/.agents/rules/logging-integration.md) — 结构化 `@INFER_LOG` 日志接入规范
+- [health-test-smoke.md](file:///D:/manga-remake/manga-remake-py/.agents/rules/health-test-smoke.md) — 改动后 `pytest` / `tools/verify.py` / 测试图集验证规范
+- [three-manga-benchmark.md](file:///D:/manga-remake/manga-remake-py/docs/testing/three-manga-benchmark.md) — 三本实测漫画库分级快测规范（T0–T4 路由、L1-Fast 15 页哨兵、138p CPU 缓存回放与 60p 终验盲测）
+- [git-commit-push.md](file:///D:/manga-remake/manga-remake-py/.agents/rules/git-commit-push.md) — Git 原子提交与推送规范
+
+## 本地工作目录
+
+- 新建实验、验收和临时脚本统一放入项目内的 `.local/runs/<任务名>/`，不要在外层目录创建临时副本。
+- `.local/benchmarks/` 保存只读基准和交接资料。共享队列使用主仓库的 `.local/parallel_queue/`。这些目录均不提交。

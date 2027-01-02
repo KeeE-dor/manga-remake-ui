@@ -1,0 +1,226 @@
+{
+  "schema_version": 1,
+  "scenario_count": 11,
+  "scenarios": [
+    {
+      "name": "unchanged",
+      "input_sha256": "b469957a3726caa68ba3e8c59b5d30fe1099cb0f59371cb6317b468e7bbfa4df",
+      "metadata": {
+        "paper": 250,
+        "ink": 15,
+        "shape": [
+          140,
+          140,
+          3
+        ]
+      }
+    },
+    {
+      "name": "text_shift",
+      "input_sha256": "d208c019afd9a1ecaccd66aaee3ecd692a47370387f24f9771dba5bc70e90fc2",
+      "metadata": {
+        "paper": 250,
+        "ink": 15,
+        "shape": [
+          140,
+          140,
+          3
+        ]
+      }
+    },
+    {
+      "name": "white_on_black",
+      "input_sha256": "f10818c681537324a7676dc7b363ac6c695db578d692eb4b390d956068a1a5e1",
+      "metadata": {
+        "paper": 18,
+        "ink": 242,
+        "shape": [
+          140,
+          140,
+          3
+        ]
+      }
+    },
+    {
+      "name": "light_gray_paper",
+      "input_sha256": "cd693a7e59a0c76f1e262b3d81a02e33bf85cfa25fd2b5a87463a17b2b1ccc0d",
+      "metadata": {
+        "paper": 212,
+        "ink": 15,
+        "shape": [
+          140,
+          140,
+          3
+        ]
+      }
+    },
+    {
+      "name": "multi_panel",
+      "input_sha256": "19620042c099d324a099863310b80760055f6709f341abe07907f0bc2cffb951",
+      "metadata": {
+        "panel_count": 2,
+        "shape": [
+          200,
+          200,
+          3
+        ]
+      }
+    },
+    {
+      "name": "cropped_border",
+      "input_sha256": "73fa65a741bcd636258a6e0d89c14f14fc4488718c60c62ebdd52433b43b9c2d",
+      "metadata": {
+        "oob_left_cols": 20,
+        "shape": [
+          160,
+          160,
+          3
+        ]
+      }
+    },
+    {
+      "name": "double_spread",
+      "input_sha256": "b715abc8983a70d0302074df210c977e132dc03462a042b99f76c01d2d0ca53a",
+      "metadata": {
+        "paper": 250,
+        "ink": 15,
+        "shape": [
+          140,
+          280,
+          3
+        ]
+      }
+    },
+    {
+      "name": "empty_prior",
+      "input_sha256": "19935a692aad6b548104074507745488eda6799f9711a0270bf32fc86c683e38",
+      "metadata": {
+        "paper": 250,
+        "ink": 15,
+        "shape": [
+          140,
+          140,
+          3
+        ]
+      }
+    },
+    {
+      "name": "angled_rotation",
+      "input_sha256": "ff4145d199aedf08489254c0e00ea34c92d34d6862e55153441c41a71dc574b5",
+      "metadata": {
+        "rotation_deg": 4.0,
+        "shape": [
+          160,
+          160,
+          3
+        ]
+      }
+    },
+    {
+      "name": "manual_soft_edge",
+      "input_sha256": "9d03e25a85c59f4c8bb30e9279b4dc248d823b36fe80d662d0090aaca3440b4a",
+      "metadata": {
+        "alpha_levels": [
+          0,
+          1,
+          127,
+          128,
+          254,
+          255
+        ],
+        "shape": [
+          64,
+          120,
+          3
+        ]
+      }
+    },
+    {
+      "name": "same_filename_conflict",
+      "input_sha256": "c71e083a2a2a29dcf6c69f078291e7f6a3e2bf6fb39bbcedb765ea36b89afb04",
+      "metadata": {
+        "conflict_fixtures": [
+          {
+            "id": "existing_png",
+            "has_png": true,
+            "has_mrp": false,
+            "stale_checkpoint": false,
+            "partial_set": false,
+            "batch_collision": false
+          },
+          {
+            "id": "existing_mrp",
+            "has_png": false,
+            "has_mrp": true,
+            "stale_checkpoint": false,
+            "partial_set": false,
+            "batch_collision": false
+          },
+          {
+            "id": "stale_checkpoint",
+            "has_png": true,
+            "has_mrp": true,
+            "stale_checkpoint": true,
+            "partial_set": false,
+            "batch_collision": false
+          },
+          {
+            "id": "half_output_set",
+            "has_png": true,
+            "has_mrp": false,
+            "stale_checkpoint": false,
+            "partial_set": true,
+            "batch_collision": false
+          },
+          {
+            "id": "batch_target_collision",
+            "has_png": false,
+            "has_mrp": false,
+            "stale_checkpoint": false,
+            "partial_set": false,
+            "batch_collision": true
+          }
+        ],
+        "shape": [
+          64,
+          64,
+          3
+        ]
+      }
+    }
+  ],
+  "grayscale_matrix": {
+    "core_count": 76,
+    "boundary_count": 12,
+    "total_count": 88,
+    "core_gray_range": [
+      201,
+      219
+    ],
+    "boundary_gray_values": [
+      200,
+      220,
+      222
+    ],
+    "sources": [
+      "same_gray",
+      252
+    ],
+    "coverage_modes": [
+      "TextOnly",
+      "PlainBubble"
+    ]
+  },
+  "target_real_pages_contract": {
+    "page_ids": [
+      "005",
+      "006",
+      "017",
+      "023",
+      "025",
+      "045",
+      "120"
+    ],
+    "privacy": "in_memory_only_no_paths_or_images_committed"
+  }
+}

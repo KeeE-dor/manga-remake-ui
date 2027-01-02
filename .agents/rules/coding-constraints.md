@@ -1,7 +1,3 @@
----
-trigger: always_on
-description: manga-remake 项目编码硬约束与 ROI 工程原则
----
 
 ## 编码硬约束
 

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "template": "builtin.compat.v1",
+  "name": "apex",
+  "overrides": [
+    {
+      "slot": "mask.coverage",
+      "implementation": "builtin.apex_d1",
+      "params": {"model_id": "mask.apex_d1", "manual_mode": false},
+      "version": "1"
+    },
+    {
+      "slot": "enhance.sharpen",
+      "enabled": false
+    }
+  ]
+}

@@ -5,12 +5,14 @@ description: Codex 与 Antigravity 并行开发、共享文件互斥和 GPU 排�
 
 # 并行开发（所有代理必读）
 
-每次开工、恢复任务、切换 worktree 时重读本规则。适用于单代理和并行任务。统一以 D:\manga-remake\manga-remake-rs\.agents\rules\parallel-development.md 为本机权威版本。新建 worktree 时先核对 AGENTS.md 和本规则，缺失时从主仓补齐。已运行的会话需重新加载规则。
+**所有 Agent 必须遵守：仅在 `D:\manga-remake\manga-remake-py` 内写入项目文件。临时文件、测试输出和缓存放在项目内 `.local/runs/<任务唯一名>/`，禁止在外层新建目录。启动、恢复、委派任务时先读 `D:\manga-remake\manga-remake-py\.agents\rules\output-paths.md`。**
+
+每次开工、恢复任务、切换 worktree 时重读本规则。适用于单代理和并行任务。以 `D:\manga-remake\manga-remake-py\.agents\rules\parallel-development.md` 为本机权威版本。新建 worktree 时先核对 `AGENTS.md` 和本规则，缺失时从主仓补齐。已运行的会话需重新加载规则。
 
 ## 分工与交接
 
 - 一个任务独占一个分支和 worktree。先核对实际路径、分支、基线 SHA、未提交改动，列出写入范围。UI 负责界面与交互，算法负责计算与性能，模块化负责流水线与接口。跨界变更先约定接口、兼容性和合并顺序，公共接口指定一名写入者。
-- 所有可能被多方修改的文件（含配置、依赖锁、入口、共享测试、规则及跨组文件）写前排队。不确定就加锁。资源名用逻辑仓库 py 或 rs 加仓库相对路径，统一小写和正斜杠，禁止分支名、绝对路径、点段和别名。重命名锁新旧两端。独立文件可并行。
+- 所有可能被多方修改的文件（含配置、依赖锁、入口、共享测试、规则及跨组文件）写前排队。不确定就加锁。资源名用 `py/` 加仓库相对路径，统一小写和正斜杠，禁止分支名、绝对路径、点段和别名。重命名锁新旧两端。独立文件可并行。
 - 取得锁后重新读文件、检查 diff 和上一位提交。不同 worktree 不会自动同步，若依赖尚未合入，释放并等交接，禁止覆盖。只在修改、快速自检和交接期间持文件锁，交接记录分支、基线、提交或待提交差异位置和接口变化。释放后若再改须重排。禁止重置、清理、暂存他人改动。
 - 共享分支集成由一人串行执行，使用 integrate/目标分支 资源，核对最新提交、冲突和回归。遵守各仓提交与推送授权。样本只读，输出、临时目录和可写缓存按任务隔离，锁和本地报告不得入库。
 
@@ -21,7 +23,7 @@ description: Codex 与 Antigravity 并行开发、共享文件互斥和 GPU 排�
 ```powershell
 function Enter-MangaQueue([string]$Owner, [string[]]$Resources) {
     $ErrorActionPreference = 'Stop'
-    $root = 'D:\manga-remake\temp_parallel_queue'
+    $root = 'D:\manga-remake\manga-remake-py\.local\parallel_queue'
     [void][IO.Directory]::CreateDirectory($root)
     $guard = Join-Path $root 'gate'
     $keys = @($Resources | ForEach-Object { $_.Replace('\','/').ToLowerInvariant() })

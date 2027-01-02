@@ -1,181 +1,216 @@
-# manga-remake-ui
+# Manga Remake 2.0.0
 
-基于 Rust + [GPUI](https://www.gpui.rs/) 的高清漫画自动重嵌与轻量蒙版修补桌面工具。将低清汉化图中的文字与气泡精准迁移至高清无字原图，最大程度保留原图线稿、网点与细节。
+![Version](https://img.shields.io/badge/version-2.0.0-blue)
+![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
+![Python](https://img.shields.io/badge/python-3.12-green)
+![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--3.0%20(PyQt6%20Bundle)-orange)
 
-> **当前版本**：`v1.1.0` · **开源许可**：自有代码采用 [MIT License](LICENSE)，第三方代码与模型权重许可详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+Manga Remake 2.0 是一个纯 Python 的漫画重嵌桌面工具（基于 PyQt6、PyTorch、ONNX Runtime 和 OpenCV）。它负责把生肉底图和汉化顶图自动配对、对齐，抠出顶图里的文字与拟声词贴回高清底图，并提供画笔编辑器用来微调蒙版，最后导出为图片、分层 PSD 或 `.mrp` 工程文件。
 
-## 核心特性
+## 界面预览
 
-- **Koharu HighRes + RoMa V2 原像素直覆（默认开启）**：启动即默认启用 `koharu_layout` + `roma_refine` + `HybridTextBubble`，结合双尺度文字/气泡检测与 RoMa V2 分镜级残余位移精校准（仅在局部误差真实降低时生效），通过二值蒙版直接覆盖对齐后的汉化像素，跳过校色、超分与羽化，保留高清原图画质。
-- **全图预转置 BGRA 无撕裂画笔与窗口坐标解耦光标**：
-  - 静止、缩放与涂抹共用全图预转置 BGRA 缓冲区，彻底消除旧分块方案在非整数缩放下的黑线、撕裂与接缝；
-  - 画笔双环光标直接基于窗口坐标实时绘制，与画布渲染完全解耦，高回报率鼠标下依然跟手无残影。
-- **脏矩形增量撤销与显存自动回收**：
-  - `Ctrl+Z` 撤销栈改用**脏矩形增量快照**，仅记录受影响区域的像素差值，相比全图快照节省 **90%+ 内存**；
-  - 切换页面、关闭视图或替换纹理时及时调用 `win.drop_image` 主动回收 GPU 显存，避免长时间修图内存膨胀。
-- **后台异步导出与无阻塞状态反馈**：点击保存或按 `Ctrl+S` 后在后台线程异步写盘，右下角显示「导出中」状态提示，修图与切页无需等待。
-- **底图 / 顶图一键切换与淡化对比**：
-  - 编辑器支持一键切换底图（高清原图）与顶图（对齐汉化图）预览对比，并提供「不透明度」0–100% 淡化对比滑条（成图/蒙版与双图左侧顶图联动淡化，切到非成图时自动置灰禁用）；
-  - 支持最高 1600% 鼠标指针锚定缩放（滚轮以光标为中心同步缩放）；
-  - 「重嵌」列表支持**双向排序**（异常优先 / 页序 / 低分优先 / 高分优先，支持升降序切换）。
-- **自定义应用图标与原生窗口元数据**：Windows `.exe` 通过零依赖 `build.rs` 嵌入 `assets/app-icon.ico` 与版本信息（`ProductName = manga-remake-ui`、`FileVersion = 1.1.0`），窗口标题显示为 `manga-remake-ui v1.1.0`。
-- **首次运行自动后台下载缺失模型**：启动时自动检测缺失权重并在后台静默拉取（`koharu.safetensors` 直连官方 HuggingFace 与镜像、`roma.pt` 直连官方 RoMaV2 Release 与镜像、ONNX 模型从 `models-v1` 自动拉取，全程 SHA-256 严格校验，支持 `MANGA_MODEL_BASE_URL` 环境变量覆盖）。
-- **精简三页签界面与多种导出格式**：
-  - 左侧精简为「重嵌 / 编辑 / 设置」，支持按名字匹配、按页序配对、手动换图与自定义重命名导出文件夹；
-  - 支持 **`mrp`**（无损成图 + `.mrp` 轻量工程）、**`psd`**（三层原生可编辑 PSD）与 **`分层包`**（独立图层目录）三种导出模式。
+### 1. 自动匹配与批量重嵌
 
-## 快速安装与运行
+按文件名或画面特征自动配对底图和顶图，列出匹配分数，支持逐页锁定、替换候选页和批量重嵌。
 
-### 方式一：下载 Release 发布包（Windows 独立便携版）
+![自动匹配与批量重嵌](docs/assets/screenshot-match.jpg)
 
-> 当前版本采用**始终强制便携**（Always-Portable）布局：配置、日志、模型全部固定在程序根目录，不读写 `%APPDATA%` / `%LOCALAPPDATA%`，完整离线包内置独立 Python 3.12 推理运行时、MSVC App-Local CRT 与 DirectML。
+### 2. 编辑器蒙版画笔精修
 
-1. 将发布包解压到任意可写目录（避免 `C:\Program Files\`，支持中文与空格路径，拷贝到另一台无 Python / 无 Rust / 断网的 Windows 电脑即可直接使用）。
-2. 双击 `start-rust.bat` 启动 `manga-remake-ui.exe`。
-3. 便携根目录结构：
+在放大视图下用画笔实时涂抹或擦除蒙版，直接对照底图与顶图修补局部文字细节。
 
-```text
-manga-remake-ui/
-├── manga-remake-ui.exe         # 主程序
-├── DirectML.dll                # DirectML 运行时
-├── vcruntime140*.dll / msvcp140*.dll / concrt140.dll   # App-Local MSVC CRT
-├── start-rust.bat              # 启动入口
-├── python/                     # 内置独立 Python 3.12 推理运行时（含 PORTABLE_MANIFEST.json）
-├── models/                     # 7 个正式模型（约 1.46 GB，-SkipModels 时不打包）
-├── scripts/                    # koharu_layout.py + vision/ + models_manifest.json
-├── config/                     # 运行时写入 settings.json（默认仅空目录占位）
-├── logs/                       # 运行时写入 app.log 与 events.jsonl
-└── docs/                       # 发布说明与示例配置
+![编辑器蒙版画笔精修](docs/assets/demo-editor.gif)
+
+### 3. 设置页
+
+支持浅色、深色和跟随系统三种主题，提供 GPU 加速开关，以及匹配、对齐、蒙版、导出和快捷键的分类配置。
+
+![设置页](docs/assets/screenshot-settings.jpg)
+
+## 主要功能
+
+- 页面匹配：用 ResNet50 和 DINOv2 提取画面特征，配合匈牙利算法自动配对底图与顶图；分数偏低时给出提醒，支持手动替换候选页。
+- 几何对齐：先由 XFeat 做关键点粗配准，再用 RoMa V2 做稠密细化，处理底图和顶图之间的分辨率差异、裁切偏移和轻微形变。
+- 文字与拟声词分割：通过 Koharu Layout 3 的 `apexD1` 模型识别对话文字和手绘拟声词，结合像素差异门控与降噪，尽量保留原始网点和线稿。
+- 交互式蒙版编辑：内置 PyQt6 画布编辑器，支持多图层切换、画笔涂抹与擦除、撤销重做以及自定义快捷键，结果可保存为 `.mrp` 工程文件。
+- 多格式导出：支持导出 PNG、JPG、WebP、原生分层 PSD 和分层目录，提供跳过、覆盖和版本化命名策略，中断后也可从断点继续。
+
+## 处理流程
+
+```mermaid
+flowchart LR
+    A["底图 / 顶图目录"] --> B["智能页面匹配 (ResNet50 / DINOv2)"]
+    B --> C["高精度几何对齐 (XFeat + RoMa V2)"]
+    C --> D["版面与墨迹分割 (Koharu apexD1)"]
+    D --> E["交互式画笔精修 (PyQt6 编辑器)"]
+    E --> F["多格式导出 (PNG / JPG / WebP / 分层 PSD / MRP)"]
 ```
 
-4. 如需离线校验模型完整性与 ONNX 加载状态，可运行：
+<details>
+<summary>展开查看编辑器默认快捷键速查表</summary>
 
-```bat
-start-rust.bat --check-models
-```
+#### 可自定义默认快捷键
 
-若要测试 DirectML GPU 后端：
+| 快捷键 | 功能 | 说明 |
+|---|---|---|
+| `Ctrl+Z` | 撤销 | 撤销上一笔 |
+| `Ctrl+Y` | 重做 | 恢复刚撤销的笔画 |
+| `Ctrl+Shift+S` | 工程另存为 | 另存为新的 `.mrp` 文件 |
+| `X` | 切换画笔黑白 | 在涂白（显示顶图）与涂黑（显示底图）之间切换 |
+| `[` | 缩小画笔 | 减小画笔直径 |
+| `]` | 放大画笔 | 增大画笔直径 |
+| `\` | 显示或隐藏蒙版 | 切换红色蒙版叠加显示 |
+| `0` | 适应窗口 | 让整页居中适应视口 |
 
-```bat
-start-rust.bat --check-models --directml
-```
+#### 固定快捷键
 
-> **旧 `AppData` 配置迁移**：启用强制便携后程序不再读取 `C:\Users\<用户名>\AppData\Roaming\MangaRemake\MangaRemakeGPUI\config\settings.json`。如需保留旧快捷键 / 主题 / 导出选项，请手动复制该文件到便携根目录的 `config\settings.json`。
-
-### 方式二：下载 Release 发布包（macOS）
-
-1. 解压 `manga-remake-ui-v*-macos-arm64.zip`（Apple Silicon，要求 macOS 13.4+；Intel Mac 暂未提供预编译包）。
-2. 将 `manga-remake-ui.app` 拖入「应用程序」。
-3. 首次打开若被 Gatekeeper 拦截（二进制为 ad-hoc 签名，未做 Apple 公证），右键 App →「打开」，或执行：
-   `xattr -dr com.apple.quarantine /Applications/manga-remake-ui.app`
-4. 首次启动会自动在后台下载缺失模型到 `.app` 所在目录的 `models/`（不会写入 `.app` 包内）；Koharu/RoMa 需本机 Python（建议用 venv）：`python3 -m venv ~/manga-venv && ~/manga-venv/bin/pip install torch torchvision rfdetr safetensors opencv-python-headless numpy einops rich`，然后 `export MANGA_LAYOUT_PYTHON=~/manga-venv/bin/python`。
-
-### 方式三：下载 Release 发布包（Linux x64）
-
-1. 解压 `manga-remake-ui-v*-linux-x64.tar.gz`，进入目录执行 `./start.sh`（需要 glibc 2.38+，即 Ubuntu 24.04+ / Debian 13+ / Fedora 39+ 等较新发行版）。
-2. 运行需要桌面环境提供 Vulkan 驱动与 Wayland/X11 会话（常见发行版默认满足；无头服务器不可用）。
-3. 模型同样首次启动自动下载到程序目录 `models/`；Koharu/RoMa 可创建 venv 后设置 `MANGA_LAYOUT_PYTHON=/path/to/venv/bin/python`。
-
-### Python 推理环境（Koharu / RoMa V2）
-
-Koharu 布局检测与 RoMa V2 分镜精校准需要 Python 环境。程序按以下优先级自动解析解释器：
-
-1. 环境变量 `MANGA_LAYOUT_PYTHON`
-2. 程序目录下的内置便携运行时 `python/`（Windows 发布包自带；**一旦存在即强制锁定**，内置环境损坏时明确报错而不回退宿主机 Conda/PATH）
-3. 开发模式回退：程序目录 `venv/` → `CONDA_PREFIX` → Conda `manga-env` → 系统 `PATH`
-
-所有推理子进程统一注入 `PYTHONNOUSERSITE=1`、`PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`，移除 `PYTHONHOME`/`PYTHONPATH`，内置运行时额外移除 `CONDA_PREFIX`/`CONDA_DEFAULT_ENV`/`VIRTUAL_ENV` 并将内置 `python/` 与 `python/Scripts` 置于 `PATH` 首位。
-
-所需依赖：`torch`、`rfdetr`、`safetensors`、`cv2`（`opencv-python-headless`）、`torchvision`、`numpy`、`einops`、`rich`（清单见 `scripts/portable-requirements.txt`）。首次启动时会在后台执行非阻塞环境体检，如有缺失将在状态栏提示。
-
-## 模型目录与 SHA-256 校验
-
-为避免违反第三方许可条款及减少仓库/发布包体积，**公开 Release 默认不包含约 1.45 GB 的第三方模型权重**（特别是包含 Meta DINOv3 自定义许可依赖的 `roma.pt` 以及 GPL-3.0 相关的 `ctd.onnx` 等）。请按需从各上游项目获取权重并放入 `models\` 目录，详情与分发合规说明请参阅 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。后续版本已移除旧普通模式及 `bubble_unet.onnx` / `mangajanai_x2.onnx`，本地旧权重可直接删除。
-
-全部模型校验和记录在 [`scripts/models.sha256`](scripts/models.sha256) 中：
-
-| 模型文件 | 大小（约） | SHA-256 前缀 | 用途 |
-|---|---:|---|---|
-| `models/koharu.safetensors` | 178 MB | `03de2f77281974f5...` | Koharu Layout HighRes 文字/气泡检测 |
-| `models/roma.pt` | 1,045 MB | `1557dec0d21b6236...` | RoMa V2 分镜级残余位移校准 |
-| `models/matcher_resnet50.onnx` | 89.6 MB | `5A3B21B18FEFFE13...` | ResNet50 页面匹配 |
-| `models/ctd.onnx` | 90 MB | `1A86ACE74961413C...` | Comic Text Detector 文字检测 |
-| `models/dinov2_vits14.onnx` | 84.4 MB | `6266C3CD72DB6953...` | DINOv2 特征匹配（可选） |
-| `models/xfeat_backbone.onnx` + `.data` | 2.7 MB | `86D7D549B380405F...` / `D4498528D37BF7C7...` | XFeat 几何特征提取 |
-
-## 编辑器快捷键
-
-| 快捷键 / 操作 | 功能 |
+| 快捷键 | 功能 |
 |---|---|
-| `鼠标左键拖动` | 按当前模式（涂白 / 涂黑）涂抹蒙版 |
-| `鼠标右键拖动` | 反向涂抹蒙版（涂白 ↔ 涂黑） |
-| `鼠标中键 / 左图拖动` | 平移视图（双图对照时同步平移） |
-| `鼠标滚轮` | 最高 1600% 鼠标指针锚定缩放（以光标为中心同步缩放） |
-| `「不透明度」滑条` | 0–100% 淡化对比（成图/蒙版与双图左侧顶图联动淡化，切到非成图时自动置灰禁用） |
-| `[` / `]` | 减小 / 增大画笔大小（步进 4px） |
-| `←` / `↑` · `→` / `↓` | 切换上一页 / 下一页（按当前列表顺序并同步滚动页码栏） |
-| `Ctrl+S` | 后台异步保存当前页面（右下角提示「导出中」） |
-| `Ctrl+Z` | 撤销上一步笔刷操作（脏矩形增量撤销） |
-| `\` | 切换蒙版叠加显示 |
-| `V` | 切换对比高清原图 |
-| `0` | 重置缩放与平移视图 |
-| `Esc` | 退出当前编辑视图 |
+| `Space` | 切换三图（仅编辑页） |
+| `← / → / ↑ / ↓` | 上一页 / 下一页 |
+| `Esc` | 返回重嵌页 |
 
-## 从源码构建
+</details>
 
-环境要求：Rust stable 工具链（Windows 推荐 MSVC + Windows SDK，以通过 `crates/manga-gui/build.rs` 调用 `rc.exe` 嵌入应用图标与版本信息）。
+## 下载与快速开始
 
-```bash
-# 检查工作区（锁定 Cargo.lock）
-cargo check --workspace --all-targets --locked
+公开发行版提供两个 Windows x64 便携骨架包，包内自带独立的 Python 3.12 运行时和全部依赖，不需要在本机预先安装 Python 或 CUDA Toolkit。发行包默认提供图形化自解压 `.exe`（无需安装 7-Zip，双击后选择解压目录，完成后运行里面的 `MangaRemake.exe`），同时也提供 `.7z` 压缩包供手动解压。
 
-# 构建 Release 可执行文件
-cargo build --release --locked
+| 版本 | 适用设备 | 说明 |
+|---|---|---|
+| CUDA 13.0 版 (`cu130`) | 支持 CUDA 13.0 驱动的 NVIDIA 显卡 | 推理速度最快。启动时会实测 GPU 推理是否可用，不可用时自动切回 CPU 并在状态栏说明原因；也可以用 `start.cmd --force-cpu` 或在设置页里手动关闭 GPU |
+| CPU 版 (`cpu`) | 没有 NVIDIA 独显或纯 CPU 环境 | 压缩包约 206 MiB，不带 CUDA 运行库 |
 
-# 运行全部单元测试
-cargo test --workspace --locked
+解压到任意本地目录就能直接运行，路径里有中文、空格或方括号都可以。便携版的配置、缓存和日志全部保存在解压目录的 `config/` 和 `logs/` 里，不会改动系统环境变量或注册表。
 
-# 代码静态检查
-cargo clippy --workspace --all-targets -- -W dead_code -W unused_imports
+## 安装必需模型（共 6 个文件）
+
+受第三方模型许可条款限制，公开骨架包里不附带模型权重。使用前需要准备下面这 6 个文件并放到 `models/` 目录中：
+
+| 文件名 | 精确大小（字节 / 约略） | 作用 | SHA-256 |
+|---|---|---|---|
+| `apexD1.safetensors` | `1,190,095,298`（约 1.11 GiB） | Koharu Layout 3 版面与文字/拟声词分割 | `540bcacd2f185a5427b02cb59c2652b2922eb27a81e6a45f5bc992c9070e54a6` |
+| `roma.pt` | `1,095,883,548`（约 1.02 GiB） | RoMa V2 稠密局部配准细化 | `1557dec0d21b62366465f7ff4d5fdf228cc695d0582e196ad2b80e05230828b7` |
+| `matcher_resnet50.onnx` | `93,950,654`（约 89.6 MiB） | 页面级初筛与 ResNet50 匹配特征 | `5a3b21b18feffe13ab2e939c16eae694236e9699e64046f3ea606ee017214bdb` |
+| `dinov2_vits14.onnx` | `88,513,997`（约 84.4 MiB） | DINOv2 ViT-S/14 语义匹配特征 | `6266c3cd72db6953cecdcbfeab9422a9f783d96f1a4e296ba70ffbac43b54a18` |
+| `xfeat_backbone.onnx` | `187,433`（约 183 KiB） | XFeat 轻量关键点特征主干 | `86d7d549b380405f208933efb5202e1584d9762f3a72e06e7ed81ca1436972e0` |
+| `xfeat_backbone.onnx.data` | `2,632,324`（约 2.51 MiB） | `xfeat_backbone.onnx` 外部权重（须同目录存放） | `d4498528d37bf7c737cce9c135f9b0340d828bab7dc808339e50553ac8c1b7d9` |
+
+### 安装方式
+
+1. 图形化模型管理器（推荐）：直接双击 `MangaRemake.exe`。检测到缺少或损坏的模型时，程序会自动打开模型管理窗口（平时也可以从设置页进入）。点击「下载缺失模型」即可一键自动下载全部 6 个必需模型，支持断点续传。如果访问 GitHub 或 Hugging Face 较慢，也可以点「导入文件夹」从本地导入，或者填写自定义 HTTPS 镜像地址（多个地址用分号隔开）。所有文件都会先核对字节数和 SHA-256，校验通过才写入 `models\`。
+2. 手动复制：把这 6 个文件直接复制到解压目录下的 `models\` 文件夹。
+3. 命令行安装：在解压目录执行以下命令，同样会做大小与 SHA-256 校验并原子替换：
+
+```cmd
+:: 从本地目录安装（支持扁平目录或含 models\ 子目录）
+start.cmd install-models --from "D:\path\to\your\models"
+
+:: 从兼容的 HTTPS 镜像基地址拉取安装（支持断点续传）
+start.cmd install-models --url "https://your-mirror.example/models"
 ```
 
-本地发布打包（Windows PowerShell，需要 `uv`、Visual Studio C++ 生成工具与可选 `7z`）：
+### 启动与校验命令
+
+```cmd
+:: 桌面启动（无黑框、带程序图标，缺模型时自动打开模型管理器）
+MangaRemake.exe
+
+:: 校验 6 个模型完整性与版本号
+start.cmd doctor
+
+:: 在桌面创建带程序图标的快捷方式（加 --here 则生成在当前目录）
+create-shortcut.cmd
+
+:: 保留控制台窗口查看实时输出（排障用）
+start-debug.cmd
+```
+
+双击 `MangaRemake.exe` 或不带参数运行 `start.cmd` 时，程序会走内置 `pythonw.exe` 无黑框启动；如果 6 个模型都命中本地校验缓存，会直接进主界面，不再弹出模型窗口。给 `start.cmd` 传子命令（如 `doctor`、`install-models`、`--force-cpu`）则会留在控制台同步执行。
+
+## 平台与设备支持
+
+| 平台 / 推理后端 | 状态 | 说明 |
+|---|---|---|
+| Windows x64 · NVIDIA CUDA 13.0 | 已验证 | 支持 `cu130` PyTorch 与 ONNX Runtime GPU |
+| Windows x64 · CPU | 已验证 | 独立 CPU 包及 `--force-cpu` 回退模式均已验证 |
+| Windows · DirectML | 已移除 | 2.0 纯 Python 版不再使用旧版 `DirectML.dll` |
+| macOS / Linux | 未验证 | 源码保留了基础路径判断，但暂未实机测试，也没有提供构建包 |
+
+## 实测性能参考
+
+以下数据来自 `Windows 11 x64`、`NVIDIA GeForce RTX 5070 Ti Laptop GPU` 上独立便携包的实测记录（完整对比见 [`docs/migration/release-matrix.md`](docs/migration/release-matrix.md)）：
+
+| 场景 / 指标 | CUDA 13.0 (`cu130`) | CPU (`--force-cpu`) | 说明 |
+|---|---:|---:|---|
+| 单页冷计算 | `1.5 ~ 1.6 s`（约 `40 页/分`） | `约 31 s` | 禁用阶段缓存的完整配准 + 分割耗时 |
+| 阶段缓存命中 | `1.35 ms` | `1.21 ms` | 复核、调整外扩或重导出时直接命中内存缓存 |
+| 模式切换（中位数） | `1.13 ms` | `1.09 ms` | 切换导出或蒙版视图模式 |
+| 画笔交互（P95） | `16.20 ms`（`60 FPS`） | 未单测 | 编辑器画笔实时涂抹与擦除响应 |
+
+## 从 1.x (Rust) 升级
+
+2.0 换成了纯 Python 运行时，移除了旧版 Rust 可执行文件和 `DirectML.dll`。1.x 导出的 `.mrp` 工程文件可以直接在 2.0 里打开并继续编辑；便携版的配置存在自身目录 `config/` 下，不会读写 1.x 的旧配置。
+
+## 常见问题
+
+### 启动时弹出模型管理窗口，或者提示缺少或损坏模型
+
+说明 `models\` 目录下的文件不齐或校验未通过。可以在模型管理窗口里一键下载全部 6 个必需模型，如果访问 GitHub 或 Hugging Face 较慢，也可以填写自定义 HTTPS 镜像地址或点「导入文件夹」导入本地文件，或者手动复制后运行 `start.cmd doctor`，确认输出里有 `"ok": true`。
+
+### 没有 NVIDIA 独显，或者显卡驱动太旧
+
+建议直接下载 CPU 版骨架包。如果已经下了 CUDA 版，启动器会自动探测 GPU 推理，不可用时自动切回 CPU 并在状态栏说明原因；也可以用 `start.cmd --force-cpu` 或在设置页关闭 GPU 加速。
+
+### 程序闪退或推理报错怎么反馈
+
+日志文件在解压目录的 `logs\app.log` 和 `logs\events.jsonl`。提 Issue 时把这两个文件和 `start.cmd doctor` 的输出一起附上即可。
+
+## 从源码运行与打包
+
+开发环境使用 `uv` 和 Python 3.12，以下命令都在 `manga-remake-py/` 目录下执行。
+
+### 1. 安装开发依赖（CUDA 与 CPU 二选一）
 
 ```powershell
-# 默认：cu130 全量离线便携包（7 模型 + 独立 Python + CRT + DirectML）
-powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1
+# NVIDIA CUDA 13.0
+uv sync --locked --no-install-project --extra desktop --extra inference-cu130 --extra dev
 
-# 按需切换 CUDA 后端 / 轻量骨架包 / 重新构建 Python / 压缩输出
-powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -PythonBackend cu128
-powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -SkipModels -SkipPython
-powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -PythonBackend cu130 -RebuildPython -Archive 7z
-
-# 单独构建/复用内置便携 Python 缓存（dist\python-cache\<backend>\）
-powershell -ExecutionPolicy Bypass -File scripts\build_portable_python.ps1 -Backend cu130
+# CPU
+uv sync --locked --no-install-project --extra desktop --extra inference --extra dev
 ```
 
-`-PythonBackend` 支持 `cu130`（默认，对齐已验证的 PyTorch CUDA 13.0）、`cu128`、`cu126` 与 `cpu`；旧 NVIDIA 驱动机器建议改用 `cu128` / `cu126` 或 `cpu`。脚本会将 MSVC App-Local CRT DLL 打入程序根目录、创建空的 `config/` 与 `logs/` 占位目录，并在剥离宿主机 `PATH`/`CONDA_*`/`PYTHON*` 且重定向 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE` 的沙箱中完成验收。
+### 2. 源码启动与测试
 
-> 网络较慢时可选用镜像加速：`build_portable_python.ps1` 支持 `-PythonInstallMirror <python-build-standalone 镜像>`、`-PyPiMirror <PyPI 镜像>` 与 `-TorchFindLinks <PyTorch wheel 平铺目录镜像>`（例如 `https://mirrors.aliyun.com/pytorch-wheels/cu130/`，使用 `--no-index --no-deps --find-links` 仅从该目录装 `torch` / `torchvision`，其余依赖仍由 PyPI 解析）。
+```powershell
+$env:PYTHONPATH = "src"
+.\.venv\Scripts\python.exe -m manga_remake --version
+.\.venv\Scripts\python.exe -m manga_remake doctor --models models
+.\.venv\Scripts\python.exe -m manga_remake gui --models models
 
-## 目录结构
-
-```text
-manga-remake-ui/
-├── Cargo.toml                 # Cargo Workspace 配置
-├── LICENSE                    # MIT 许可证（仓库自有代码）
-├── THIRD_PARTY_NOTICES.md     # 第三方代码、运行时与模型权重合规清单
-├── start-rust.bat             # Windows 独立启动与模型校验脚本
-├── assets/                    # 应用图标（app-icon.ico / app-icon.png）
-├── crates/
-│   ├── manga-core/            # 核心引擎：扫描拆页、配对、对齐、分割、导出与状态机
-│   └── manga-gui/             # GPUI 桌面界面：配对列表、BGRA 蒙版编辑器、设置页与 build.rs 图标嵌入
-├── scripts/                   # 模型导出/校验脚本、Koharu/RoMa 推理代码与发布打包脚本
-└── docs/                      # 发布说明、架构计划与示例配置
+# 单元测试与验证
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe tools/verify.py --profile fast
 ```
 
-## 许可与第三方致谢
+### 3. 构建双版便携骨架包
 
-- 仓库自有源码遵循 **[MIT License](LICENSE)**。
-- 第三方推理代码、模型权重与运行库（包括 Koharu Layout HighRes、RoMa V2、Meta DINOv3、RF-DETR、XFeat、Comic Text Detector、GPUI、ONNX Runtime、DirectML 等）适用各自许可协议，详见 **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**。
+```powershell
+# 1) 构建独立嵌入式 Python 运行时（按需二选一或全部构建）
+.\packaging\build_runtime.ps1 -Backend cu130
+.\packaging\build_runtime.ps1 -Backend cpu
 
+# 2) 组装无模型骨架包，自动编译 MangaRemake.exe、执行审计并生成校验文件（cu130 包约 1.9 GiB，在 GitHub Releases 2 GiB 单文件限制内）
+#    --archive sfx 生成图形化自解压 .exe（目标机器无需 7-Zip），--archive 7z 生成常规 .7z 压缩包
+.\.venv\Scripts\python.exe packaging\build.py --dest dist\v2.0.0\MangaRemake-2.0.0-win-x64-cu130 --runtime .local\runtime-cache\cu130 --backend cu130 --archive sfx
+.\.venv\Scripts\python.exe packaging\build.py --dest dist\v2.0.0\MangaRemake-2.0.0-win-x64-cpu --runtime .local\runtime-cache\cpu --backend cpu --archive sfx
+.\.venv\Scripts\python.exe packaging\build.py --dest dist\v2.0.0\MangaRemake-2.0.0-win-x64-cu130 --runtime .local\runtime-cache\cu130 --backend cu130 --archive 7z
+.\.venv\Scripts\python.exe packaging\build.py --dest dist\v2.0.0\MangaRemake-2.0.0-win-x64-cpu --runtime .local\runtime-cache\cpu --backend cpu --archive 7z
+
+# 3) 如果已有 .7z 压缩包，也可以直接包装为图形化自解压 .exe
+.\.venv\Scripts\python.exe packaging\build.py --wrap-sfx dist\v2.0.0\MangaRemake-2.0.0-win-x64-cu130.7z
+```
+
+## 开源许可与第三方声明
+
+本仓库的原创源码使用 MIT License（见 [`LICENSE`](LICENSE)）。Windows 便携发行包因为内置了 PyQt6 运行时，整体再分发适用 GPL-3.0（拥有商业 PyQt6/Qt 授权的情况除外）。公开发行包不包含模型权重，所有第三方依赖与上游模型条款详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
