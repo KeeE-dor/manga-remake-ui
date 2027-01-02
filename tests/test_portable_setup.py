@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from manga_remake.inference.downloader import build_mirror_candidates, install_models_from_url
-from manga_remake.inference.manifest import ModelSpec
+from manga_remake.inference.manifest import ModelSpec, load_models_manifest
 from manga_remake.inference.model_transfer import Cancelled, check_files, is_cached_ready, transfer
 from manga_remake.inference.startup import probe_acceleration
 
@@ -14,11 +14,28 @@ def spec(data=b"abcdef"):
     return ModelSpec("m.onnx", len(data), hashlib.sha256(data).hexdigest())
 
 
-def test_upstream_mapping_and_no_fictional_exports(monkeypatch):
+def test_upstream_mapping_covers_all_manifest_models(monkeypatch):
     monkeypatch.delenv("MANGA_MODEL_BASE_URL", raising=False)
-    assert build_mirror_candidates("apexD1.safetensors")[0].startswith("https://huggingface.co/mayocream/")
-    assert "Parskatt/RoMaV2" in build_mirror_candidates("roma.pt")[0]
-    assert not build_mirror_candidates("xfeat_backbone.onnx.data")
+    manifest = load_models_manifest()
+    onnx_models = {
+        "matcher_resnet50.onnx",
+        "dinov2_vits14.onnx",
+        "xfeat_backbone.onnx",
+        "xfeat_backbone.onnx.data",
+    }
+    for name in manifest:
+        candidates = build_mirror_candidates(name)
+        assert candidates, f"missing verified upstream URL for {name}"
+        url = candidates[0]
+        if name == "apexD1.safetensors":
+            assert url.startswith("https://huggingface.co/mayocream/")
+        elif name == "roma.pt":
+            assert url.startswith("https://github.com/Parskatt/RoMaV2/")
+        else:
+            assert name in onnx_models
+            assert "KeeE-dor/manga-remake-ui/releases/download/models-v1/" in url
+            assert url.startswith("https://")
+    assert build_mirror_candidates("unknown_custom.onnx") == []
 
 
 @pytest.mark.parametrize("status", [206, 200])

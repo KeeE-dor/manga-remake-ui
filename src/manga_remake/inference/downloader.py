@@ -17,10 +17,15 @@ from .manifest import (
     verify_model_file,
 )
 
-# Upstream names differ from our installed names. Never guess URLs for custom ONNX exports.
+# All 6 URLs are SHA-256 verified against models_manifest.json
+# (apexD1/roma.pt from upstream releases; 4 ONNX assets from KeeE-dor/manga-remake-ui models-v1 release).
 UPSTREAM = {
     "apexD1.safetensors": "https://huggingface.co/mayocream/koharu-layout-3-rc/resolve/main/apexD1.safetensors",
     "roma.pt": "https://github.com/Parskatt/RoMaV2/releases/download/v2.0.1/romav2.0.1.pt",
+    "matcher_resnet50.onnx": "https://github.com/KeeE-dor/manga-remake-ui/releases/download/models-v1/matcher_resnet50.onnx",
+    "dinov2_vits14.onnx": "https://github.com/KeeE-dor/manga-remake-ui/releases/download/models-v1/dinov2_vits14.onnx",
+    "xfeat_backbone.onnx": "https://github.com/KeeE-dor/manga-remake-ui/releases/download/models-v1/xfeat_backbone.onnx",
+    "xfeat_backbone.onnx.data": "https://github.com/KeeE-dor/manga-remake-ui/releases/download/models-v1/xfeat_backbone.onnx.data",
 }
 
 

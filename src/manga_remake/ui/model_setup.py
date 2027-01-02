@@ -128,7 +128,7 @@ class ModelDialog(QDialog):
         title = QLabel("准备模型" if startup else "模型管理")
         title.setStyleSheet("font-size:21px; font-weight:600")
         box.addWidget(title)
-        hint = QLabel("可直接尝试获取 apexD1 和 RoMa。其余 4 个 ONNX 相关文件需本地导入或提供镜像。\n"
+        hint = QLabel("点击「下载缺失模型」可直接自动下载全部 6 个必需模型（支持断点续传）；也可导入本地目录或填写自定义 HTTPS 镜像。\n"
                       "仅安装通过 SHA-256 校验的文件。")
         hint.setWordWrap(True)
         box.addWidget(hint)
