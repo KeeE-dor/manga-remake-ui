@@ -53,3 +53,8 @@ $env:PYTHONPATH = 'src'
 - [health-test-smoke.md](file:///D:/manga-remake/manga-remake-py/.agents/rules/health-test-smoke.md) — 改动后 `pytest` / `tools/verify.py` / 测试图集验证规范
 - [three-manga-benchmark.md](file:///D:/manga-remake/manga-remake-py/docs/testing/three-manga-benchmark.md) — 三本实测漫画库分级快测规范（T0–T4 路由、L1-Fast 15 页哨兵、138p CPU 缓存回放与 60p 终验盲测）
 - [git-commit-push.md](file:///D:/manga-remake/manga-remake-py/.agents/rules/git-commit-push.md) — Git 原子提交与推送规范
+
+## 本地工作目录
+
+- 新建实验、验收和临时脚本统一放入项目内的 `.local/runs/<任务名>/`，不要在外层目录创建临时副本。
+- `.local/benchmarks/` 保存只读基准和交接资料。共享队列使用主仓库的 `.local/parallel_queue/`。这些目录均不提交。
