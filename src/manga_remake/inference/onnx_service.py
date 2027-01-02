@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from time import perf_counter
 from typing import Any, Callable, Mapping
 
@@ -12,7 +13,7 @@ import numpy as np
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..pipeline.stage import CancelToken
 from .device import emit_inference_log, normalize_requested_device, select_ort_providers
-from .manifest import ModelSpec, load_models_manifest, resolve_models_dir, verify_model_file
+from .manifest import ModelSpec, load_models_manifest, model_path, resolve_models_dir, verify_model_file
 
 
 @dataclass(frozen=True)
@@ -101,7 +102,7 @@ def _default_session_factory(model_path: Path, providers: list[str], *, backgrou
     # Load the existing PyTorch CUDA DLLs before ORT resolves its CUDA provider.
     import sys
     if sys.platform == "win32" and "CUDAExecutionProvider" in providers:
-        import torch
+        import torch  # noqa: F401
     return ort.InferenceSession(str(model_path), providers=providers)
 
 
@@ -217,6 +218,7 @@ class OnnxSessionManager:
         self._session_factory = session_factory or _default_session_factory
         self._available_providers = available_providers
         self._run_smoke_test = bool(run_smoke_test)
+        self._lock = threading.RLock()
         self._sessions: dict[SessionKey, _CachedSession] = {}
         self.model_load_sec = 0.0
         self._load_counts: dict[SessionKey, int] = {}
@@ -323,40 +325,73 @@ class OnnxSessionManager:
         )
         fingerprint = f"{v_res.actual_size}:{v_res.actual_sha256}"
         key: SessionKey = (spec.model_id, fingerprint, req_dev, prec)
-        cached = self._sessions.get(key)
-        if cached is not None:
-            return cached
-        load_start = perf_counter()
-        session, actual_device, active_providers, warnings = self._create_session_with_policy(
-            v_res.path, spec, req_dev
-        )
-        if self._run_smoke_test:
-            dummy = np.zeros(spec.smoke_input_shape, dtype=np.float32)
-            out_names = _extract_output_names(session, spec)
-            raw_outs = session.run(out_names, {spec.input_name: dummy})
-            _validate_outputs(spec, out_names, raw_outs, expected_batch=spec.smoke_input_shape[0])
-        entry = _CachedSession(
-            key=key,
-            spec=spec,
-            session=session,
-            requested_device=req_dev,
-            actual_device=actual_device,
-            active_providers=tuple(active_providers),
-            warnings=tuple(warnings),
-        )
-        self.model_load_sec += perf_counter() - load_start
-        self._sessions[key] = entry
-        self._load_counts[key] = self._load_counts.get(key, 0) + 1
-        self._warnings.extend(warnings)
-        emit_inference_log(
-            "info",
-            "onnx_session_loaded",
-            model_id=spec.model_id,
-            requested_device=req_dev,
-            actual_device=actual_device,
-            providers=active_providers,
-        )
-        return entry
+        with self._lock:
+            cached = self._sessions.get(key)
+            if cached is not None:
+                return cached
+            load_start = perf_counter()
+            session, actual_device, active_providers, warnings = self._create_session_with_policy(
+                v_res.path, spec, req_dev
+            )
+            if self._run_smoke_test:
+                dummy = np.zeros(spec.smoke_input_shape, dtype=np.float32)
+                out_names = _extract_output_names(session, spec)
+                raw_outs = session.run(out_names, {spec.input_name: dummy})
+                _validate_outputs(spec, out_names, raw_outs, expected_batch=spec.smoke_input_shape[0])
+            entry = _CachedSession(
+                key=key,
+                spec=spec,
+                session=session,
+                requested_device=req_dev,
+                actual_device=actual_device,
+                active_providers=tuple(active_providers),
+                warnings=tuple(warnings),
+            )
+            self.model_load_sec += perf_counter() - load_start
+            self._sessions[key] = entry
+            self._load_counts[key] = self._load_counts.get(key, 0) + 1
+            self._warnings.extend(warnings)
+            emit_inference_log(
+                "info",
+                "onnx_session_loaded",
+                model_id=spec.model_id,
+                requested_device=req_dev,
+                actual_device=actual_device,
+                providers=active_providers,
+            )
+            return entry
+
+    def _rebuild_cpu_session(self, failed_entry: _CachedSession) -> _CachedSession:
+        spec = failed_entry.spec
+        m_path = model_path(self._models_dir, spec.filename)
+        with self._lock:
+            current = self._sessions.get(failed_entry.key)
+            if current is not None and current is not failed_entry and current.actual_device == "cpu":
+                return current
+            load_start = perf_counter()
+            session = self._session_factory(m_path, ["CPUExecutionProvider"])
+            active = _extract_active_providers(session, ["CPUExecutionProvider"])
+            if self._run_smoke_test:
+                dummy = np.zeros(spec.smoke_input_shape, dtype=np.float32)
+                out_names = _extract_output_names(session, spec)
+                raw_outs = session.run(out_names, {spec.input_name: dummy})
+                _validate_outputs(spec, out_names, raw_outs, expected_batch=spec.smoke_input_shape[0])
+            warning_tag = "gpu_runtime_fallback_cpu"
+            warnings = tuple(dict.fromkeys([*failed_entry.warnings, warning_tag]))
+            cpu_entry = _CachedSession(
+                key=failed_entry.key,
+                spec=spec,
+                session=session,
+                requested_device=failed_entry.requested_device,
+                actual_device="cpu",
+                active_providers=tuple(active),
+                warnings=warnings,
+            )
+            self.model_load_sec += perf_counter() - load_start
+            self._sessions[failed_entry.key] = cpu_entry
+            self._load_counts[failed_entry.key] = self._load_counts.get(failed_entry.key, 0) + 1
+            self._warnings.append(warning_tag)
+            return cpu_entry
 
     def run_batch(
         self,
@@ -400,43 +435,68 @@ class OnnxSessionManager:
         if cancel_token is not None:
             cancel_token.check_cancelled(spec.stage)
         out_names = _extract_output_names(cached.session, spec)
-        raw_outs = cached.session.run(out_names, feed)
+        try:
+            raw_outs = cached.session.run(out_names, feed)
+        except (EngineError, ValueError):
+            raise
+        except Exception as exc:
+            if (
+                not self._allow_cpu_fallback
+                or cached.actual_device == "cpu"
+                or cached.active_providers == ("CPUExecutionProvider",)
+            ):
+                raise
+            emit_inference_log(
+                "warning",
+                "onnx_runtime_fallback_cpu",
+                model_id=spec.model_id,
+                reason=type(exc).__name__,
+            )
+            cached = self._rebuild_cpu_session(cached)
+            out_names = _extract_output_names(cached.session, spec)
+            raw_outs = cached.session.run(out_names, feed)
         return _validate_outputs(spec, out_names, raw_outs, expected_batch=int(arr.shape[0]))
 
     def load_count(self, key: SessionKey | str) -> int:
-        if isinstance(key, str):
-            return sum(count for k, count in self._load_counts.items() if k[0] == key)
-        return self._load_counts.get(key, 0)
+        with self._lock:
+            if isinstance(key, str):
+                return sum(count for k, count in self._load_counts.items() if k[0] == key)
+            return self._load_counts.get(key, 0)
 
     def total_load_count(self) -> int:
-        return sum(self._load_counts.values())
+        with self._lock:
+            return sum(self._load_counts.values())
 
     def cached_count(self) -> int:
-        return len(self._sessions)
+        with self._lock:
+            return len(self._sessions)
 
     def release(self, key: SessionKey) -> bool:
-        return self._sessions.pop(key, None) is not None
+        with self._lock:
+            return self._sessions.pop(key, None) is not None
 
     def release_all(self) -> None:
-        self._sessions.clear()
+        with self._lock:
+            self._sessions.clear()
 
     def diagnostics(self) -> dict[str, Any]:
-        return {
-            "models_dir": str(self._models_dir),
-            "requested_device": self._requested_device,
-            "precision": self._precision,
-            "cached_count": self.cached_count(),
-            "total_load_count": self.total_load_count(),
-            "load_counts": {str(k): v for k, v in self._load_counts.items()},
-            "sessions": [
-                {
-                    "model_id": entry.spec.model_id,
-                    "requested_device": entry.requested_device,
-                    "actual_device": entry.actual_device,
-                    "active_providers": list(entry.active_providers),
-                    "warnings": list(entry.warnings),
-                }
-                for entry in self._sessions.values()
-            ],
-            "warnings": list(self._warnings),
-        }
+        with self._lock:
+            return {
+                "models_dir": str(self._models_dir),
+                "requested_device": self._requested_device,
+                "precision": self._precision,
+                "cached_count": self.cached_count(),
+                "total_load_count": self.total_load_count(),
+                "load_counts": {str(k): v for k, v in self._load_counts.items()},
+                "sessions": [
+                    {
+                        "model_id": entry.spec.model_id,
+                        "requested_device": entry.requested_device,
+                        "actual_device": entry.actual_device,
+                        "active_providers": list(entry.active_providers),
+                        "warnings": list(entry.warnings),
+                    }
+                    for entry in self._sessions.values()
+                ],
+                "warnings": list(self._warnings),
+            }

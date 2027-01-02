@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 import time
 from typing import Any, Callable
 
@@ -10,7 +11,7 @@ import numpy as np
 
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..pipeline.stage import CancelToken
-from .device import normalize_requested_device
+from .device import emit_inference_log, normalize_requested_device
 from .manifest import resolve_models_dir
 
 
@@ -128,6 +129,7 @@ class LayoutInferenceService:
         self._allow_cpu_fallback = bool(allow_cpu_fallback)
         self._detector_factory = detector_factory
         self._roma_loader = roma_loader
+        self._lock = threading.RLock()
         self._apex_detector: Any | None = None
         self._roma: Any | None = None
         from ..layout.runtime import LayoutRuntimeState
@@ -156,9 +158,10 @@ class LayoutInferenceService:
 
     @property
     def actual_device(self) -> str:
-        if self._apex_detector is not None and hasattr(self._apex_detector, "device"):
-            return str(self._apex_detector.device)
-        return self._actual_device
+        with self._lock:
+            if self._apex_detector is not None and hasattr(self._apex_detector, "device"):
+                return str(self._apex_detector.device)
+            return self._actual_device
 
     @property
     def models_dir(self) -> Path:
@@ -181,84 +184,88 @@ class LayoutInferenceService:
             raise EngineError(stage, ErrorCode.EXTERNAL_TOOL_FAILED, str(exc)) from exc
 
     def get_apex_detector(self) -> Any:
-        if self._apex_detector is not None:
+        with self._lock:
+            if self._apex_detector is not None:
+                return self._apex_detector
+            load_start = time.perf_counter()
+            from ..layout.apex_mask import resolve_apex_weights
+
+            weights = resolve_apex_weights(self._models_dir)
+            if self._detector_factory is not None:
+                resolved_dev = self._resolve_service_device(PipelineStage.SEGMENT)
+                self._apex_detector = self._detector_factory(weights)
+                if resolved_dev == "cpu" and getattr(self._apex_detector, "device", "cpu") != "cpu":
+                    if hasattr(self._apex_detector, "move_to"):
+                        self._apex_detector.move_to("cpu")
+                    self._apex_detector.device = "cpu"
+            else:
+                from ..layout import apex_runtime
+
+                try:
+                    self._apex_detector = apex_runtime.ApexDetector(
+                        weights,
+                        device=self._requested_device,
+                        allow_cpu_fallback=self._allow_cpu_fallback,
+                    )
+                except FileNotFoundError as exc:
+                    raise EngineError(
+                        PipelineStage.SEGMENT, ErrorCode.MISSING_MODEL, f"缺少 apexD1 权重文件: {weights}"
+                    ) from exc
+                except (ValueError, RuntimeError) as exc:
+                    raise EngineError(
+                        PipelineStage.SEGMENT, ErrorCode.EXTERNAL_TOOL_FAILED, str(exc)
+                    ) from exc
+            self.model_load_sec += time.perf_counter() - load_start
+            self.detector_load_count += 1
+            self._actual_device = str(getattr(self._apex_detector, "device", "cpu"))
             return self._apex_detector
-        load_start = time.perf_counter()
-        from ..layout.apex_mask import resolve_apex_weights
-
-        weights = resolve_apex_weights(self._models_dir)
-        if self._detector_factory is not None:
-            resolved_dev = self._resolve_service_device(PipelineStage.SEGMENT)
-            self._apex_detector = self._detector_factory(weights)
-            if resolved_dev == "cpu" and getattr(self._apex_detector, "device", "cpu") != "cpu":
-                if hasattr(self._apex_detector, "move_to"):
-                    self._apex_detector.move_to("cpu")
-                self._apex_detector.device = "cpu"
-        else:
-            from ..layout import apex_runtime
-
-            try:
-                self._apex_detector = apex_runtime.ApexDetector(
-                    weights,
-                    device=self._requested_device,
-                    allow_cpu_fallback=self._allow_cpu_fallback,
-                )
-            except FileNotFoundError as exc:
-                raise EngineError(
-                    PipelineStage.SEGMENT, ErrorCode.MISSING_MODEL, f"缺少 apexD1 权重文件: {weights}"
-                ) from exc
-            except (ValueError, RuntimeError) as exc:
-                raise EngineError(
-                    PipelineStage.SEGMENT, ErrorCode.EXTERNAL_TOOL_FAILED, str(exc)
-                ) from exc
-        self.model_load_sec += time.perf_counter() - load_start
-        self.detector_load_count += 1
-        self._actual_device = str(getattr(self._apex_detector, "device", "cpu"))
-        return self._apex_detector
 
     def get_roma(self) -> Any:
-        if self._roma is not None:
-            return self._roma
-        load_start = time.perf_counter()
-        root = self._root_for_layout()
-        if self._roma_loader is not None:
-            resolved_dev = self._resolve_service_device(PipelineStage.ALIGN)
-            self._roma = self._roma_loader(root)
-            self._runtime_state.roma_device = resolved_dev
-        else:
-            from ..layout import runtime
+        with self._lock:
+            if self._roma is not None:
+                return self._roma
+            load_start = time.perf_counter()
+            root = self._root_for_layout()
+            if self._roma_loader is not None:
+                resolved_dev = self._resolve_service_device(PipelineStage.ALIGN)
+                self._roma = self._roma_loader(root)
+                self._runtime_state.roma_device = resolved_dev
+            else:
+                from ..layout import runtime
 
-            try:
-                self._roma = runtime.create_roma_instance(
-                    root,
-                    target_device=self._requested_device,
-                    allow_cpu_fallback=self._allow_cpu_fallback,
+                try:
+                    self._roma = runtime.create_roma_instance(
+                        root,
+                        target_device=self._requested_device,
+                        allow_cpu_fallback=self._allow_cpu_fallback,
+                    )
+                except RuntimeError as exc:
+                    raise EngineError(
+                        PipelineStage.ALIGN, ErrorCode.EXTERNAL_TOOL_FAILED, str(exc)
+                    ) from exc
+                param = next(self._roma.parameters(), None) if hasattr(self._roma, "parameters") else None
+                self._runtime_state.roma_device = (
+                    param.device.type
+                    if param is not None
+                    else self._resolve_service_device(PipelineStage.ALIGN)
                 )
-            except RuntimeError as exc:
-                raise EngineError(
-                    PipelineStage.ALIGN, ErrorCode.EXTERNAL_TOOL_FAILED, str(exc)
-                ) from exc
-            param = next(self._roma.parameters(), None) if hasattr(self._roma, "parameters") else None
-            self._runtime_state.roma_device = (
-                param.device.type
-                if param is not None
-                else self._resolve_service_device(PipelineStage.ALIGN)
-            )
-        self.model_load_sec += time.perf_counter() - load_start
-        self.roma_load_count += 1
-        return self._roma
+            self.model_load_sec += time.perf_counter() - load_start
+            self.roma_load_count += 1
+            return self._roma
 
     def unload(self) -> None:
-        self._apex_detector = None
-        self._roma = None
-        self._runtime_state.roma_device = "cpu"
+        with self._lock:
+            self._apex_detector = None
+            self._roma = None
+            self._runtime_state.roma_device = "cpu"
 
     def release_all(self) -> None:
-        self.unload()
-        from ..layout import runtime
+        with self._lock:
+            self.unload()
+            from ..layout import runtime
 
-        if hasattr(runtime, "_release_cuda"):
-            runtime._release_cuda()
+            if hasattr(runtime, "_release_cuda"):
+                runtime._release_cuda()
 
     def predict_roma_correspondence(
         self,
@@ -269,23 +276,82 @@ class LayoutInferenceService:
         """Run RoMa correspondence and strictly validate `(H, W, 2)` warp & `(H, W)` confidence."""
         if cancel_token is not None:
             cancel_token.check_cancelled(PipelineStage.ALIGN)
-        from ..layout import align
+        import torch
+        from ..layout import align, runtime
 
         dev = self._resolve_service_device(PipelineStage.ALIGN)
-        _, pred = align._invoke_roma_on_device(
-            None,
-            base_rgb,
-            top_rgb,
-            self._root_for_layout(),
-            dev,
-            roma_loader=lambda _root: self.get_roma(),
-            runtime_state=self._runtime_state,
-        )
+        oom_error = torch.cuda.OutOfMemoryError
+
+        def _run_on(target_dev: str):
+            return align._invoke_roma_on_device(
+                None,
+                base_rgb,
+                top_rgb,
+                self._root_for_layout(),
+                target_dev,
+                roma_loader=lambda _root: self.get_roma(),
+                runtime_state=self._runtime_state,
+            )
+
+        try:
+            _, pred = _run_on(dev)
+        except oom_error as exc:
+            last_exc = exc
+            recovered = False
+            with self._lock:
+                detector = self._apex_detector
+                det_on_cuda = detector is not None and (
+                    getattr(detector, "_on_device", getattr(detector, "device", "cpu")) == "cuda"
+                )
+                if det_on_cuda:
+                    if hasattr(detector, "move_to"):
+                        detector.move_to("cpu")
+                    else:
+                        detector.device = "cpu"
+                    if hasattr(runtime, "_release_cuda"):
+                        runtime._release_cuda()
+                    self._runtime_state.keep_both_oom_disabled = True
+            if det_on_cuda:
+                try:
+                    _, pred = _run_on(dev)
+                    recovered = True
+                except oom_error as retry_exc:
+                    last_exc = retry_exc
+            if not recovered:
+                if not self._allow_cpu_fallback or dev == "cpu":
+                    raise EngineError(
+                        PipelineStage.ALIGN,
+                        ErrorCode.EXTERNAL_TOOL_FAILED,
+                        f"RoMa CUDA out of memory on {dev}: {last_exc}",
+                    ) from last_exc
+                emit_inference_log(
+                    "warning",
+                    "roma_oom_fallback_cpu",
+                    requested_device=dev,
+                    reason="cuda_oom",
+                )
+                with self._lock:
+                    if self._roma is not None and hasattr(self._roma, "to"):
+                        self._roma.to("cpu")
+                    self._runtime_state.roma_device = "cpu"
+                    if hasattr(runtime, "_release_cuda"):
+                        runtime._release_cuda()
+                dev = "cpu"
+                try:
+                    _, pred = _run_on("cpu")
+                except oom_error as cpu_exc:
+                    raise EngineError(
+                        PipelineStage.ALIGN,
+                        ErrorCode.EXTERNAL_TOOL_FAILED,
+                        f"RoMa out of memory on cpu fallback: {cpu_exc}",
+                    ) from cpu_exc
+
         warp = pred["warp_AB"].float().cpu().numpy().squeeze()
         confidence = pred["overlap_AB"].float().cpu().numpy().squeeze()
         del pred
         _validate_roma_outputs(warp, confidence)
-        self._actual_device = str(dev)
+        with self._lock:
+            self._actual_device = str(dev)
         if cancel_token is not None:
             cancel_token.check_cancelled(PipelineStage.ALIGN)
         return warp, confidence

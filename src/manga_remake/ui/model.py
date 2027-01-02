@@ -1,5 +1,6 @@
 """Stable selection, manual decisions and asynchronous work, independent of Qt."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ from ..application.workflow import Pair, Workspace
 from ..engines.match.assignment import assign, simple_match
 from ..engines.match.engine import preserve_locks
 from ..engines.match.manual import ManualPairs
-from ..domain.errors import PipelineStage
+from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..domain.types import MatchStatus
 from ..pipeline import CancelToken
 from ..pipeline.operations import Steps
@@ -433,6 +434,9 @@ class Tasks:
         ).strip().lower()
         self.work = self.current = None
         self._work_lock = threading.Lock()
+        self._score_cond = threading.Condition(self._work_lock)
+        self._score_refs: dict[int, int] = {}
+        self._closed = False
         self.stale = []
         self.progress = ""
 
@@ -448,11 +452,39 @@ class Tasks:
         if self.worker_mode != "process":
             return None
         with self._work_lock:
+            if self._closed:
+                return None
             if self.work is None:
                 self.work = self._new_workspace(cfg)
             return self.work if isinstance(self.work, RemoteWorkspace) else None
 
+    @contextmanager
+    def use_score_workspace(self, cfg):
+        work = None
+        with self._work_lock:
+            if not self._closed and self.worker_mode == "process":
+                if self.work is None:
+                    self.work = self._new_workspace(cfg)
+                if isinstance(self.work, RemoteWorkspace):
+                    work = self.work
+                    key = id(work)
+                    self._score_refs[key] = self._score_refs.get(key, 0) + 1
+        try:
+            yield work
+        finally:
+            if work is not None:
+                with self._score_cond:
+                    key = id(work)
+                    count = self._score_refs.get(key, 0) - 1
+                    if count <= 0:
+                        self._score_refs.pop(key, None)
+                        self._score_cond.notify_all()
+                    else:
+                        self._score_refs[key] = count
+
     def submit(self, name, cfg, run, done, *, preview_read=None):
+        if self._closed:
+            return False
         if self.current:
             if self.current[0] not in _PREVIEW_TASKS or name not in _PREVIEW_TASKS:
                 return False
@@ -475,15 +507,29 @@ class Tasks:
                 self.progress = f"{stage}   {i}/{total}"
         def task():
             old_work = None
-            with self._work_lock:
+            with self._score_cond:
+                if self._closed:
+                    raise EngineError(PipelineStage.ALIGN, ErrorCode.CANCELLED, "任务队列已关闭")
                 if self.work is None or self.work.runner.config.resource != cfg.resource:
                     old_work = self.work
                     self.work = self._new_workspace(cfg)
                 work = self.work
                 work.runner.config = cfg
                 work.runner.progress = notify
+                if old_work is not None:
+                    key = id(old_work)
+                    while self._score_refs.get(key, 0) > 0 and not self._closed:
+                        self._score_cond.wait(timeout=0.1)
+                closed = self._closed
             if old_work is not None:
-                old_work.close()
+                if closed and isinstance(old_work, RemoteWorkspace):
+                    old_work.abort()
+                else:
+                    old_work.close()
+            if closed:
+                if isinstance(work, RemoteWorkspace):
+                    work.abort()
+                raise EngineError(PipelineStage.ALIGN, ErrorCode.CANCELLED, "任务队列已关闭")
             return run(work, token, notify)
         if preview_read is None:
             future = self.pool.submit(task)
@@ -519,8 +565,10 @@ class Tasks:
     def close(self):
         self.cancel()
         self.stale.clear()
-        with self._work_lock:
+        with self._score_cond:
+            self._closed = True
             work, self.work = self.work, None
+            self._score_cond.notify_all()
         if work is not None:
             if isinstance(work, RemoteWorkspace):
                 work.abort()

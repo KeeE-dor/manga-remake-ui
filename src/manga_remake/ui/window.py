@@ -1802,7 +1802,7 @@ class Window(Editor, QMainWindow):
 
             self.status_bar.set_retry_count(len(self.retry_batch[0]) if self.retry_batch else 0)
         except Exception as exc:
-            if name == "rename" and "请手动恢复" in str(exc):
+            if name == "rename" and (getattr(exc, "needs_invalidate", False) or "请手动恢复" in str(exc)):
                 self.invalidate()
             self.fail(exc, task=name)
         finally:

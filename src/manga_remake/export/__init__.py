@@ -7,6 +7,8 @@ from PIL import Image, TiffImagePlugin
 
 from ..storage.files import encode_pool, image_bytes, json_bytes, opaque_mask
 
+_PSD_MAX_BYTES = 2 * 1024**3 - 1
+
 
 def _block(data):
     return pack(">I", len(data)) + data
@@ -74,6 +76,8 @@ def _intern_plane(unique_planes: list[np.ndarray], plane: np.ndarray) -> int:
 
 
 def _record(w, h, ascii_name, name, opacity, planes):
+    if len(ascii_name) > 255:
+        raise ValueError("PSD layer ASCII name exceeds 255 bytes")
     ids = (0, 1, 2, -2)[:len(planes)]
     rect = pack(">4i", 0, 0, h, w)
     channels = b"".join(
@@ -90,6 +94,8 @@ def _record(w, h, ascii_name, name, opacity, planes):
 
 
 def psd(layers):
+    if layers.flattened is None:
+        raise ValueError("Flattened image is required for PSD export")
     h, w = layers.base.shape[:2]
     if not (0 < max(h, w) <= 30000):
         raise ValueError("PSD dimensions exceed version 1 limits")
@@ -116,6 +122,13 @@ def psd(layers):
     )
     info_pad = info_len % 2
     layer_info_len = info_len + info_pad
+    total_bytes = (
+        48
+        + layer_info_len
+        + sum(len(lengths) + len(data) for lengths, data in comp_planes)
+    )
+    if layer_info_len > _PSD_MAX_BYTES or (4 + layer_info_len + 4) > 0xFFFFFFFF or total_bytes > _PSD_MAX_BYTES:
+        raise ValueError("PSD output exceeds version 1 2 GiB limit")
 
     out = bytearray()
     out += pack(">4sH6xHIIHH", b"8BPS", 1, 3, h, w, 8, 3)
@@ -151,15 +164,23 @@ ENCODERS = {
 
 
 def encode(array, fmt, output):
+    if array is None:
+        raise ValueError("Image array is required for encoding")
     if fmt not in ENCODERS:
         raise ValueError(f"Unsupported output {fmt}")
     return ENCODERS[fmt](array, output)
 
 
 def layered(layers, output):
-    parts = {"base.png": layers.base, "top.png": layers.top, "preview.png": layers.flattened}
-    if layers.mask is not None:
-        parts["mask.png"] = layers.mask
-    yield from encode_pool().map(lambda item: (item[0], encode(item[1], "png", output)), parts.items())
-    yield "manifest.json", json_bytes(dict(version=1, files=list(parts), width=layers.base.shape[1],
-                                         height=layers.base.shape[0], exporter_id=output.exporter_id))
+    if layers.flattened is None:
+        raise ValueError("Flattened image is required for layered export")
+
+    def _iter():
+        parts = {"base.png": layers.base, "top.png": layers.top, "preview.png": layers.flattened}
+        if layers.mask is not None:
+            parts["mask.png"] = layers.mask
+        yield from encode_pool().map(lambda item: (item[0], encode(item[1], "png", output)), parts.items())
+        yield "manifest.json", json_bytes(dict(version=1, files=list(parts), width=layers.base.shape[1],
+                                             height=layers.base.shape[0], exporter_id=output.exporter_id))
+
+    return _iter()

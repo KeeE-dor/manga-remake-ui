@@ -558,19 +558,32 @@ def _run_roma_match(base, top, root, detector, target_device, keep_both, roma_lo
             torch.set_float32_matmul_precision("highest")
         try:
             model, pred = _invoke_roma_on_device(model, base, top, root, target_device, roma_loader=roma_loader, runtime_state=runtime_state)
-        except torch.cuda.OutOfMemoryError:
-            if not keep_both:
-                raise
-            _log('warn', 'roma_oom_downgrade', device='cuda', reason='cuda_oom_offload_detector')
-            if runtime_state is not None:
-                runtime_state.keep_both_oom_disabled = True
-            else:
-                runtime._KEEP_BOTH_OOM_DISABLED = True
-            keep_both = False
-            if detector is not None and detector.device == 'cuda':
-                detector.move_to('cpu')
-            runtime._release_cuda()
-            model, pred = _invoke_roma_on_device(model, base, top, root, target_device, roma_loader=roma_loader, runtime_state=runtime_state)
+        except torch.cuda.OutOfMemoryError as oom_exc:
+            last_oom = oom_exc
+            oom_recovered = False
+            if keep_both:
+                _log('warn', 'roma_oom_downgrade', device='cuda', reason='cuda_oom_offload_detector')
+                if runtime_state is not None:
+                    runtime_state.keep_both_oom_disabled = True
+                else:
+                    runtime._KEEP_BOTH_OOM_DISABLED = True
+                keep_both = False
+                if detector is not None and getattr(detector, '_on_device', detector.device) == 'cuda':
+                    detector.move_to('cpu')
+                runtime._release_cuda()
+                try:
+                    model, pred = _invoke_roma_on_device(model, base, top, root, target_device, roma_loader=roma_loader, runtime_state=runtime_state)
+                    oom_recovered = True
+                except torch.cuda.OutOfMemoryError as retry_oom:
+                    last_oom = retry_oom
+            if not oom_recovered:
+                if not allow_cpu_fallback or target_device == 'cpu':
+                    raise last_oom
+                _log('warning', 'roma_oom_fallback_cpu', device=target_device, reason='cuda_oom')
+                if detector is not None and getattr(detector, '_on_device', detector.device) == 'cuda':
+                    detector.move_to('cpu')
+                _offload_roma_to_cpu(model, runtime_state=runtime_state)
+                model, pred = _invoke_roma_on_device(model, base, top, root, 'cpu', roma_loader=roma_loader, runtime_state=runtime_state)
         except (RuntimeError, TypeError, NotImplementedError) as _exc:
             if target_device != 'mps' or not allow_cpu_fallback:
                 raise

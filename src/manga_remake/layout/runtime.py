@@ -10,7 +10,9 @@ import os
 import sys
 import time
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 
 import torch
 
@@ -33,7 +35,8 @@ def _load_model_spec(name):
         data = json.loads(manifest_path.read_text(encoding='utf-8'))
         entry = data.get('models', {}).get(name, {})
         return int(entry['size']), str(entry['sha256']).strip().lower()
-    except Exception:
+    except Exception as exc:
+        _log('warning', 'model_manifest_fallback', filename=name, reason=type(exc).__name__)
         return default_size, default_sha
 
 
@@ -187,9 +190,6 @@ _ROMA = None
 _ROMA_DEVICE = 'cpu'
 
 
-from functools import wraps
-from threading import RLock
-
 _roma_lock = RLock()
 
 
@@ -219,7 +219,9 @@ def create_roma_instance(root, *, target_device=None, allow_cpu_fallback=True):
         from unittest.mock import patch
         vision_override = os.environ.get('MANGA_VISION_DIR', '').strip()
         lib = Path(vision_override) if vision_override else Path(__file__).resolve().parents[1] / 'vendor_vision'
-        sys.path.insert(0, str(lib / 'roma/src'))
+        roma_src = str(lib / 'roma/src')
+        if roma_src not in sys.path:
+            sys.path.insert(0, roma_src)
         from romav2 import RoMaV2
         resolved_dev = _resolve_device(target_device, allow_cpu_fallback=allow_cpu_fallback)
         _set_roma_device(resolved_dev)
@@ -248,6 +250,7 @@ def create_roma_instance(root, *, target_device=None, allow_cpu_fallback=True):
     return roma_model
 
 
+@serialized_roma
 def load_roma(root):
     """懒加载全局单例 RoMaV2；复用 create_roma_instance 保持与服务隔离实例一致。"""
     global _ROMA, _ROMA_DEVICE

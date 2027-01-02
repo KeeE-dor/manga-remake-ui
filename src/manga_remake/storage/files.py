@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from struct import pack
 import threading
+import time
 from uuid import uuid4
 
 import numpy as np
@@ -44,6 +45,18 @@ def digest(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
+def _retry_nt_replace(op):
+    if os.name != "nt":
+        return op()
+    for attempt in range(6):
+        try:
+            return op()
+        except PermissionError as exc:
+            if attempt == 5 or getattr(exc, "winerror", None) not in (5, 32, None):
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
 def atomic(path, data, previous=None):
     """Install with no-clobber semantics unless replacing a verified prior version."""
     path = Path(path)
@@ -58,13 +71,13 @@ def atomic(path, data, previous=None):
             raise OSError("Truncated atomic write")
         if previous is None:
             if os.name == "nt":
-                tmp.rename(path)
+                _retry_nt_replace(lambda: tmp.rename(path))
             else:
                 os.link(tmp, path)
         else:
             if path.is_symlink() or digest(path) != previous:
                 raise FileExistsError(path.name)
-            os.replace(tmp, path)
+            _retry_nt_replace(lambda: os.replace(tmp, path))
         log("info", "file_committed", suffix=path.suffix, size=len(data))
     except OSError as exc:
         log("error", "commit_failed", reason=type(exc).__name__, suffix=path.suffix)
@@ -228,16 +241,38 @@ def open_project(path, *, expected_digest=None, expected_raw=None):
             raise ValueError("Project checksum mismatch")
         if stream.read(1):
             raise ValueError("Trailing MRP bytes")
-    meta = dict(line.split("=", 1) for line in header.decode().splitlines() if "=" in line)
+    try:
+        header_text = header.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Invalid MRP header encoding") from exc
+    meta = dict(line.split("=", 1) for line in header_text.splitlines() if "=" in line)
+    if "version" in meta and meta["version"] != "1":
+        raise ValueError(f"Unsupported MRP version: {meta['version']}")
     if meta.get("raw_region", "full") != "full":
         raise ValueError("不支持非整页工程，请使用原版本打开")
-    raw = Path(meta.get("raw_path", ""))
-    if expected_raw is not None and (
-        raw != expected_raw.path.resolve()
-        or meta.get("raw_sha256") != expected_raw.content_fingerprint
-        or meta.get("raw_region") != REGION[expected_raw.region]
-    ):
-        raise ValueError("Project does not match selected source")
+    raw_str = meta.get("raw_path", "").strip()
+    if expected_raw is None:
+        if not raw_str:
+            raise ValueError("Missing MRP raw_path")
+        if raw_str.startswith(("\\\\", "//")):
+            raise ValueError("Unsafe UNC raw_path in MRP")
+        raw = Path(raw_str)
+        if not raw.is_absolute() and ".." in raw.parts:
+            raise ValueError("Unsafe relative raw_path in MRP")
+    else:
+        raw = Path(raw_str)
+        if (
+            raw != expected_raw.path.resolve()
+            or meta.get("raw_sha256") != expected_raw.content_fingerprint
+            or meta.get("raw_region") != REGION[expected_raw.region]
+        ):
+            raise ValueError("Project does not match selected source")
+    try:
+        size = (int(meta.get("width", 0)), int(meta.get("height", 0)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid MRP dimensions") from exc
+    if size[0] <= 0 or size[1] <= 0:
+        raise ValueError("Invalid MRP dimensions")
     if not raw.is_absolute():
         raw = path.parent / raw
     if not raw.is_file():
@@ -251,7 +286,6 @@ def open_project(path, *, expected_digest=None, expected_raw=None):
         log("warning", "project_original_unverified", reason="legacy_no_fingerprint")
         fingerprint = digest(raw)
     page = PageRef("raw", raw.name, raw.stem, fingerprint, path=raw)
-    size = (int(meta.get("width", 0)), int(meta.get("height", 0)))
 
     def read_base():
         try:

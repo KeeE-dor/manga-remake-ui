@@ -7,12 +7,19 @@ from typing import TYPE_CHECKING, Iterable
 from uuid import uuid4
 
 from ..domain.types import MatchStatus
-from ..storage.files import digest, log
+from ..storage.files import _retry_nt_replace, atomic, digest, json_bytes, log
 
 if TYPE_CHECKING:
     from .workflow import Pair
 
 _FIXTURE_ROOT = Path(__file__).resolve().parents[3] / '测试图集'
+
+
+class RenameRollbackError(OSError):
+    def __init__(self, message: str, *, failures: list[str] | tuple[str, ...] = ()):
+        super().__init__(message)
+        self.failures = tuple(failures)
+        self.needs_invalidate = True
 
 
 class _RenamePlan(dict[Path, Path]):
@@ -67,7 +74,7 @@ def plan_renames(pairs: Iterable[Pair]) -> dict[Path, Path]:
 def _move(src: Path, dst: Path) -> None:
     # Path.rename replaces an existing target silently on POSIX, unlike Windows.
     if os.name == 'nt':
-        src.rename(dst)
+        _retry_nt_replace(lambda: src.rename(dst))
         return
     os.link(src, dst, follow_symlinks=False)
     try:
@@ -88,6 +95,16 @@ def apply_renames(plan: dict[Path, Path]) -> None:
         if digest(path) != fingerprint:
             raise ValueError(f"文件内容已变化，请重新匹配：{path}")
     staged = {src: src.with_name(f'.{uuid4().hex}.tmp') for src in plan}
+    journal_path = plan.moves[0][0].parent / '.manga-remake-rename-journal.json'
+    journal = {
+        'version': 1,
+        'entries': [
+            {'source': str(src), 'temp': str(staged[src]), 'target': str(dst)}
+            for src, dst in plan.moves
+        ],
+    }
+    previous_journal = digest(journal_path) if journal_path.is_file() else None
+    atomic(journal_path, json_bytes(journal), previous=previous_journal)
     undo = []
     try:
         for src, tmp in staged.items():
@@ -105,6 +122,11 @@ def apply_renames(plan: dict[Path, Path]) -> None:
                 failures.append(f"{current} → {original}: {error}")
         log("error", "top_rename_failed", rollback_errors=len(failures))
         if failures:
-            raise OSError(f"重命名失败：{exc}。请手动恢复：" + "；".join(failures)) from exc
+            raise RenameRollbackError(
+                f"重命名失败：{exc}。请手动恢复：" + "；".join(failures),
+                failures=failures,
+            ) from exc
+        journal_path.unlink(missing_ok=True)
         raise OSError(f"重命名失败，已还原：{exc}") from exc
+    journal_path.unlink(missing_ok=True)
     log("info", "top_rename_completed", files=len(plan))

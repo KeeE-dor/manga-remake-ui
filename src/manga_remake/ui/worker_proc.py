@@ -527,6 +527,120 @@ class _DeviceStub:
     actual_device: str = ""
 
 
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _PROCESS_SET_QUOTA = 0x0100
+    _PROCESS_TERMINATE = 0x0001
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    def _win32_kernel32():
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        return k32
+
+    _KERNEL32 = _win32_kernel32()
+else:
+    _KERNEL32 = None
+
+
+def _close_job_handle(handle: int | None) -> None:
+    if sys.platform != "win32" or not handle or _KERNEL32 is None:
+        return
+    try:
+        _KERNEL32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _attach_kill_on_close_job(pid: int | None) -> int | None:
+    if sys.platform != "win32" or not pid or _KERNEL32 is None:
+        return None
+    job: int | None = None
+    proc_handle: int | None = None
+    try:
+        job = _KERNEL32.CreateJobObjectW(None, None)
+        if not job:
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not _KERNEL32.SetInformationJobObject(
+            job,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        proc_handle = _KERNEL32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
+        if not proc_handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not _KERNEL32.AssignProcessToJobObject(job, proc_handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        handle = int(job)
+        job = None
+        return handle
+    except Exception as exc:
+        log("warning", "worker_job_object_failed", pid=pid, reason=str(exc))
+        return None
+    finally:
+        if proc_handle:
+            try:
+                _KERNEL32.CloseHandle(proc_handle)
+            except Exception:
+                pass
+        if job:
+            _close_job_handle(job)
+
+
 class WorkerProcessClient:
     """Manages one lazy persistent inference worker process with cancel & crash recovery."""
 
@@ -534,11 +648,13 @@ class WorkerProcessClient:
         self._trusted = tuple((ext.folder, ext.name, ext.version) for ext in extensions)
         self._models_dir = models_dir
         self._cancel_timeout_sec = float(cancel_timeout_sec)
+        self._idle_timeout_sec = 5.0
         self._state_lock = threading.Lock()
         self._closed = False
         self._proc: multiprocessing.Process | None = None
         self._sock: socket.socket | None = None
         self._stderr_log: Path | None = None
+        self._job_handle: int | None = None
         self._starting_srv: socket.socket | None = None
         self._starting_proc: multiprocessing.Process | None = None
         self._starting_conn: socket.socket | None = None
@@ -612,6 +728,7 @@ class WorkerProcessClient:
         stderr_log: Path | None = None
         conn: socket.socket | None = None
         proc = None
+        job_handle: int | None = None
         try:
             srv.bind(("127.0.0.1", 0))
             port = srv.getsockname()[1]
@@ -633,6 +750,12 @@ class WorkerProcessClient:
                 self._starting_srv = srv
                 self._starting_proc = proc
             proc.start()
+            job_handle = _attach_kill_on_close_job(proc.pid)
+            with self._state_lock:
+                if self._closed:
+                    raise EngineError(PipelineStage.ALIGN, ErrorCode.CANCELLED, "推理子进程已关闭")
+                self._job_handle = job_handle
+                job_handle = None
             conn, _ = srv.accept()
             with self._state_lock:
                 if self._closed:
@@ -656,7 +779,12 @@ class WorkerProcessClient:
                 self._starting_srv = None
                 self._starting_proc = None
                 self._starting_conn = None
+                owned_job = self._job_handle if self._proc is None else None
+                if owned_job is not None:
+                    self._job_handle = None
                 closed = self._closed
+            _close_job_handle(job_handle)
+            _close_job_handle(owned_job)
             self._close_sock(conn, shutdown=True)
             self._kill_proc(proc, timeout=3.0)
             self.last_stderr_tail = _read_and_remove_stderr_log(stderr_log)
@@ -682,22 +810,26 @@ class WorkerProcessClient:
 
     def _cleanup_dead(self) -> tuple[int | None, str]:
         with self._state_lock:
-            proc, sock, log_path = self._proc, self._sock, self._stderr_log
+            proc, sock, log_path, job_handle = self._proc, self._sock, self._stderr_log, self._job_handle
             self._proc = None
             self._sock = None
             self._stderr_log = None
+            self._job_handle = None
         self._req_seq = 0
         self._close_sock(sock)
         rc: int | None = None
-        if proc is not None:
-            proc.join(timeout=0.1)
-            if proc.is_alive():
-                proc.terminate()
-                proc.join(timeout=0.5)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=2.0)
-            rc = proc.exitcode
+        try:
+            if proc is not None:
+                proc.join(timeout=0.1)
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=0.5)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=2.0)
+                rc = proc.exitcode
+        finally:
+            _close_job_handle(job_handle)
         if log_path is not None:
             self.last_stderr_tail = _read_and_remove_stderr_log(log_path)
         return rc, self.last_stderr_tail
@@ -790,7 +922,12 @@ class WorkerProcessClient:
                 return None
             self._req_seq += 1
             req_id = self._req_seq
+            prev_timeout: float | None = None
+            restore_timeout = False
             try:
+                prev_timeout = sock.gettimeout()
+                restore_timeout = True
+                sock.settimeout(self._idle_timeout_sec)
                 self._send({**payload, "req_id": req_id})
                 reply = self._wait_reply(sock, req_id, None, None)
             except (TimeoutError, socket.timeout, EOFError, OSError, ValueError, pickle.UnpicklingError) as exc:
@@ -803,6 +940,12 @@ class WorkerProcessClient:
                     stderr_tail=tail,
                 )
                 return None
+            finally:
+                if restore_timeout and self._sock is sock:
+                    try:
+                        sock.settimeout(prev_timeout)
+                    except OSError:
+                        pass
             return reply["data"] if reply.get("ok") else None
         finally:
             self._request_lock.release()
@@ -818,22 +961,25 @@ class WorkerProcessClient:
     def abort(self) -> None:
         with self._state_lock:
             self._closed = True
-            proc, sock, log_path = self._proc, self._sock, self._stderr_log
+            proc, sock, log_path, job_handle = self._proc, self._sock, self._stderr_log, self._job_handle
             self._proc = None
             self._sock = None
             self._stderr_log = None
+            self._job_handle = None
             starting_srv, self._starting_srv = self._starting_srv, None
             starting_proc, self._starting_proc = self._starting_proc, None
             starting_conn, self._starting_conn = self._starting_conn, None
         self._req_seq = 0
         self._cleanup_starting(starting_srv, starting_proc, starting_conn)
         if proc is None:
+            _close_job_handle(job_handle)
             _read_and_remove_stderr_log(log_path)
             return
         self._close_sock(sock, shutdown=True)
         try:
             self._kill_proc(proc, timeout=2.0)
         finally:
+            _close_job_handle(job_handle)
             if log_path is not None:
                 self.last_stderr_tail = _read_and_remove_stderr_log(log_path)
             log("info", "inference_worker_aborted", pid=proc.pid)
@@ -841,22 +987,25 @@ class WorkerProcessClient:
     def close(self) -> None:
         with self._state_lock:
             self._closed = True
-            proc, sock, log_path = self._proc, self._sock, self._stderr_log
+            proc, sock, log_path, job_handle = self._proc, self._sock, self._stderr_log, self._job_handle
             self._proc = None
             self._sock = None
             self._stderr_log = None
+            self._job_handle = None
             starting_srv, self._starting_srv = self._starting_srv, None
             starting_proc, self._starting_proc = self._starting_proc, None
             starting_conn, self._starting_conn = self._starting_conn, None
         self._req_seq = 0
         self._cleanup_starting(starting_srv, starting_proc, starting_conn)
         if proc is None:
+            _close_job_handle(job_handle)
             if log_path is not None:
                 _read_and_remove_stderr_log(log_path)
             return
         try:
             if proc.is_alive() and sock is not None:
                 with self._write_lock:
+                    sock.settimeout(2.0)
                     _write_frame(sock, {"cmd": "shutdown"})
                 proc.join(timeout=5.0)
             if proc.is_alive():
@@ -869,6 +1018,7 @@ class WorkerProcessClient:
             self._kill_proc(proc, timeout=2.0)
         finally:
             self._close_sock(sock)
+            _close_job_handle(job_handle)
             if log_path is not None:
                 _read_and_remove_stderr_log(log_path)
             log("info", "inference_worker_closed", pid=proc.pid)

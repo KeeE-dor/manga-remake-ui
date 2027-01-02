@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 
 ROOT = Path(__file__).resolve().parent
 MAX_LOG_BYTES = 10 * 1024 * 1024
@@ -89,16 +90,55 @@ def setup(*, force_cpu: bool = False, qt_scale: str = "") -> Path:
     return ROOT
 
 
+_ROTATE_LOCK = threading.RLock()
+_VALUE_FLAGS = frozenset({
+    "--models",
+    "--settings",
+    "--qt-scale",
+    "--log-level",
+    "--trust-plugin",
+    "--preset",
+    "--out",
+    "--plan",
+    "--raw",
+    "--top",
+    "--strategy",
+    "--mode",
+    "--format",
+    "--policy",
+    "--action",
+})
+
+
+def _is_gui_command(argv: list[str]) -> bool:
+    if len(argv) <= 1:
+        return True
+    idx = 1
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            return idx + 1 < len(argv) and argv[idx + 1] == "gui"
+        if arg in _VALUE_FLAGS:
+            idx += 2
+            continue
+        if arg.startswith("-"):
+            idx += 1
+            continue
+        return arg == "gui"
+    return False
+
+
 def _rotate_if_needed(path: Path, incoming: int) -> None:
-    if not path.is_file() or path.stat().st_size + incoming <= MAX_LOG_BYTES:
-        return
-    oldest = path.with_name(f"{path.name}.{MAX_ROTATED}")
-    oldest.unlink(missing_ok=True)
-    for idx in range(MAX_ROTATED - 1, 0, -1):
-        src = path.with_name(f"{path.name}.{idx}")
-        if src.is_file():
-            src.replace(path.with_name(f"{path.name}.{idx + 1}"))
-    path.replace(path.with_name(f"{path.name}.1"))
+    with _ROTATE_LOCK:
+        if not path.is_file() or path.stat().st_size + incoming <= MAX_LOG_BYTES:
+            return
+        oldest = path.with_name(f"{path.name}.{MAX_ROTATED}")
+        oldest.unlink(missing_ok=True)
+        for idx in range(MAX_ROTATED - 1, 0, -1):
+            src = path.with_name(f"{path.name}.{idx}")
+            if src.is_file():
+                src.replace(path.with_name(f"{path.name}.{idx + 1}"))
+        path.replace(path.with_name(f"{path.name}.1"))
 
 
 class RotatingLogSink:
@@ -108,40 +148,50 @@ class RotatingLogSink:
         self._dir = log_dir
         self._max_level = LEVEL_ORDER.get(level, LEVEL_ORDER["info"])
         self._buf = ""
+        self._lock = threading.RLock()
 
     def write(self, chunk: str) -> int:
-        sys.__stderr__.write(chunk)
-        self._buf += chunk
-        while "\n" in self._buf:
-            line, self._buf = self._buf.split("\n", 1)
-            self._handle_line(line)
-        return len(chunk)
+        with self._lock:
+            if sys.__stderr__ is not None:
+                sys.__stderr__.write(chunk)
+            self._buf += chunk
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                self._handle_line(line)
+            return len(chunk)
 
     def flush(self) -> None:
-        if self._buf:
-            self._handle_line(self._buf)
-            self._buf = ""
-        sys.__stderr__.flush()
+        with self._lock:
+            if self._buf:
+                self._handle_line(self._buf)
+                self._buf = ""
+            if sys.__stderr__ is not None:
+                sys.__stderr__.flush()
+
+    def close(self) -> None:
+        self.flush()
 
     def _handle_line(self, line: str) -> None:
-        if not line.startswith(("@KHL_LOG ", "@INFER_LOG ")):
-            return
-        try:
-            record = json.loads(line.split(" ", 1)[1])
-        except ValueError:
-            return
-        rec_level = str(record.get("level", "info")).lower()
-        if LEVEL_ORDER.get(rec_level, 3) > self._max_level or self._max_level == 0:
-            return
-        ts = record.setdefault("ts", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
-        jsonl_line = json.dumps(record, ensure_ascii=False) + "\n"
-        text_line = f"{ts} {rec_level.upper():<5} {record.get('event', '')}\n"
-        for filename, payload in (("events.jsonl", jsonl_line), ("app.log", text_line)):
-            target = self._dir / filename
-            encoded = payload.encode("utf-8")
-            _rotate_if_needed(target, len(encoded))
-            with target.open("ab") as out:
-                out.write(encoded)
+        with self._lock:
+            if not line.startswith(("@KHL_LOG ", "@INFER_LOG ")):
+                return
+            try:
+                record = json.loads(line.split(" ", 1)[1])
+            except ValueError:
+                return
+            rec_level = str(record.get("level", "info")).lower()
+            if LEVEL_ORDER.get(rec_level, 3) > self._max_level or self._max_level == 0:
+                return
+            ts = record.setdefault("ts", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+            jsonl_line = json.dumps(record, ensure_ascii=False) + "\n"
+            text_line = f"{ts} {rec_level.upper():<5} {record.get('event', '')}\n"
+            self._dir.mkdir(parents=True, exist_ok=True)
+            for filename, payload in (("events.jsonl", jsonl_line), ("app.log", text_line)):
+                target = self._dir / filename
+                encoded = payload.encode("utf-8")
+                _rotate_if_needed(target, len(encoded))
+                with target.open("ab") as out:
+                    out.write(encoded)
 
     def __getattr__(self, key: str):
         return getattr(sys.__stderr__, key)
@@ -167,7 +217,7 @@ def _probe_runtime() -> str:
     import cv2
     import onnxruntime as ort
     from PyQt6.QtWidgets import QApplication
-    from manga_remake.ui.window import Window
+    from manga_remake.ui.window import Window  # noqa: F401
 
     if not ort.get_available_providers() or not cv2.__version__ or not torch.__version__:
         raise RuntimeError("Incomplete inference runtime")
@@ -197,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     sys.argv = cleaned_argv
     if len(sys.argv) == 1:
         sys.argv.append("gui")
-    if sys.argv[1] == "gui":
+    if _is_gui_command(sys.argv):
         models_dir = _resolve_cli_models(sys.argv)
         missing = _missing_models(models_dir)
         if missing:

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Any
 
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
@@ -19,6 +20,7 @@ COMPANION_FILES: dict[str, tuple[str, ...]] = {
 }
 
 _SHA_CACHE: dict[tuple[str, int, int], str] = {}
+_SHA_CACHE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -106,8 +108,11 @@ def compute_sha256_cached(path: Path, chunk_size: int = 1024 * 1024) -> tuple[in
     size = int(stat.st_size)
     canonical = str(path.resolve())
     cache_key = (canonical, int(stat.st_mtime_ns), size)
-    if size >= CACHE_SIZE_THRESHOLD_BYTES and cache_key in _SHA_CACHE:
-        return size, _SHA_CACHE[cache_key]
+    if size >= CACHE_SIZE_THRESHOLD_BYTES:
+        with _SHA_CACHE_LOCK:
+            cached = _SHA_CACHE.get(cache_key)
+        if cached is not None:
+            return size, cached
     digest = hashlib.sha256()
     with path.open("rb") as fh:
         while True:
@@ -117,13 +122,15 @@ def compute_sha256_cached(path: Path, chunk_size: int = 1024 * 1024) -> tuple[in
             digest.update(buf)
     hex_digest = digest.hexdigest().lower()
     if size >= CACHE_SIZE_THRESHOLD_BYTES:
-        _SHA_CACHE[cache_key] = hex_digest
+        with _SHA_CACHE_LOCK:
+            _SHA_CACHE[cache_key] = hex_digest
     return size, hex_digest
 
 
 def clear_sha256_cache() -> None:
     """Clear the in-process SHA-256 cache."""
-    _SHA_CACHE.clear()
+    with _SHA_CACHE_LOCK:
+        _SHA_CACHE.clear()
 
 
 def _check_single_file(

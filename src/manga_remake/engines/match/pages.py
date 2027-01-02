@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import file_digest, sha256
+from io import BytesIO
 import os
 from pathlib import Path
 import re
@@ -132,15 +133,60 @@ def fingerprint_pages(pages, candidates, token):
     return tuple(map(verified, pages)), tuple(map(verified, candidates))
 
 
+def _cv2_to_rgb(cv2, raw):
+    if raw.size == 0:
+        return None
+    if raw.dtype == np.uint16:
+        raw = (raw >> 8).astype(np.uint8)
+    if raw.dtype != np.uint8:
+        return None
+    if raw.ndim == 3 and raw.shape[2] == 3:
+        return np.ascontiguousarray(cv2.cvtColor(raw, cv2.COLOR_BGR2RGB))
+    if raw.ndim == 2:
+        return np.ascontiguousarray(cv2.cvtColor(raw, cv2.COLOR_GRAY2RGB))
+    if raw.ndim == 3 and raw.shape[2] == 4:
+        bgr = raw[:, :, :3].astype(np.uint16)
+        alpha = raw[:, :, 3:4].astype(np.uint16)
+        composited = ((bgr * alpha + 255 * (255 - alpha) + 127) // 255).astype(np.uint8)
+        return np.ascontiguousarray(cv2.cvtColor(composited, cv2.COLOR_BGR2RGB))
+    return None
+
+
+def _pillow_to_rgb(data):
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data)) as img:
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                rgb_img = bg
+            else:
+                rgb_img = img.convert("RGB")
+            arr = np.asarray(rgb_img, dtype=np.uint8)
+    except (OSError, ValueError, SyntaxError, EOFError) as exc:
+        raise EngineError(PipelineStage.MATCH, ErrorCode.IO, "Page decode failed") from exc
+    if arr.ndim != 3 or arr.shape[2] != 3 or arr.size == 0:
+        raise EngineError(PipelineStage.MATCH, ErrorCode.IO, "Page decode failed")
+    return np.ascontiguousarray(arr)
+
+
 def load_rgb(page):
     import cv2
+
     data = page.path.read_bytes()
     if sha256(data).hexdigest() != page.content_fingerprint:
         raise EngineError(PipelineStage.MATCH, ErrorCode.INPUT_CHANGED, "Input changed since scan")
-    rgb = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
-    if rgb is None:
-        raise EngineError(PipelineStage.MATCH, ErrorCode.IO, "Page decode failed")
-    return cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+    raw = cv2.imdecode(
+        np.frombuffer(data, np.uint8),
+        cv2.IMREAD_UNCHANGED | cv2.IMREAD_IGNORE_ORIENTATION,
+    )
+    if raw is not None:
+        rgb = _cv2_to_rgb(cv2, raw)
+        if rgb is not None:
+            return rgb
+    return _pillow_to_rgb(data)
 
 
 def _normalize(text):

@@ -28,8 +28,9 @@ class ApexDetector:
         t0 = time.perf_counter()
         weight_path = Path(weights)
         verify_file_integrity(weight_path, APEX_D1_SIZE, APEX_D1_SHA256)
-        self._allow_cpu_fallback = bool(allow_cpu_fallback)
-        self.device = _resolve_device(device, allow_cpu_fallback=self._allow_cpu_fallback)
+        self.allow_cpu_fallback = bool(allow_cpu_fallback)
+        self._allow_cpu_fallback = self.allow_cpu_fallback
+        self.device = _resolve_device(device, allow_cpu_fallback=self.allow_cpu_fallback)
         self._on_device = self.device
         self.net = KoharuLayout.from_pretrained(weight_path, name="apexD1", device=self.device)
         _log(
@@ -49,10 +50,28 @@ class ApexDetector:
             if target == "cpu":
                 _release_cuda()
 
+    def _infer_shared_with_fallback(self, rgb: np.ndarray, **kwargs):
+        import torch
+
+        self.move_to(self.device)
+        try:
+            return self.net.infer_shared(rgb, **kwargs)
+        except torch.cuda.OutOfMemoryError:
+            if not self.allow_cpu_fallback or self._on_device == "cpu":
+                raise
+            _log(
+                "warning",
+                "apex_oom_fallback_cpu",
+                device=self._on_device,
+                reason="cuda_oom",
+            )
+            self.move_to("cpu")
+            self.device = "cpu"
+            return self.net.infer_shared(rgb, **kwargs)
+
     def detect_detail(self, rgb: np.ndarray) -> ApexDetection:
         """Single-pass shared-ink inference returning split text/effect masks, extra mask, and kept boxes."""
-        self.move_to(self.device)
-        text_mask, effect_mask, extra_mask, kept_boxes, kept_kinds = self.net.infer_shared(rgb)
+        text_mask, effect_mask, extra_mask, kept_boxes, kept_kinds = self._infer_shared_with_fallback(rgb)
         return ApexDetection(
             norm_mask=np.ascontiguousarray(text_mask | effect_mask),
             extra_mask=extra_mask,
@@ -66,8 +85,7 @@ class ApexDetector:
         self, rgb_crop: np.ndarray, *, need_extra: bool = True
     ) -> tuple[np.ndarray, np.ndarray]:
         """Shared-ink inference on a local zoom crop returning (norm_mask, extra_mask)."""
-        self.move_to(self.device)
-        text_mask, effect_mask, extra_mask, _boxes, _kinds = self.net.infer_shared(
+        text_mask, effect_mask, extra_mask, _boxes, _kinds = self._infer_shared_with_fallback(
             rgb_crop, need_extra=need_extra
         )
         return np.ascontiguousarray(text_mask | effect_mask), extra_mask

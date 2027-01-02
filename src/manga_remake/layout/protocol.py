@@ -41,8 +41,12 @@ def _log(level, event, **fields):
     for k, v in fields.items():
         if v is not None:
             payload[k] = v
+    if sys.stderr is None:
+        return
     try:
-        sys.stderr.write('@KHL_LOG ' + json.dumps(payload, ensure_ascii=False, separators=(',', ':')) + '\n')
+        sys.stderr.write(
+            '@KHL_LOG ' + json.dumps(payload, ensure_ascii=False, separators=(',', ':'), default=str) + '\n'
+        )
         sys.stderr.flush()
-    except Exception:
+    except OSError:
         pass
