@@ -43,6 +43,7 @@ class ApexDetector:
     def move_to(self, target: str) -> None:
         """Move weights between GPU and CPU only when device changes; clear CUDA cache on offload."""
         if self._on_device != target:
+            self.net.clear_device_cache()
             self.net.to(target)
             self._on_device = target
             if target == "cpu":

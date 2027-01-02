@@ -1166,6 +1166,30 @@ class Editor:
         self.canvas.update()
         self._sync_ed_controls()
 
+    def _choose_save_target(self, initial):
+        name = QFileDialog.getSaveFileName(
+            self, "MRP", initial, "MRP (*.mrp)",
+            "", QFileDialog.Option.DontConfirmOverwrite,
+        )[0]
+        if not name:
+            return None
+        target = Path(name).with_suffix(".mrp")
+        try:
+            previous = digest(target)
+        except FileNotFoundError:
+            previous = None
+        except OSError as exc:
+            log("error", "save_target_unreadable", reason=type(exc).__name__)
+            self.say(str(exc))
+            return None
+        if previous is not None:
+            question = self.trx("覆盖已有文件？", "Overwrite existing file?")
+            if QMessageBox.question(self, "MRP", f"{question}\n{target}",
+                                    defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return None
+        self.path_cache.remember_file("last_mrp_dir", str(target))
+        return target, previous
+
     def _save_as_checked(self) -> bool:
         doc = self.canvas.doc
         if not doc:
@@ -1173,12 +1197,11 @@ class Editor:
         initial = self.path_cache.dialog_file_target(
             self.path_cache.mrp_start_dir(self.paths[2].text().strip()), doc.raw.display_name + ".mrp"
         )
-        name = QFileDialog.getSaveFileName(self, "New MRP", initial, "MRP (*.mrp)")[0]
-        if not name:
+        choice = self._choose_save_target(initial)
+        if choice is None:
             return False
-        self.path_cache.remember_file("last_mrp_dir", name)
-        target = Path(name).with_suffix(".mrp")
-        self.saves.submit(doc, target)
+        target, previous = choice
+        self.saves.submit(doc, target, previous=previous)
         self.sync_editor_chrome()
         return True
 
@@ -1206,11 +1229,11 @@ class Editor:
             initial = self.path_cache.dialog_file_target(
                 self.path_cache.mrp_start_dir(self.paths[2].text().strip()), item.raw.display_name + ".mrp"
             )
-            name = QFileDialog.getSaveFileName(self, "MRP", initial, "MRP (*.mrp)")[0]
-            if name:
-                self.path_cache.remember_file("last_mrp_dir", name)
+            choice = self._choose_save_target(initial)
+            if choice is not None:
+                target, previous = choice
                 try:
-                    self.saves.redirect(key, Path(name).with_suffix(".mrp"))
+                    self.saves.redirect(key, target, previous=previous)
                 except OSError as exc:
                     self.say(str(exc))
         elif chosen is dismiss:

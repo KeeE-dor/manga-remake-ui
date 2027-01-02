@@ -19,6 +19,8 @@ def _normalize(xy):
 
 
 def fit(src, dst):
+    if len(src) < 4 or not (np.isfinite(src).all() and np.isfinite(dst).all()):
+        return None
     a, ta = _normalize(src)
     b, tb = _normalize(dst)
     if a is None or b is None:
@@ -29,11 +31,13 @@ def fit(src, dst):
     rows[:, 1, 3:6] = block
     rows[:, :, 6:] = -b[..., None] * block[:, None]
     rows = rows.reshape(-1, 9)
-    _, vectors = np.linalg.eigh(rows.T @ rows)
+    eigenvalues, vectors = np.linalg.eigh(rows.T @ rows)
+    if eigenvalues[1] <= eigenvalues[-1] * np.finfo(float).eps * 9:
+        return None
     h = np.linalg.solve(tb, vectors[:, 0].reshape(3, 3) @ ta)
     if abs(h[2, 2]) > 1e-12:
         h /= h[2, 2]
-    return h if np.isfinite(h).all() and np.linalg.norm(h) >= 1e-12 else None
+    return h if np.isfinite(h).all() and np.linalg.matrix_rank(h) == 3 else None
 
 
 def _samples(n, iterations):
@@ -82,7 +86,10 @@ def fit_tps(base, top):
     matrix[:n] = _basis(centers, centers)
     matrix[:n, :n] += np.eye(n) * 1e-3
     matrix[n:, :n] = matrix[:n, n:].T
-    coeff = np.linalg.solve(matrix, np.vstack((top[indices], np.zeros((3, 2)))))
+    try:
+        coeff = np.linalg.solve(matrix, np.vstack((top[indices], np.zeros((3, 2)))))
+    except np.linalg.LinAlgError:
+        return None
     return lambda points: _basis(points, centers) @ coeff
 
 
@@ -94,9 +101,12 @@ def grid_inverse(tps, shape, step=16):
     grid = values.reshape(len(ys), len(xs), 2)
 
     def interpolate(xy):
-        ix, iy = (xy // step).astype(int).transpose(2, 0, 1)
-        a = ((xy[..., 0] - xs[ix]) / np.maximum(xs[ix+1] - xs[ix], 1))[..., None]
-        b = ((xy[..., 1] - ys[iy]) / np.maximum(ys[iy+1] - ys[iy], 1))[..., None]
+        safe = np.where(np.isfinite(xy), xy, 0.0)
+        ix, iy = (safe // step).astype(int).transpose(2, 0, 1)
+        ix = np.clip(ix, 0, len(xs) - 2)
+        iy = np.clip(iy, 0, len(ys) - 2)
+        a = ((safe[..., 0] - xs[ix]) / np.maximum(xs[ix+1] - xs[ix], 1))[..., None]
+        b = ((safe[..., 1] - ys[iy]) / np.maximum(ys[iy+1] - ys[iy], 1))[..., None]
         upper = grid[iy, ix]*(1-a) + grid[iy, ix+1]*a
         lower = grid[iy+1, ix]*(1-a) + grid[iy+1, ix+1]*a
         return upper*(1-b) + lower*b

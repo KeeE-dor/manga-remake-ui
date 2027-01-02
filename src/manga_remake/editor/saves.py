@@ -1,6 +1,7 @@
 """Explicit project saves, serialized independently of inference."""
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
 from weakref import ref
 
@@ -17,11 +18,13 @@ class Save:
     top: object
     metadata: dict
     target: Path
+    generation: int = field(default=0, kw_only=True)
+    previous: str | None = field(default=None, kw_only=True)
 
     def write(self,token):
         data = project_bytes(self.layers,self.raw,self.top,metadata=self.metadata)
         token.check_cancelled(PipelineStage.EXPORT)
-        atomic(self.target, data)
+        atomic(self.target, data, previous=self.previous)
         return self.target
 
 
@@ -34,14 +37,20 @@ class Saves:
         self.on_complete = None
         self.generation = 0
 
-    def submit(self, doc, target):
+    def submit(self, doc, target, *, previous=None):
         doc.finish()
         key = (doc.id,doc.version,target)
         if key in self.pending:
             return
         if key in self.failed:
-            return self.enqueue(key,self.failed.pop(key))
-        snapshot = Save(ref(doc), doc.freeze(), doc.raw, doc.top, doc.meta, target)
+            item = self.failed[key]
+            if previous is not None:
+                item.previous = previous
+            self.enqueue(key, item)
+            del self.failed[key]
+            return
+        snapshot = Save(ref(doc), doc.freeze(), doc.raw, doc.top, deepcopy(doc.meta),
+                        target, generation=self.generation, previous=previous)
         self.enqueue(key,snapshot)
 
     def enqueue(self,key,item):
@@ -60,16 +69,19 @@ class Saves:
         for key in list(self.failed):
             doc_id, version, target = key
             if version == latest[doc_id, target] and key not in self.pending:
-                self.enqueue(key, self.failed.pop(key))
+                self.enqueue(key, self.failed[key])
+                del self.failed[key]
 
-    def redirect(self, key, target):
+    def redirect(self, key, target, *, previous=None):
         """Save the exact failed revision, even if its editor has since closed."""
         new_key = (*key[:2], target)
-        if new_key in self.pending or target.exists():
+        if new_key in self.pending or (previous is None and target.exists()):
             raise FileExistsError(target.name)
-        item = self.failed.pop(key)
-        item = Save(item.owner, item.layers, item.raw, item.top, item.metadata, target)
+        item = self.failed[key]
+        item = Save(item.owner, item.layers, item.raw, item.top, item.metadata,
+                    target, generation=getattr(item, "generation", self.generation), previous=previous)
         self.enqueue(new_key, item)
+        del self.failed[key]
 
     def resolve_revision(self, key):
         """Retire the saved revision or earlier revisions of this document at this target."""
@@ -87,6 +99,9 @@ class Saves:
                 path = future.result()
             except Exception as exc:
                 self.failed[key] = item
+                if getattr(item, "generation", self.generation) != self.generation:
+                    log("warning", "stale_save_failed", reason=type(exc).__name__, version=key[1])
+                    continue
                 log("error","save_failed",reason=type(exc).__name__,version=key[1])
                 notify(f"保存失败 · {exc} · 可重试")
                 continue

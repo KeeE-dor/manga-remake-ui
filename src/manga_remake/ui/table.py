@@ -115,6 +115,8 @@ class Table(QAbstractTableModel):
         self.suspended = False
 
     def close(self):
+        if self.closed:
+            return
         self.closed = True
         for timer in self._scroll_timers.values():
             timer.stop()

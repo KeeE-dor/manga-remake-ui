@@ -317,7 +317,10 @@ def _estimate(points, shape, radius, metrics):
     delta = abs(project(matrix, edge) - edge).max()
     if not .6 <= delta <= 5 * radius or np.linalg.matrix_rank(matrix) < 3:
         return None
-    return np.linalg.inv(matrix)
+    try:
+        return np.linalg.inv(matrix)
+    except np.linalg.LinAlgError:
+        return None
 
 
 def _error(a, b):

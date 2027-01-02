@@ -28,6 +28,8 @@ def correspondences(base, top, manager, token):
 def _inverse(src, dst, matrix, thw, bhw, limit, metrics, tps):
     if tps:
         model = geo.fit_tps(dst, src)
+        if model is None:
+            return None, "singular_transform"
         reason = geo.quality(dst, src, model, bhw, thw, limit, metrics)
         return (None if reason else geo.grid_inverse(model, bhw)), reason
     reason = geo.quality(src, dst, lambda xy: geo.project(matrix, xy), thw, bhw, limit, metrics)
@@ -46,7 +48,7 @@ def estimate(src, dst, thw, bhw, tps, metrics):
         return None, "insufficient_inliers"
     try:
         return _inverse(src[ids], dst[ids], matrix, thw, bhw, limit, metrics, tps)
-    except np.linalg.LinAlgError:
+    except (np.linalg.LinAlgError, ValueError):
         return None, "singular_transform"
 
 

@@ -208,6 +208,7 @@ class Document:
 
     def freeze(self):
         self.finish()
+        self._cow = True
         return replace(self.layers, mask=self.mask, flattened=self.composite,
                        edit_version=self.version, edit_document_id=self.id)
 

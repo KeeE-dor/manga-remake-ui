@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from .workflow import PlanFailure
 from ..domain.config import AlgorithmId as Id
-from ..domain.errors import EngineError, ErrorCode, PipelineStage
+from ..domain.errors import EngineError, ErrorCode, FATAL_BATCH_CODES, PipelineStage
 from ..pipeline.plan import BUILTINS, compile_plan
 from ..inference.manifest import APEX_D1_FILENAME, compute_sha256_cached, model_path
 from ..pipeline import CancelToken, NoopCache
@@ -153,6 +153,20 @@ def _inspect(job, overwrite):
             extra_mask = mask
     expected = record.get("files", {}) if matches else {}
     present = {k: v for k, v in job.previous.items() if k != "receipt"}
+    if matches and record.get("complete") is False and isinstance(record.get("baseline"), dict):
+        baseline = record["baseline"]
+        if isinstance(expected, dict) and all(
+            (k in expected and present.get(k) == expected[k])
+            or ((k not in expected or k == record.get("pending")) and present.get(k) == baseline.get(k))
+            for k in job.paths if k != "receipt"
+        ):
+            job.done = {k: v for k, v in present.items() if expected.get(k) == v}
+            job.status = "resume"
+            return
+        # A fresh explicit overwrite authorizes the newly observed digests.
+        if not overwrite:
+            job.status = "conflict"
+        return
     if isinstance(expected, dict) and expected and all(expected.get(k) == v for k, v in present.items()):
         complete = len(present) == len(job.paths)-1 and record.get("complete")
         if overwrite and not complete:
@@ -246,10 +260,14 @@ def _artifacts(job, layers, cfg, action):
     yield "project", project_bytes(layers, a, b, saved, preencoded=preencoded)
 
 
-def _receipt(job, complete):
+def _receipt(job, complete, pending=None, checksum=None):
     record = dict(key=job.key, files=job.done, complete=complete, version=VERSION)
     if job.editor_base_key:
         record["editor_base_key"] = job.editor_base_key
+    if not complete:
+        record["files"] = {**job.done, pending: checksum}
+        record["pending"] = pending
+        record["baseline"] = {k: v for k, v in job.previous.items() if k != "receipt" and k not in job.done}
     data = json_bytes(record)
     atomic(job.paths["receipt"], data, job.previous.get("receipt"))
     job.previous["receipt"] = sha256(data).hexdigest()
@@ -265,9 +283,16 @@ def commit(job, artifacts, token):
                 raise FileExistsError(job.paths[key].name)
             written_now.add(key)
             continue
+        _receipt(job, False, key, checksum)
+        try:
+            atomic(job.paths[key], data, job.previous.get(key))
+        except OSError:
+            # An atomic replacement can succeed before its cleanup reports failure.
+            if job.paths[key].is_file() and digest(job.paths[key]) == checksum:
+                job.done[key] = job.previous[key] = checksum
+            raise
         job.done[key] = checksum
-        _receipt(job, False)
-        atomic(job.paths[key], data, job.previous.get(key))
+        job.previous[key] = checksum
         written_now.add(key)
     token.check_cancelled(PipelineStage.EXPORT)
     if set(job.done) != set(job.paths) - {"receipt"} or any(
@@ -402,6 +427,8 @@ def execute(work, jobs, action="render", dry=False, policy="fail", token=None, p
         for i, job in enumerate(jobs):
             row = _row(job)
             rows.append(row)
+            if not dry and row.get("code") in FATAL_BATCH_CODES:
+                token.cancel()
             if dry or job.status not in ("ready", "resume", "reused"):
                 continue
             try:
@@ -410,6 +437,8 @@ def execute(work, jobs, action="render", dry=False, policy="fail", token=None, p
                 row.update(_run(work, job, token, action, notify))
             except (OSError, EngineError, ValueError) as exc:
                 fail_row(row, exc, i)
+                if row.get("code") in FATAL_BATCH_CODES:
+                    token.cancel()
     counts = Counter(r["status"] for r in rows)
     ok = bool(rows) and not (counts["failed"] or counts["cancelled"] or counts["unpaired"])
     return dict(ok=bool(ok and (policy == "skip" or not counts["conflict"])), dry_run=dry,

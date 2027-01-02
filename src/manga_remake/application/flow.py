@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from time import monotonic
 
-from ..domain.errors import EngineError, PipelineStage
+from ..domain.errors import EngineError, FATAL_BATCH_CODES, PipelineStage
 from ..engines.match import load_rgb
 from ..pipeline import CancelToken
 from ..storage.files import log
@@ -180,6 +180,8 @@ class Flow:
         callback = on_page_done
 
         def settle(job, row, page_sec=None):
+            if row.get("code") in FATAL_BATCH_CODES:
+                token.cancel()
             self.export_sec += row.get("export_sec", 0.0)
             if job.status in ("ready", "resume") and row["status"] != "cancelled":
                 self._update_progress(row, page_sec)
@@ -197,6 +199,8 @@ class Flow:
               ThreadPoolExecutor(1, "write") as writer):
             try:
                 for i, job in enumerate(jobs):
+                    if rows[i].get("code") in FATAL_BATCH_CODES:
+                        token.cancel()
                     self.gate(token)
                     if token.is_cancelled():
                         pending_write = _settle_write(pending_write, on_page_done)

@@ -299,6 +299,7 @@ class HybridEncoder(nn.Module):
 
     def place(self, h, w, device):
         if (h, w, device) not in self.places:
+            self.places.clear()
             ys, xs = torch.meshgrid(
                 torch.arange(h, dtype=torch.float32), torch.arange(w, dtype=torch.float32), indexing="ij"
             )
@@ -417,6 +418,7 @@ class Decoder(nn.Module):
     def anchors_for(self, shapes, device):
         key = (*map(tuple, shapes), device)
         if key not in self.anchors:
+            self.anchors.clear()
             every = []
             for level, (h, w) in enumerate(shapes):
                 y, x = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
@@ -434,7 +436,8 @@ class Decoder(nn.Module):
         n, _, c = memory.shape
         anchors, good = self.anchors_for(shapes, memory.device)
         found = self.enc_output["norm"](self.enc_output["proj"](good.to(memory.dtype) * memory))
-        top = self.enc_score_head(found).max(-1).values.topk(self.queries, dim=-1).indices[..., None]
+        count = min(self.queries, memory.shape[1])
+        top = self.enc_score_head(found).max(-1).values.topk(count, dim=-1).indices[..., None]
         x = found.gather(1, top.expand(-1, -1, c))
         boxes = (self.enc_bbox_head(x) + anchors.expand(n, -1, -1).gather(1, top.expand(-1, -1, 4))).sigmoid()
 
@@ -881,9 +884,18 @@ class KoharuLayout(nn.Module):
 
     def size_for(self, h, w):
         """The size a page is read at: `long_side`, or less where it would have more than `area` pixels."""
+        if min(h, w) <= 0:
+            raise ValueError("image dimensions must be positive")
         area, long = self.config["area"], self.config["long_side"]
         side = min(long, int((area * max(h, w) / min(h, w)) ** 0.5) // 32 * 32)
-        return round(h * side / max(h, w)), round(w * side / max(h, w))
+        return max(1, round(h * side / max(h, w))), max(1, round(w * side / max(h, w)))
+
+    def clear_device_cache(self):
+        self.detector.encoder.places.clear()
+        self.detector.decoder.anchors.clear()
+        self.detector.decoder.project = None
+        for layer in self.detector.decoder.layers:
+            layer.cross_attn.share = None
 
     @torch.inference_mode()
     def forward(self, image):
@@ -912,7 +924,7 @@ class KoharuLayout(nn.Module):
         vit, middle = self.vit(x)
         logits, boxes, queries = self.detector([m.float() for m in maps[1:]], [t.float() for t in vit])
         score, kind = logits[0].float().sigmoid()[:, [0, 1, 3]].max(1)
-        score, top = score.topk(self.config["proposals"])
+        score, top = score.topk(min(self.config["proposals"], score.numel()))
         b = boxes[0, top].float() * x.new_tensor([x.shape[3], x.shape[2]] * 2)
         boxes = torch.cat([b[:, :2] - b[:, 2:] / 2, b[:, :2] + b[:, 2:] / 2], 1)
         return dict(

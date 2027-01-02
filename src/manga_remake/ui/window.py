@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -95,12 +95,11 @@ def scroll(widget):
 class _ReplaceSave(Save):
     """Atomically replace an existing page MRP and exported image after verifying digests."""
 
-    cfg: ConfigV2
-    root: Path
-    generation: int
-    models: Path
-    source_layers: PageLayers
-    image_target: Path | None = None
+    cfg: ConfigV2 = field(kw_only=True)
+    root: Path = field(kw_only=True)
+    models: Path = field(kw_only=True)
+    source_layers: PageLayers = field(kw_only=True)
+    image_target: Path | None = field(default=None, kw_only=True)
 
     def write(self, token):
         suffix = self.target.stem.removeprefix(self.raw.display_name)

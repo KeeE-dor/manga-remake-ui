@@ -1,4 +1,5 @@
 """Bounded thumbnail cache. Never traverse or remove user directories."""
+from contextlib import contextmanager
 from hashlib import sha256
 import sqlite3
 from threading import Lock
@@ -16,13 +17,39 @@ class Thumbnails:
         self.limit = limit
         self.lock = Lock()
         self.generation = 0
+        self._closed = False
         self._db: sqlite3.Connection | None = None
         self._total_bytes: int | None = None
         self._pending_touches: dict[str, int] = {}
 
     def _conn(self) -> sqlite3.Connection:
+        if self._closed:
+            raise sqlite3.ProgrammingError("Thumbnail cache is closed")
         if self._db is not None:
             return self._db
+        try:
+            return self._connect()
+        except sqlite3.DatabaseError as exc:
+            if not self._recover(exc):
+                raise
+            return self._connect()
+
+    def _recover(self, exc):
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+        if code not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            return False
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+        self.generation += 1
+        self._pending_touches.clear()
+        self._total_bytes = None
+        log("warning", "thumbnail_cache_corrupt", reason=str(exc))
+        for suffix in ("-wal", "-shm", "-journal", ""):
+            self.path.with_name(self.path.name + suffix).unlink(missing_ok=True)
+        return True
+
+    def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.is_symlink():
             raise ValueError("Unsafe cache location")
@@ -41,6 +68,8 @@ class Thumbnails:
 
     def open(self):
         with self.lock:
+            # Explicit inspection may reopen a closed cache; background writes may not.
+            self._closed = False
             return self._conn()
 
     def _flush_touches(self, db: sqlite3.Connection) -> None:
@@ -49,17 +78,33 @@ class Thumbnails:
         db.executemany("UPDATE thumbnails SET t=? WHERE k=?", [(t, k) for k, t in self._pending_touches.items()])
         self._pending_touches.clear()
 
+    @contextmanager
+    def _transaction(self, db):
+        try:
+            with db:
+                yield
+        except sqlite3.DatabaseError as exc:
+            self._recover(exc)
+            raise
+
     def lookup(self, page, size, decode):
         key = sha256(repr((page.page_id, page.content_fingerprint, size)).encode()).hexdigest()
         try:
             with self.lock:
                 db = self._conn()
                 generation = self.generation
-                hit = db.execute("SELECT png FROM thumbnails WHERE k=?", (key,)).fetchone()
+                try:
+                    hit = db.execute("SELECT png FROM thumbnails WHERE k=?", (key,)).fetchone()
+                except sqlite3.DatabaseError as exc:
+                    if not self._recover(exc):
+                        raise
+                    db = self._conn()
+                    generation = self.generation
+                    hit = None
                 if hit:
                     self._pending_touches[key] = time_ns()
                     if len(self._pending_touches) >= 64:
-                        with db:
+                        with self._transaction(db):
                             self._flush_touches(db)
         except (sqlite3.Error, OSError) as exc:
             log("warning", "thumbnail_cache_unavailable", reason=type(exc).__name__)
@@ -78,10 +123,10 @@ class Thumbnails:
     def _store(self, key, data, generation):
         try:
             with self.lock:
-                if generation != self.generation:
+                if self._closed or generation != self.generation:
                     return
                 db = self._conn()
-                with db:
+                with self._transaction(db):
                     self._flush_touches(db)
                     prev = db.execute("SELECT length(png) FROM thumbnails WHERE k=?", (key,)).fetchone()
                     old_len = prev[0] if prev is not None and prev[0] is not None else 0
@@ -102,17 +147,26 @@ class Thumbnails:
 
     def clear(self):
         with self.lock:
+            if self._closed:
+                return
             self.generation += 1
             self._pending_touches.clear()
             db = self._conn()
-            with db:
-                db.execute("DELETE FROM thumbnails")
-            db.execute("VACUUM")
+            try:
+                with db:
+                    db.execute("DELETE FROM thumbnails")
+                db.execute("VACUUM")
+            except sqlite3.DatabaseError as exc:
+                if not self._recover(exc):
+                    raise
+                self._conn()
             self._total_bytes = 0
         log("info", "thumbnail_cache_cleared")
 
     def close(self):
         with self.lock:
+            self._closed = True
+            self.generation += 1
             db, self._db = self._db, None
             self._total_bytes = None
             if db is None:

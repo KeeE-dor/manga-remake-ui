@@ -177,7 +177,7 @@ def _build_roma_valid_mask(raw, warp, confidence, h, w, th, tw):
     mx = 1.0 if tw >= 4 else 0.0
     my = 1.0 if th >= 4 else 0.0
     valid = (
-        (confidence > 0.65)
+        np.isfinite(confidence) & (confidence > 0.65)
         & np.isfinite(rtx)
         & np.isfinite(rty)
         & (rtx >= mx)
@@ -200,7 +200,7 @@ def _build_roma_valid_mask(raw, warp, confidence, h, w, th, tw):
 
 def _is_valid_homography_for_dims(H, tw, th, w, h):
     """单应性几何合法性校验：映射后四角须保持凸多边形、正向面积比在 [0.45, 2.20] 且与画幅重叠 >= 45%。"""
-    if H is None or not np.isfinite(H).all():
+    if H is None or not np.isfinite(H).all() or np.linalg.matrix_rank(H) < 3:
         return False
     corners = np.float32([[[0.0, 0.0]], [[tw, 0.0]], [[tw, th]], [[0.0, th]]])
     mapped = cv2.perspectiveTransform(corners, H).reshape(4, 2).astype(np.float32)
@@ -278,6 +278,7 @@ def _build_nonrigid_maps(H_inv, rx_s, ry_s, w, h):
         map_y += (hi[1, 1] * s * ys + hi[1, 2] * s)[:, None]
         return map_x, map_y
     den = (hi[2, 0] * xs)[None, :] + (hi[2, 1] * ys + hi[2, 2])[:, None]
+    den = np.where(den == 0, np.nan, den)
     np.reciprocal(den, out=den)
     map_x = (hi[0, 0] * xs)[None, :] + (hi[0, 1] * ys + hi[0, 2])[:, None]
     map_x *= den
@@ -301,7 +302,10 @@ def _fit_smooth_residual_field(rtx, rty, H_inv, valid, confidence, h, w, tw, th,
     ry = rty - (H_inv[1, 0] * bx + H_inv[1, 1] * by + H_inv[1, 2]) / den
     scale_tb = float(np.sqrt((w * h) / max(1.0, float(tw * th))))
     rmag_base = np.hypot(rx, ry) * scale_tb
+    valid = valid & np.isfinite(rmag_base) & np.isfinite(confidence)
     vals = rmag_base[valid]
+    if vals.size < 256:
+        return None, None, 0.0
     med = float(np.median(vals))
     mad = float(np.median(np.abs(vals - med)))
     rob_cap = float(np.clip(med + max(4.5 * 1.4826 * mad, 6.0), 6.0, min(w, h) * max_res_frac))
@@ -315,8 +319,8 @@ def _fit_smooth_residual_field(rtx, rty, H_inv, valid, confidence, h, w, tw, th,
     ch = max(48, int(round(48 * h / max(1, w))))
     wt = np.where(good, np.clip(confidence, 0.0, 1.0), 0.0).astype(np.float32)
     wt_c = cv2.resize(wt, (cw, ch), interpolation=cv2.INTER_AREA)
-    wrx_c = cv2.resize((rx * wt).astype(np.float32), (cw, ch), interpolation=cv2.INTER_AREA)
-    wry_c = cv2.resize((ry * wt).astype(np.float32), (cw, ch), interpolation=cv2.INTER_AREA)
+    wrx_c = cv2.resize((np.where(good, rx, 0.) * wt).astype(np.float32), (cw, ch), interpolation=cv2.INTER_AREA)
+    wry_c = cv2.resize((np.where(good, ry, 0.) * wt).astype(np.float32), (cw, ch), interpolation=cv2.INTER_AREA)
     sw_f, rx_f, ry_f = _norm_conv_2d(wt_c, wrx_c, wry_c, fine_sigma)
     sw_c, rx_c, ry_c = _norm_conv_2d(wt_c, wrx_c, wry_c, 5.5)
     alpha = np.clip(sw_f / 0.15, 0.0, 1.0)
@@ -339,7 +343,10 @@ def _try_smooth_residual_warp(
 ):
     """构建非刚性重映射并计算梯度余弦得分，供上层门控决定是否替代全局单应性。"""
     th, tw = top.shape[:2]
-    H_inv = np.linalg.inv(H)
+    try:
+        H_inv = np.linalg.inv(H)
+    except np.linalg.LinAlgError:
+        return None, None, 0.0, 0.0
     rx_s, ry_s, p90_res = _fit_smooth_residual_field(
         rtx, rty, H_inv, valid, confidence, h, w, tw, th, warp_mode, nonrigid_strength
     )
