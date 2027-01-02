@@ -220,6 +220,7 @@ class MatchRowDelegate(QStyledItemDelegate):
         self.large_thumbs: bool = False
         self.hovered_row: int = -1
         self.hovered_action: str | None = None
+        self.action_alpha: float = 1.0
         self.threshold: float = 0.75
         self.pairing_row = -1
         self.apply_palette(self.palette)

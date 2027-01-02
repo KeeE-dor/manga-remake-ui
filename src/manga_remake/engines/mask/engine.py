@@ -259,7 +259,7 @@ class Sharpen:
         steps = Steps(ctx.config, ctx.cancel_token, ENH)
         sharp = enhance._apply_top_denoise(top, ctx.config.align.top_denoise)
         if level:
-            sharp = steps.run("top.sharpen", enhance._apply_top_sharpen, sharp, level)
+            sharp = steps.run("top.sharpen", enhance._apply_top_sharpen, as_readonly_view(sharp), level)
         report = _report(ctx, ENH, start, "sharpen" if level else "denoise", operations=steps.records)
         return dict(sharp_top=as_readonly_view(sharp), report=report)
 

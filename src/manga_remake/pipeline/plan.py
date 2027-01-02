@@ -61,12 +61,20 @@ class Module:
 class Registry:
     def __init__(self):
         self._items = {}
+        self._version = 0
 
     def register(self, module):
         key = module.slot, module.implementation
         if key in self._items or module.api != 1 or not module.version or not callable(module.factory):
             raise ValueError(f"Duplicate or incompatible module: {key}")
         self._items[key] = module
+        self._version += 1
+
+    def clone(self) -> "Registry":
+        copy = Registry()
+        copy._items = dict(self._items)
+        copy._version = self._version
+        return copy
 
     def resolve(self, slot, implementation, version=None):
         module = self._items.get((slot, implementation))
@@ -105,14 +113,14 @@ def _builtins():
         registry.register(Module("match.pages", name, _match))
     for name in sorted(SUPPORTED_EXPORTER_IDS):
         registry.register(Module("export", name, partial(_encoder, name)))
-    registry.register(Module("align.geometry", "builtin.geometry", lambda m, l, c: AlignmentEngine(m, l)))
-    registry.register(Module("mask.detect_top", "builtin.detect", lambda m, l, c: DetectionStage(m, l)))
-    registry.register(Module("mask.coverage", COVERAGE, lambda m, l, c: MaskEngine(l)))
-    registry.register(Module("enhance.top", "builtin.source", lambda m, l, c: SelectTop()))
-    registry.register(Module("enhance.sharpen", "builtin.sharpen", lambda m, l, c: Sharpen(
-        c is None or bool(c.align.top_sharpen or c.align.top_denoise))))
-    registry.register(Module("enhance.clean_oob", "builtin.bounds", lambda m, l, c: CleanBounds()))
-    registry.register(Module("blend.soft_alpha", Id.BLEND_SOFT_ALPHA, lambda m, l, c: BlendEngine()))
+    registry.register(Module("align.geometry", "builtin.geometry", lambda mgr, lay, cfg: AlignmentEngine(mgr, lay)))
+    registry.register(Module("mask.detect_top", "builtin.detect", lambda mgr, lay, cfg: DetectionStage(mgr, lay)))
+    registry.register(Module("mask.coverage", COVERAGE, lambda mgr, lay, cfg: MaskEngine(lay)))
+    registry.register(Module("enhance.top", "builtin.source", lambda mgr, lay, cfg: SelectTop()))
+    registry.register(Module("enhance.sharpen", "builtin.sharpen", lambda mgr, lay, cfg: Sharpen(
+        cfg is None or bool(cfg.align.top_sharpen or cfg.align.top_denoise))))
+    registry.register(Module("enhance.clean_oob", "builtin.bounds", lambda mgr, lay, cfg: CleanBounds()))
+    registry.register(Module("blend.soft_alpha", Id.BLEND_SOFT_ALPHA, lambda mgr, lay, cfg: BlendEngine()))
     from ..engines.mask.engine import SerialFilter, contrast
     registry.register(Module("enhance.filter", "builtin.contrast", lambda *_: SerialFilter(contrast)))
     return registry
@@ -667,7 +675,7 @@ def _compile_plan_raw(cfg: ConfigV2, registry: Registry = BUILTINS) -> PagePlan:
     op_rows = tuple(sorted(r for r in cfg.operations if r[0] in OWNERS and OWNERS[r[0]] != "match.pages"))
     filter_rows = tuple(sorted(r for r in cfg.operations if r[0] == "enhance.filter"))
     return _compile(cfg.align, cfg.mask, cfg.resource, cfg.output.blend_id, registry,
-                    op_rows, filter_rows, cfg.stage_order)
+                    registry._version, op_rows, filter_rows, cfg.stage_order)
 
 
 def compile_plan(cfg: ConfigV2, registry: Registry = BUILTINS) -> PagePlan:
@@ -680,7 +688,7 @@ def compile_plan(cfg: ConfigV2, registry: Registry = BUILTINS) -> PagePlan:
 
 
 @lru_cache(maxsize=64)
-def _compile(align, mask, resource, blend_id, registry, rows, filter_rows, stage_order):
+def _compile(align, mask, resource, blend_id, registry, registry_version, rows, filter_rows, stage_order):
     cfg = ConfigV2(align=align, mask=mask, resource=resource, output=OutputConfig(blend_id=blend_id),
                    stage_order=stage_order)
     coverage = COVERAGE

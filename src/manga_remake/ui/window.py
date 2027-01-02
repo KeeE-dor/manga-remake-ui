@@ -45,10 +45,10 @@ from ..domain.types import PageBusinessStatus, PageLayers, PageOutcome
 from ..editor import Document
 from ..editor.canvas import build_levels, build_result_levels
 from ..editor.saves import Save
-from ..export import ENCODERS, encode
+from ..export import ENCODERS
 from ..pipeline import CancelToken
 from ..pipeline.plan import compile_plan
-from ..storage.files import atomic, digest, log, project_bytes, project_path, read_json, settings
+from ..storage.files import log, project_path, settings
 from .anim import AnimationDriver, TooltipController
 from .controls import (
     Controls,
@@ -102,69 +102,7 @@ class _ReplaceSave(Save):
     image_target: Path | None = dc_field(default=None, kw_only=True)
 
     def write(self, token):
-        suffix = self.target.stem.removeprefix(self.raw.display_name)
-        paths = batch._paths(self, self.root, self.cfg, "render", suffix)
-        if self.target != paths["project"] or not self.top:
-            return self._write_standalone(token)
-        if self.image_target:
-            paths = dict(project=self.target, image=self.image_target, receipt=paths["receipt"])
-        # Full-top exports gain a mask on the first edit. Verify it on later saves.
-        new_mask = None
-        if "manifest.json" in paths and "mask.png" not in paths and self.layers.mask is not None:
-            mask = paths["manifest.json"].with_name("mask.png")
-            if mask.exists():
-                paths["mask.png"] = mask
-            else:
-                new_mask = mask
-        inputs = batch._input_roots([self])
-        for path in paths.values():
-            batch._safe(self.root, path, inputs)
-        previous = {k: digest(p) for k, p in paths.items() if p.is_file()}
-        if "receipt" not in previous and "image" not in paths:
-            return self._write_standalone(token)
-        if "receipt" in previous:
-            record = read_json(paths["receipt"])
-            if record.get("version") != batch.VERSION or not record.get("key"):
-                raise ValueError("Invalid export checkpoint")
-            base = record.get("editor_base_key", record["key"])
-            if self.source_layers.edit_version and "editor_base_key" not in record:
-                candidate = _project_key(self, self.cfg, self.models, None)
-                if batch.edited_key(candidate, self.source_layers) == base:
-                    base = candidate
-            if record.get("complete"):
-                present = {k: v for k, v in previous.items() if k != "receipt"}
-                if record.get("files") != present or set(present) != paths.keys() - {"receipt"}:
-                    raise FileExistsError("Export changed since last save")
-            elif record.get("key") != batch.edited_key(base, self.layers):
-                raise FileExistsError("Incomplete export from a different revision")
-        else:
-            base = _project_key(self, self.cfg, self.models, None)
-        if new_mask is not None:
-            batch._safe(self.root, new_mask, inputs)
-            paths["mask.png"] = new_mask
-        job = batch.Job(self, paths, previous=previous, editor_base_key=base,
-                        key=batch.edited_key(base, self.layers))
-        batch.commit(job, self._artifacts(job), token)
-        return self.target
-
-    def _artifacts(self, job):
-        if job is not None and "image" not in job.paths:
-            yield from batch._artifacts(job, self.layers, self.cfg, "render")
-            return
-        data = project_bytes(self.layers, self.raw, self.top, saved=self.image_target, metadata=self.metadata)
-        if self.image_target:
-            ext = self.image_target.suffix.lstrip(".").lower()
-            yield "image", encode(self.layers.flattened, ext, self.cfg.output)
-        yield "project", data
-
-    def _write_standalone(self, token):
-        # Legacy projects have no batch checkpoint.
-        for name, data in self._artifacts(None):
-            path = self.target if name == "project" else self.image_target
-            batch._safe(self.root, path, ())
-            token.check_cancelled(PipelineStage.EXPORT)
-            atomic(path, data, previous=digest(path) if path.is_file() else None)
-        return self.target
+        return batch.replace_page_artifacts(self, token, project_key_fn=_project_key)
 
 
 def _format_review_reason(warnings, align_mae, review_threshold, trx) -> str:
@@ -539,6 +477,8 @@ class Window(Editor, QMainWindow):
         self.files.submit("startup_paths", check, apply)
 
     def _on_tab_changed(self, idx: int):
+        if idx != 0:
+            self._close_match_overlay()
         if idx != 1:
             self.status_bar.editor_metrics()
         self.sidebar.set_current_tab(idx)
@@ -811,13 +751,17 @@ class Window(Editor, QMainWindow):
         self.table.selectionModel().setCurrentIndex(p_idx, QItemSelectionModel.SelectionFlag.NoUpdate)
         return self.current() == src_row
 
+    def _close_match_overlay(self):
+        overlay = getattr(self, "_match_overlay", None)
+        if overlay is not None:
+            overlay.close()
+
     def _open_match_image(self, idx):
         if self.model.suspended:
             return
-        from PyQt6.QtCore import QEvent
-        from PyQt6.QtWidgets import QLabel
         from PyQt6.QtGui import QPixmap
-        from .table import ROLE_PAIR, thumb
+        from .lightbox import MatchLightbox
+        from .table import ROLE_PAIR, ROLE_PIXMAP, thumb
         if idx.column() not in (1, 3):
             return
         pair = idx.data(ROLE_PAIR)
@@ -826,154 +770,53 @@ class Window(Editor, QMainWindow):
         page = pair.raw if idx.column() == 1 else pair.top
         if page is None:
             return
-        from .motion import tween
-        from PyQt6.QtGui import QPainter, QColor
-        from PyQt6.QtCore import QRectF, QPointF
-        from .table import ROLE_PIXMAP
+        self._close_match_overlay()
         origin = self.table.visualRect(idx)
         origin.moveTopLeft(self.table.viewport().mapTo(self, origin.topLeft()))
         column = idx.column()
-        class Preview(QLabel):
-            original = None
-            amount = 0.
-            zoom = 1.
-            pan = QPointF()
-            drag = None
-            closing = False
 
-            def frame(view, t):
-                view.amount = t
-                view.dismiss.setVisible(t > .75)
-                view.update()
+        def step(view, direction):
+            row = idx.row() + direction
+            while 0 <= row < self.proxy.rowCount():
+                other = self.proxy.index(row, column)
+                if column == 1 or other.data(ROLE_PAIR).top is not None:
+                    view.close()
+                    self.table.scrollTo(other)
+                    self._open_match_image(other)
+                    break
+                row += direction
 
-            def paintEvent(view, event):
-                painter = QPainter(view)
-                t = view.amount
-                painter.fillRect(view.rect(), QColor(0, 0, 0, round(158*t)))
-                if view.original is None or view.original.isNull():
-                    painter.setPen(QColor("white"))
-                    painter.drawText(view.rect(), Qt.AlignmentFlag.AlignCenter, view.text())
-                else:
-                    pix = view.original
-                    w, h = pix.width(), pix.height()
-                    small = min(origin.width()/w, max(1,origin.height()-54)/h)
-                    big = min(view.width()*.8/w, view.height()*.9/h)*view.zoom
-                    scale = small+(big-small)*t
-                    dest = QRectF(0,0,w*scale,h*scale)
-                    a = QPointF(origin.center()) - QPointF(0,17)
-                    dest.moveCenter(a + (QPointF(view.rect().center()) + view.pan - a)*t)
-                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-                    painter.drawPixmap(dest, pix, QRectF(pix.rect()))
-                painter.end()
-
-            def dismiss_image(view):
-                if not view.closing:
-                    view.closing = True
-                    tween(view, "open", view.amount, 0., 210, view.frame, view.close)
-
-            def wheelEvent(view, event):
-                target = getattr(view, "goal", view.zoom)*1.15**(event.angleDelta().y()/120)
-                view.goal = max(1., min(6., target))
-                def scale(z):
-                    view.zoom = z
-                    if z <= 1.001:
-                        view.pan = QPointF()
-                    view.update()
-                tween(view, "zoom", view.zoom, view.goal, 120, scale)
-                event.accept()
-
-            def mouseMoveEvent(view, event):
-                if view.drag is not None and view.zoom > 1:
-                    view.pan = view.drag[1] + event.position()-view.drag[0]
-                    view.update()
-
-            def mouseReleaseEvent(view, event):
-                if view.drag and (event.position()-view.drag[0]).manhattanLength() < 5:
-                    view.dismiss_image()
-                view.drag = None
-
-            def resizeEvent(view, event):
-                super().resizeEvent(event)
-                if hasattr(view, "dismiss"):
-                    view.dismiss.move(max(0, view.width() - 52), 16)
-
-            def eventFilter(view, obj, event):
-                if obj is self and event.type() == QEvent.Type.Resize:
-                    view.setGeometry(self.rect())
-                    view.fit()
-                return False
-
-            def fit(view):
-                view.update()
-
-            def mousePressEvent(view, event):
-                view.drag = (event.position(), view.pan)
-                event.accept()
-
-            def keyPressEvent(view, event):
-                if event.key() == Qt.Key.Key_Escape:
-                    view.dismiss_image()
-                elif event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right) and not view.closing:
-                    direction = 1 if event.key() == Qt.Key.Key_Right else -1
-                    row = idx.row() + direction
-                    while 0 <= row < self.proxy.rowCount():
-                        other = self.proxy.index(row, column)
-                        if column == 1 or other.data(ROLE_PAIR).top is not None:
-                            view.close()
-                            self.table.scrollTo(other)
-                            self._open_match_image(other)
-                            break
-                        row += direction
-                event.accept()
-
-            def closeEvent(view, event):
-                self.removeEventFilter(view)
-                self.files.cancel("match_image")
+        def on_closed(view):
+            self.files.cancel("match_image")
+            if getattr(self, "_match_overlay", None) is view:
                 self._match_overlay = None
+            if not self._closing:
                 self.table.setFocus()
-                super().closeEvent(event)
 
-        label = self._match_overlay = Preview("…", self)
-        label.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        label.setObjectName("matchImageOverlay")
-        label.setStyleSheet(
-            "QLabel#matchImageOverlay { background: transparent; color: white; border: none; padding: 0; }"
+        label = self._match_overlay = MatchLightbox(
+            self,
+            origin,
+            initial_pixmap=idx.data(ROLE_PIXMAP),
+            close_label=self.trx("关闭预览", "Close preview"),
+            on_step=step,
+            on_closed=on_closed,
         )
-        from PyQt6.QtWidgets import QPushButton
-        label.dismiss = QPushButton("×", label)
-        label.dismiss.setAccessibleName(self.trx("关闭预览", "Close preview"))
-        label.dismiss.setCursor(Qt.CursorShape.PointingHandCursor)
-        label.dismiss.setFixedSize(36, 36)
-        label.dismiss.setStyleSheet(
-            "QPushButton { color: white; background: transparent; font-size: 26px;"
-            " border: none; border-radius: 8px; padding: 0; }"
-            "QPushButton:hover { background: rgba(255,255,255,38); }"
-        )
-        label.dismiss.clicked.connect(label.dismiss_image)
-        label.dismiss.hide()
-        label.original = idx.data(ROLE_PIXMAP)
-        label.setGeometry(self.rect())
-        label.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.installEventFilter(label)
-        label.show()
-        label.raise_()
-        label.setFocus()
-        tween(label, "open", 0., 1., 240, label.frame)
         size = int(max(self.width(), self.height()) * self.devicePixelRatioF())
+
         def ready(image):
             if self._match_overlay is not label:
                 return
-            if image is None:
-                label.setText(self.trx("图片加载失败", "Image load failed"))
-                return
-            label.original = QPixmap.fromImage(image)
-            label.fit()
+            label.set_image(
+                None if image is None else QPixmap.fromImage(image),
+                self.trx("图片加载失败", "Image load failed"),
+            )
+
         def decode(stop):
             try:
                 return thumb(page, size)
             except Exception:
                 return None
+
         self.files.submit("match_image", decode, ready)
 
     def _retry_one(self, pair):
@@ -1432,6 +1275,7 @@ class Window(Editor, QMainWindow):
     def invalidate(self):
         if not self._release_edited_page():
             return
+        self._close_match_overlay()
         self.remake_view.reset_filter()
         self._reset_export_state()
         if self.tasks.current and self.tasks.current[0] in ("match", "preview", "preflight", "export"):
@@ -2762,19 +2606,7 @@ class Window(Editor, QMainWindow):
                 edits = {j.pair.raw.page_id: j.edited for j in jobs if j.edited}
                 current = preflight(w, [j.pair for j in jobs], root, policy=policy, token=t, edits=edits)
             elif policy == "overwrite":
-                for job in current:
-                    if job.status in ("conflict", "resume", "reused"):
-                        if (
-                            job.edited is None
-                            and "manifest.json" in job.paths
-                            and "mask.png" in job.paths
-                            and not cfg.mask.manual_mode
-                            and cfg.mask.model_id == AlgorithmId.MASK_FULL_TOP
-                        ):
-                            job.paths.pop("mask.png", None)
-                            job.previous.pop("mask.png", None)
-                        job.done.clear()
-                        job.status = "ready"
+                batch.prepare_overwrite_jobs(current, cfg)
             def notify(stage, *args, **kwargs):
                 if stage in ("render", "export") and args and 1 <= args[0] <= len(current):
                     job = current[args[0] - 1]
@@ -2997,6 +2829,7 @@ class Window(Editor, QMainWindow):
                 return
         self.saves.pool.shutdown(wait=False)
         self._closing = True
+        self._close_match_overlay()
         app = QApplication.instance()
         if app is not None and hasattr(self, "_mouse_shortcut_filter"):
             app.removeEventFilter(self._mouse_shortcut_filter)

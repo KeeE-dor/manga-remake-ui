@@ -27,14 +27,18 @@ _DEFAULT_MODEL_SPECS = {
 
 
 def _load_model_spec(name):
-    """优先从 `inference/models_manifest.json` 读取模型预期大小与 SHA-256，缺失时回退内置默认值。"""
+    """优先从 `inference/manifest.py` 读取模型预期大小与 SHA-256，缺失时回退内置默认值。"""
     default_size, default_sha = _DEFAULT_MODEL_SPECS[name]
     override = os.environ.get('MANGA_MODELS_MANIFEST', '').strip()
-    manifest_path = Path(override) if override else Path(__file__).resolve().parents[1] / 'inference' / 'models_manifest.json'
     try:
-        data = json.loads(manifest_path.read_text(encoding='utf-8'))
-        entry = data.get('models', {}).get(name, {})
-        return int(entry['size']), str(entry['sha256']).strip().lower()
+        if override:
+            data = json.loads(Path(override).read_text(encoding='utf-8'))
+            entry = data.get('models', {}).get(name, {})
+            return int(entry['size']), str(entry['sha256']).strip().lower()
+        from ..inference.manifest import load_models_manifest
+
+        spec = load_models_manifest()[name]
+        return int(spec.size), spec.sha256
     except Exception as exc:
         _log('warning', 'model_manifest_fallback', filename=name, reason=type(exc).__name__)
         return default_size, default_sha

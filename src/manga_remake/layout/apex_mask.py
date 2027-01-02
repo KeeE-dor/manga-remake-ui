@@ -16,7 +16,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from ..inference.manifest import APEX_D1_FILENAME, model_path, resolve_models_dir
+from ..inference.manifest import APEX_D1_FILENAME, load_models_manifest, model_path, resolve_models_dir
 from .apex_evidence import extract_change_evidence
 from .apex_filter import (
     TEXT_FILTER_POLICY,
@@ -32,8 +32,19 @@ from .apex_recovery import (
 )
 from .geometry import _mask_bbox
 
-APEX_D1_SIZE = 1190095298
-APEX_D1_SHA256 = "540bcacd2f185a5427b02cb59c2652b2922eb27a81e6a45f5bc992c9070e54a6"
+_DEFAULT_APEX_D1_SIZE = 1190095298
+_DEFAULT_APEX_D1_SHA256 = "540bcacd2f185a5427b02cb59c2652b2922eb27a81e6a45f5bc992c9070e54a6"
+
+
+def _load_apex_d1_spec() -> tuple[int, str]:
+    try:
+        spec = load_models_manifest()[APEX_D1_FILENAME]
+        return int(spec.size), spec.sha256
+    except Exception:
+        return _DEFAULT_APEX_D1_SIZE, _DEFAULT_APEX_D1_SHA256
+
+
+APEX_D1_SIZE, APEX_D1_SHA256 = _load_apex_d1_spec()
 
 
 def _fit_oob_line(ys: np.ndarray, ds: np.ndarray, cross_len: int) -> tuple[float, float]:

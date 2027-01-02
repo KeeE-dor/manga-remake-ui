@@ -27,6 +27,8 @@ def _local(path):
     path = Path(path)
     if str(path).startswith(("\\\\", "//")):
         raise ValueError("Local plugin directory required")
+    if path.is_symlink() or path.is_junction():
+        raise ValueError("Local non-symlink plugin directory required")
     path = path.resolve(strict=True)
     if path.drive.startswith("\\\\") or not path.is_dir():
         raise ValueError("Local plugin directory required")

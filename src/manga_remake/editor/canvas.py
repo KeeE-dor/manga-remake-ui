@@ -131,10 +131,42 @@ class _PageCanvas(QWidget):
             anim.deleteLater()
             self._transition_zoom = None
 
+    def _should_animate_zoom(self) -> bool:
+        from PyQt6.QtGui import QGuiApplication
+
+        win = self.window()
+        drv = getattr(win, "anim_driver", None) if win is not None else None
+        if drv is not None and getattr(getattr(drv, "anim", None), "reduce_motion", False):
+            return False
+        return self.isVisible() and QGuiApplication.platformName() != "offscreen"
+
+    def _animate_zoom(self, start: float, end: float, ms: int, apply, finish) -> None:
+        from PyQt6.QtCore import QEasingCurve, QVariantAnimation
+
+        self._stop_zoom()
+        if start == end or not self._should_animate_zoom():
+            apply(end)
+            finish()
+            return
+        anim = QVariantAnimation(self)
+        self._transition_zoom = anim
+        anim.setDuration(ms)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(float(start))
+        anim.setEndValue(float(end))
+        anim.valueChanged.connect(apply)
+
+        def done():
+            self._transition_zoom = None
+            anim.deleteLater()
+            finish()
+
+        anim.finished.connect(done)
+        anim.start()
+
     def _wheel_zoom(self, event):
         if not self.doc or getattr(self, "pen", None) is not None:
             return
-        from ..ui.motion import tween
         anchor = QPointF(event.position())
         point = self.transform().inverted()[0].map(anchor)
         base = self._goal_zoom if getattr(self, "_transition_zoom", None) else self.zoom
@@ -149,7 +181,7 @@ class _PageCanvas(QWidget):
                 self.offset += anchor - self.transform().map(point)
                 self.viewportChanged.emit(self.zoom, QPointF(self.offset))
                 self.update()
-        tween(self, "zoom", self.zoom, self._goal_zoom, 80, apply, self._finish_interaction)
+        self._animate_zoom(self.zoom, self._goal_zoom, 80, apply, self._finish_interaction)
         event.accept()
 
     def hold_frame(self):

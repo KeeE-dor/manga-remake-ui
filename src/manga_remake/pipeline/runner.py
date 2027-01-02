@@ -164,7 +164,11 @@ class SerialPipelineRunner:
         key = StageCacheKey(
             stage_id=match_stage.spec.stage_id,
             stage_version=match_stage.spec.version,
-            input_fingerprints=tuple(p.content_fingerprint for p in (*raw_pages, *top_pages)),
+            input_fingerprints=(
+                *(f"raw:{p.page_id}:{p.content_fingerprint}" for p in raw_pages),
+                "|",
+                *(f"top:{p.page_id}:{p.content_fingerprint}" for p in top_pages),
+            ),
             crop_region=CropRegion.FULL.value,
             coord_space="batch",
             model_digest=self.config.matching.matcher_id,

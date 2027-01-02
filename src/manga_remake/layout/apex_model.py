@@ -109,13 +109,19 @@ class ViTAttention(nn.Module):
 
     def forward(self, x, rope):
         n, tokens, c = x.shape
-        split = lambda t: t.view(n, tokens, self.heads, c // self.heads).transpose(1, 2)
+
+        def split(t):
+            return t.view(n, tokens, self.heads, c // self.heads).transpose(1, 2)
+
         q, k, v = split(self.q_proj(x)), split(self.k_proj(x)), split(self.v_proj(x))
         cos, sin = rope
         prefix = tokens - len(cos)  # the class token and the registers have no place on the page
-        turn = lambda t: torch.cat(
-            (t[:, :, :prefix], t[:, :, prefix:] * cos + rotate_half(t[:, :, prefix:]) * sin), dim=-2
-        )
+
+        def turn(t):
+            return torch.cat(
+                (t[:, :, :prefix], t[:, :, prefix:] * cos + rotate_half(t[:, :, prefix:]) * sin), dim=-2
+            )
+
         out = F.scaled_dot_product_attention(turn(q), turn(k), v, scale=(c // self.heads) ** -0.5)
         return self.o_proj(out.transpose(1, 2).reshape(n, tokens, c))
 
@@ -318,7 +324,10 @@ class HybridEncoder(nn.Module):
         n, c, h, w = x[2].shape
         deep = self.encoder(x[2].flatten(2).permute(0, 2, 1), self.place(h, w, x[2].device))
         deep = self.lateral_convs[0](deep.permute(0, 2, 1).reshape(n, c, h, w).contiguous())
-        up = lambda v: F.interpolate(v, scale_factor=2.0, mode="nearest")
+
+        def up(v):
+            return F.interpolate(v, scale_factor=2.0, mode="nearest")
+
         middle = self.lateral_convs[1](self.fpn_blocks[0](torch.cat([up(deep), x[1]], 1)))
         fine = self.fpn_blocks[1](torch.cat([up(middle), x[0]], 1))
         middle = self.pan_blocks[0](torch.cat([self.downsample_convs[0](fine), middle], 1))
@@ -963,6 +972,50 @@ class KoharuLayout(nn.Module):
         scores = np.where(kinds == TEXT, s[keep], 1 / (1 + np.exp(-z[keep]))).astype(np.float32)
         return torch.from_numpy(keep).to(x.device), len(texts), b[keep], kinds, scores
 
+    @staticmethod
+    def _layer_norm_2d(m):
+        return F.layer_norm(m.movedim(1, 3).float(), (m.shape[1],)).movedim(3, 1)
+
+    @staticmethod
+    def _near_band(at, lo, hi):
+        return (at >= lo - 3) & (at <= hi + 3)
+
+    def _build_letter_prior(
+        self, boxes_t, queries_t, last_f, bias, rows, columns, sub_keep, sub_texts, h, w, low
+    ):
+        n = len(sub_keep)
+        if n == 0:
+            return None
+        size = last_f.shape[1:]
+        b = boxes_t[sub_keep].floor()
+        live = (
+            self._near_band(rows, b[:, 1:2], b[:, 3:4])[:, :, None]
+            & self._near_band(columns, b[:, 0:1], b[:, 2:3])[:, None]
+        )
+        live[:, h:] = False
+        live[:, :, w:] = False
+        del b
+        read = self.letters(queries_t[sub_keep])
+        read = (read * read.shape[-1] ** -0.5).view(2 * n, len(last_f))
+        z = torch.addmm(bias.repeat(n)[:, None], read, last_f.flatten(1)).view(n, 2, *size)
+        del read
+        z = z.amax(1)
+        z.clamp_min_(low)
+        z.masked_fill_(~live, low)
+        priors = []
+        wheres = []
+        for sl in (slice(None, sub_texts), slice(sub_texts, None)):
+            if len(z[sl]) > 0:
+                priors.append(z[sl].amax(0))
+                wheres.append(live[sl].any(0))
+            else:
+                priors.append(z.new_full(size, low))
+                wheres.append(torch.full(size, low > 0, dtype=torch.bool, device=z.device))
+        prior = torch.stack(priors)
+        where = torch.stack(wheres)
+        del z, live
+        return prior, where
+
     def paint(self, x, h, w, found, keep, texts):
         """Logits [2, h, w] of the page's text and of its effects: ink where 0 and more."""
         low, vit, maps = self.config["low"], found["vit"], found["maps"]
@@ -974,8 +1027,10 @@ class KoharuLayout(nn.Module):
         size, n = last.shape[1:], len(keep)
         rows, columns = (torch.arange(v, device=x.device)[None] for v in size)
         b = found["boxes"][keep].floor()
-        near = lambda at, lo, hi: (at >= lo - 3) & (at <= hi + 3)
-        live = near(rows, b[:, 1:2], b[:, 3:4])[:, :, None] & near(columns, b[:, 0:1], b[:, 2:3])[:, None]
+        live = (
+            self._near_band(rows, b[:, 1:2], b[:, 3:4])[:, :, None]
+            & self._near_band(columns, b[:, 0:1], b[:, 2:3])[:, None]
+        )
         live[:, h:] = False
         live[:, :, w:] = False
         read = self.letters(found["queries"][keep])
@@ -987,9 +1042,8 @@ class KoharuLayout(nn.Module):
         prior = torch.stack([torch.cat([z[s], none]).amax(0) for s in halves])
         where = torch.stack([torch.cat([live[s], none > 0]).any(0) for s in halves])
 
-        level = lambda m: F.layer_norm(m.movedim(1, 3).float(), (m.shape[1],)).movedim(3, 1)
         coarse = F.interpolate(vit[-1].float(), size=maps[2].shape[2:], mode="bilinear", align_corners=False)
-        context = torch.cat([level(maps[2]), middle.float(), level(coarse)], 1).to(HALF)
+        context = torch.cat([self._layer_norm_2d(maps[2]), middle.float(), self._layer_norm_2d(coarse)], 1).to(HALF)
         more = self.detail(context, y, torch.cat([ink, prior.amax(0)[None, None]], 1).to(HALF))[0]
         return (prior + more).masked_fill(~where, low)[:, :h, :w]
 
@@ -1036,9 +1090,8 @@ class KoharuLayout(nn.Module):
         del x
 
         ink, last, middle = self.ink(y, maps, vit)
-        level = lambda m: F.layer_norm(m.movedim(1, 3).float(), (m.shape[1],)).movedim(3, 1)
         coarse = F.interpolate(vit[-1].float(), size=maps[2].shape[2:], mode="bilinear", align_corners=False)
-        context = torch.cat([level(maps[2]), middle.float(), level(coarse)], 1).to(HALF)
+        context = torch.cat([self._layer_norm_2d(maps[2]), middle.float(), self._layer_norm_2d(coarse)], 1).to(HALF)
         del maps, vit, middle, coarse
 
         ink_f = ink.float()
@@ -1049,39 +1102,16 @@ class KoharuLayout(nn.Module):
         size = last_f.shape[1:]
         rows, columns = (torch.arange(v, device=y.device)[None] for v in size)
 
-        def build_prior(sub_keep, sub_texts):
-            n = len(sub_keep)
-            if n == 0:
-                return None
-            b = boxes_t[sub_keep].floor()
-            near = lambda at, lo, hi: (at >= lo - 3) & (at <= hi + 3)
-            live = near(rows, b[:, 1:2], b[:, 3:4])[:, :, None] & near(columns, b[:, 0:1], b[:, 2:3])[:, None]
-            live[:, h:] = False
-            live[:, :, w:] = False
-            del b
-            read = self.letters(queries_t[sub_keep])
-            read = (read * read.shape[-1] ** -0.5).view(2 * n, len(last_f))
-            z = torch.addmm(bias.repeat(n)[:, None], read, last_f.flatten(1)).view(n, 2, *size)
-            del read
-            z = z.amax(1)
-            z.clamp_min_(low)
-            z.masked_fill_(~live, low)
-            priors = []
-            wheres = []
-            for sl in (slice(None, sub_texts), slice(sub_texts, None)):
-                if len(z[sl]) > 0:
-                    priors.append(z[sl].amax(0))
-                    wheres.append(live[sl].any(0))
-                else:
-                    priors.append(z.new_full(size, low))
-                    wheres.append(torch.full(size, low > 0, dtype=torch.bool, device=z.device))
-            prior = torch.stack(priors)
-            where = torch.stack(wheres)
-            del z, live
-            return prior, where
-
-        norm_prior = build_prior(keep, texts)
-        extra_prior = build_prior(extra_keep, len(t_idx)) if need_extra else None
+        norm_prior = self._build_letter_prior(
+            boxes_t, queries_t, last_f, bias, rows, columns, keep, texts, h, w, low
+        )
+        extra_prior = (
+            self._build_letter_prior(
+                boxes_t, queries_t, last_f, bias, rows, columns, extra_keep, len(t_idx), h, w, low
+            )
+            if need_extra
+            else None
+        )
         del last_f, boxes_t, queries_t, bias, rows, columns
         if need_extra:
             del extra_keep, t_idx

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-from .application.batch import execute, preflight
+from .application.batch import execute, preflight, prepare_overwrite_jobs
 from .application.flow import Flow
 from .application.workflow import Workspace, match_state, read_plan, save_state
 from .domain.config import AlgorithmId as Id, OutputFormat
@@ -29,7 +29,8 @@ def parser():
     for name in ("plugin-scan", "plugin-preset", "export-project", "modules", "validate-preset", "show-plan", "gui", "doctor", "verify", "match", "render", "inspect-project"):
         p = commands.add_parser(name)
         p.add_argument("--models", type=Path)
-        p.add_argument("--settings", type=Path, default=portable_config_dir()/"settings.json")
+        default_cfg_dir = portable_config_dir() or (Path.cwd() / "config")
+        p.add_argument("--settings", type=Path, default=default_cfg_dir / "settings.json")
         if name in ("modules", "show-plan", "validate-preset", "render", "gui", "plugin-preset"):
             p.add_argument("--trust-plugin", action="append", type=Path, default=[],
                            help="Trust a reviewed local extension directory for this process (full app permissions)")
@@ -127,6 +128,9 @@ def run(args):
     if args.cmd in ("validate-preset", "show-plan"):
         return describe_plan(cfg)
     if args.cmd == "render":
+        if getattr(args, "extensions", ()) and not args.preset:
+            from .pipeline.plugins import bind
+            cfg = bind(cfg, args.extensions)
         cfg = configured(cfg, args.mode, args.format)
     work = Workspace(cfg, args.models)
     try:
@@ -138,6 +142,9 @@ def run(args):
             save_state(args.plan, plan)
             return dict(ok=True, pages=len(pairs), paired=sum(p.top is not None for p in pairs))
         jobs = preflight(work, read_plan(args.plan, isolate=True), args.out, args.action, args.policy)
+        if args.policy == "overwrite" and not args.dry_run:
+            prepare_overwrite_jobs(jobs, cfg)
+            work.runner.recompute = "*"
         if args.cmd == "render" and args.action == "render" and not args.dry_run:
             return Flow().run(work, jobs, args.policy, CancelToken(), lambda *_a: None)
         return execute(work, jobs, args.action, args.dry_run, args.policy)

@@ -1273,6 +1273,15 @@ class RemakeView(QWidget):
             f"QPushButton:disabled {{ color: {p.text_subtle}; }}"
         )
 
+    def _slider_popup_qss(self, object_name: str) -> str:
+        p = self._palette
+        return (
+            f"QFrame#{object_name} {{ background:{p.bg_panel}; border:1px solid {p.border}; }}"
+            f"QSlider::groove:horizontal {{ height:4px; background:{p.checkbox_border}; border-radius:2px; }}"
+            f"QSlider::sub-page:horizontal {{ background:{p.accent}; border-radius:2px; }}"
+            f"QSlider::handle:horizontal {{ width:14px; margin:-5px 0; border-radius:7px; background:{p.accent}; }}"
+        )
+
     def _show_threshold_slider(self):
         from time import monotonic
         from PyQt6.QtWidgets import QSlider
@@ -1297,13 +1306,7 @@ class RemakeView(QWidget):
         slider.sliderMoved.connect(self._preview_slider)
         slider.valueChanged.connect(lambda n: button.setValue(n / 100))
         slider.sliderReleased.connect(self._end_drag)
-        p = self._palette
-        popup.setStyleSheet(
-            f"QFrame#thresholdPopup {{ background:{p.bg_panel}; border:1px solid {p.border}; }}"
-            f"QSlider::groove:horizontal {{ height:4px; background:{p.checkbox_border}; border-radius:2px; }}"
-            f"QSlider::sub-page:horizontal {{ background:{p.accent}; border-radius:2px; }}"
-            f"QSlider::handle:horizontal {{ width:14px; margin:-5px 0; border-radius:7px; background:{p.accent}; }}"
-        )
+        popup.setStyleSheet(self._slider_popup_qss("thresholdPopup"))
         self._place_slider(popup, self.threshold_stepper)
         slider.setFocus()
 
@@ -1673,13 +1676,7 @@ class RemakeView(QWidget):
             slider.valueChanged.connect(changed)
         popup = self._size_popup
         self._sync_size_slider(self.table.verticalHeader().defaultSectionSize() - 54)
-        p = self._palette
-        popup.setStyleSheet(
-            f"QFrame#sizePopup {{ background:{p.bg_panel}; border:1px solid {p.border}; }}"
-            f"QSlider::groove:horizontal {{ height:4px; background:{p.checkbox_border}; border-radius:2px; }}"
-            f"QSlider::sub-page:horizontal {{ background:{p.accent}; border-radius:2px; }}"
-            f"QSlider::handle:horizontal {{ width:14px; margin:-5px 0; border-radius:7px; background:{p.accent}; }}"
-        )
+        popup.setStyleSheet(self._slider_popup_qss("sizePopup"))
         self._place_slider(popup, btn)
         self._size_slider.setFocus()
 

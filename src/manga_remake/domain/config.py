@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -308,6 +309,12 @@ class ConfigV2:
         self.validate()
 
     def validate(self) -> None:
+        if self.version != CONFIG_V2_VERSION:
+            raise EngineError(
+                PipelineStage.CONFIG,
+                ErrorCode.INVALID_CONFIG,
+                f"Unsupported config version: {self.version}",
+            )
         if (not isinstance(self.operations, tuple)
                 or any(not isinstance(row, tuple) or len(row) != 3 or
                        not all(isinstance(v, str) and v for v in row) for row in self.operations)
@@ -338,11 +345,11 @@ class ConfigV2:
         if type(mk.mask_expand_px) is not int or not -64 <= mk.mask_expand_px <= 64:
             raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "mask_expand_px must be an integer from -64 to 64")
         out = self.output
-        if not (1 <= out.jpeg_quality <= 100):
+        if type(out.jpeg_quality) is not int or not (1 <= out.jpeg_quality <= 100):
             raise EngineError(
                 PipelineStage.CONFIG,
                 ErrorCode.INVALID_CONFIG,
-                f"output.jpeg_quality must be in 1..=100, got {out.jpeg_quality}",
+                f"output.jpeg_quality must be an integer in 1..=100, got {out.jpeg_quality}",
             )
         if type(out.png_compress_level) is not int or not (0 <= out.png_compress_level <= 9):
             raise EngineError(
@@ -351,19 +358,20 @@ class ConfigV2:
                 f"output.png_compress_level must be an integer in 0..=9, got {out.png_compress_level}",
             )
         if out.output_root is not None:
-            if out.output_root == "":
+            if not isinstance(out.output_root, str) or not out.output_root.strip():
                 raise EngineError(
                     PipelineStage.CONFIG,
                     ErrorCode.INVALID_CONFIG,
                     "output.output_root must not be empty",
                 )
-            if m.raw_dir and out.output_root == m.raw_dir:
+            norm_out = os.path.normcase(os.path.normpath(out.output_root.strip()))
+            if m.raw_dir and norm_out == os.path.normcase(os.path.normpath(m.raw_dir.strip())):
                 raise EngineError(
                     PipelineStage.CONFIG,
                     ErrorCode.INVALID_CONFIG,
                     "output.output_root must not equal matching.raw_dir",
                 )
-            if m.candidate_dir and out.output_root == m.candidate_dir:
+            if m.candidate_dir and norm_out == os.path.normcase(os.path.normpath(m.candidate_dir.strip())):
                 raise EngineError(
                     PipelineStage.CONFIG,
                     ErrorCode.INVALID_CONFIG,

@@ -420,6 +420,101 @@ def batch_stage_cache(work, render_count: int):
         work.runner.cache = prev
 
 
+def prepare_overwrite_jobs(jobs, cfg) -> None:
+    """Reset conflict/resume/reused jobs to ready when explicit overwrite is authorized."""
+    for job in jobs:
+        if job.status not in ("conflict", "resume", "reused"):
+            continue
+        if (
+            job.edited is None
+            and "manifest.json" in job.paths
+            and "mask.png" in job.paths
+            and not cfg.mask.manual_mode
+            and cfg.mask.model_id == Id.MASK_FULL_TOP
+        ):
+            job.paths.pop("mask.png", None)
+            job.previous.pop("mask.png", None)
+        job.done.clear()
+        job.status = "ready"
+
+
+def _replace_artifacts(save, job):
+    from ..export import encode
+
+    if job is not None and "image" not in job.paths:
+        yield from _artifacts(job, save.layers, save.cfg, "render")
+        return
+    data = project_bytes(save.layers, save.raw, save.top, saved=save.image_target, metadata=save.metadata)
+    if save.image_target:
+        ext = save.image_target.suffix.lstrip(".").lower()
+        yield "image", encode(save.layers.flattened, ext, save.cfg.output)
+    yield "project", data
+
+
+def _write_standalone_replace(save, token):
+    for name, data in _replace_artifacts(save, None):
+        path = save.target if name == "project" else save.image_target
+        _safe(save.root, path, ())
+        token.check_cancelled(PipelineStage.EXPORT)
+        atomic(path, data, previous=digest(path) if path.is_file() else None)
+    return save.target
+
+
+def replace_page_artifacts(save, token, *, project_key_fn=None):
+    """Atomically replace an existing page MRP and exported image after verifying digests."""
+    if project_key_fn is None:
+        from types import SimpleNamespace
+
+        def project_key_fn(pair, cfg, models, _existing):
+            work = SimpleNamespace(runner=SimpleNamespace(config=cfg), models=models)
+            return _key(pair, _signature(work, "render"))
+
+    suffix = save.target.stem.removeprefix(save.raw.display_name)
+    paths = _paths(save, save.root, save.cfg, "render", suffix)
+    if save.target != paths["project"] or not save.top:
+        return _write_standalone_replace(save, token)
+    if save.image_target:
+        paths = dict(project=save.target, image=save.image_target, receipt=paths["receipt"])
+    # Full-top exports gain a mask on the first edit. Verify it on later saves.
+    new_mask = None
+    if "manifest.json" in paths and "mask.png" not in paths and save.layers.mask is not None:
+        mask = paths["manifest.json"].with_name("mask.png")
+        if mask.exists():
+            paths["mask.png"] = mask
+        else:
+            new_mask = mask
+    inputs = _input_roots([save])
+    for path in paths.values():
+        _safe(save.root, path, inputs)
+    previous = {k: digest(p) for k, p in paths.items() if p.is_file()}
+    if "receipt" not in previous and "image" not in paths:
+        return _write_standalone_replace(save, token)
+    if "receipt" in previous:
+        record = read_json(paths["receipt"])
+        if record.get("version") != VERSION or not record.get("key"):
+            raise ValueError("Invalid export checkpoint")
+        base = record.get("editor_base_key", record["key"])
+        if save.source_layers.edit_version and "editor_base_key" not in record:
+            candidate = project_key_fn(save, save.cfg, save.models, None)
+            if edited_key(candidate, save.source_layers) == base:
+                base = candidate
+        if record.get("complete"):
+            present = {k: v for k, v in previous.items() if k != "receipt"}
+            if record.get("files") != present or set(present) != paths.keys() - {"receipt"}:
+                raise FileExistsError("Export changed since last save")
+        elif record.get("key") != edited_key(base, save.layers):
+            raise FileExistsError("Incomplete export from a different revision")
+    else:
+        base = project_key_fn(save, save.cfg, save.models, None)
+    if new_mask is not None:
+        _safe(save.root, new_mask, inputs)
+        paths["mask.png"] = new_mask
+    job = Job(save, paths, previous=previous, editor_base_key=base,
+              key=edited_key(base, save.layers))
+    commit(job, _replace_artifacts(save, job), token)
+    return save.target
+
+
 def execute(work, jobs, action="render", dry=False, policy="fail", token=None, progress=None):
     token = token or CancelToken()
     rows = []
@@ -437,7 +532,11 @@ def execute(work, jobs, action="render", dry=False, policy="fail", token=None, p
                 continue
             try:
                 token.check_cancelled(PipelineStage.EXPORT)
-                notify = lambda stage, idx=i + 1: progress(stage, idx, len(jobs)) if progress else None
+
+                def notify(stage, idx=i + 1):
+                    if progress:
+                        progress(stage, idx, len(jobs))
+
                 row.update(_run(work, job, token, action, notify))
             except (OSError, EngineError, ValueError) as exc:
                 fail_row(row, exc, i)

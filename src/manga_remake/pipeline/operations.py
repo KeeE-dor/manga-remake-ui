@@ -96,11 +96,16 @@ class ImageSteps(Steps):
         if not self.enabled:
             return self.run(slot, default, *args)
         self.token.check_cancelled(self.stage)
-        if id(image) not in self._pixels:
-            self._pixels[id(image)] = sha256(np.ascontiguousarray(image)).hexdigest()
+        key_id = id(image)
+        entry = self._pixels.get(key_id)
+        if entry is None or entry[0] is not image:
+            digest = sha256(np.ascontiguousarray(image)).hexdigest()
+            self._pixels[key_id] = (image, digest)
+        else:
+            digest = entry[1]
         key = StageCacheKey(
             stage_id=slot, stage_version=repr(self.version(slot)),
-            input_fingerprints=(self._pixels[id(image)], str(image.shape), image.dtype.str),
+            input_fingerprints=(digest, str(image.shape), image.dtype.str),
             crop_region="decoded", coord_space="image", model_digest=self.spec.version,
             params_hash=repr(params), device_key=self.spec.device_requirement,
         )
