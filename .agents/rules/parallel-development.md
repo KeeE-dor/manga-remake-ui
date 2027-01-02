@@ -21,7 +21,7 @@ description: Codex 与 Antigravity 并行开发、共享文件互斥和 GPU 排�
 ```powershell
 function Enter-MangaQueue([string]$Owner, [string[]]$Resources) {
     $ErrorActionPreference = 'Stop'
-    $root = 'D:\manga-remake\temp_parallel_queue'
+    $root = 'D:\manga-remake\manga-remake-py\.local\parallel_queue'
     [void][IO.Directory]::CreateDirectory($root)
     $guard = Join-Path $root 'gate'
     $keys = @($Resources | ForEach-Object { $_.Replace('\','/').ToLowerInvariant() })

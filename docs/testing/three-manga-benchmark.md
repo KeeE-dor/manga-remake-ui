@@ -18,12 +18,12 @@
 
 ### 配套只读基准数据目录（本机已沉淀）
 
-- **138 页开发基准清单**：`D:\manga-remake\mask-handoff-b46ce\Mask-138.csv`（115 A + 9 B + 14 C，共 138 页）
+- **138 页开发基准清单**：`D:\manga-remake\manga-remake-py\.local\benchmarks\mask-handoff-b46ce\Mask-138.csv`（115 A + 9 B + 14 C，共 138 页）
 - **138 页全页检测缓存与工具**：
-  - `D:\manga-remake\temp_d1_b46ce\`（`d1.py` 读取三书配对/MRP，`study.py` 指标定义，`mix4/` 参考掩码）
-  - `D:\manga-remake\temp_kcompare_2dc9\`（`common_k.py`、`judge.py` 特殊 ROI 定义、`l{key}.npz`/`j{key}.npz` 138 页全页候选与框缓存）
-- **60 页三书分层盲测清单**：`D:\manga-remake\temp_mask_blind_holdout\holdout_manifest.json` 与 `Holdout-60.csv`（每书 20 页，固定随机种子 `20270102`，与 138 页 **0 重叠**）
-- **9 页问题页跟踪与参考脚本**：`D:\manga-remake\temp_trace_9pages\`（`A24..A93.npz`、`verify_5b_all_gpu.py`、`val_w5_138.py` 等）
+  - `D:\manga-remake\manga-remake-py\.local\benchmarks\temp_d1_b46ce\`（`d1.py` 读取三书配对/MRP，`study.py` 指标定义，`mix4/` 参考掩码）
+  - `D:\manga-remake\manga-remake-py\.local\benchmarks\temp_kcompare_2dc9\`（`common_k.py`、`judge.py` 特殊 ROI 定义、`l{key}.npz`/`j{key}.npz` 138 页全页候选与框缓存）
+- **60 页三书分层盲测清单**：`D:\manga-remake\manga-remake-py\.local\benchmarks\temp_mask_blind_holdout\holdout_manifest.json` 与 `Holdout-60.csv`（每书 20 页，固定随机种子 `20270102`，与 138 页 **0 重叠**）
+- **9 页问题页跟踪与参考脚本**：`D:\manga-remake\manga-remake-py\.local\benchmarks\temp_trace_9pages\`（`A24..A93.npz`、`verify_5b_all_gpu.py`、`val_w5_138.py` 等）
 
 ---
 
@@ -139,7 +139,7 @@ import sys
 from pathlib import Path
 import numpy as np
 
-sys.path.insert(0, r"D:\manga-remake\temp_d1_b46ce")
+sys.path.insert(0, r"D:\manga-remake\manga-remake-py\.local\benchmarks\temp_d1_b46ce")
 import d1
 
 # 1. 遍历三本书（A=183页, B=68页, C=144页）
@@ -187,7 +187,7 @@ finally:
 3. **批测关闭阶段缓存**：在基准脚本中设 `work.runner.cache = NoopCache()`，避免多页批测对每页白算像素 SHA-256。
 4. **纯后处理优先 CPU 缓存**：改 `apex_evidence` / `apex_recovery` / `apex_filter` 等纯 CPU 逻辑时，先跑 `val_w5_138.py` 复用 `temp_kcompare_2dc9` 全页缓存（~10 秒跑完 138 页），不要空烧 GPU。
 
-本机 `D:\manga-remake\temp_trace_9pages\` 下已有可直接参考的基准脚本（运行前请先核对脚本内 `MODELS_DIR = Path(r"D:\manga-remake\manga-remake-py\models")`）：
+本机 `D:\manga-remake\manga-remake-py\.local\benchmarks\temp_trace_9pages\` 下已有可直接参考的基准脚本（运行前请先核对脚本内 `MODELS_DIR = Path(r"D:\manga-remake\manga-remake-py\models")`）：
 
 - **`val_w5_138.py`**（**T3 首选，~10 秒纯 CPU**）：复用 `temp_kcompare_2dc9` 全页缓存，快速评估纯后处理/过滤逻辑在 138 页上的全量指标。
 - **`verify_5b_all_gpu.py`**（**仅 T4 终验用，约 2–3 分钟 GPU**）：跑完 **60 页三书盲测（分 A/B/C 汇总） + 9 页问题页端到端 `Workspace` + `测试图集` 3 页烟雾**（注意移除旧脚本的双模型切换部分）。
