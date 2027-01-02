@@ -1,4 +1,4 @@
-"""ConfigV2 schema, enum mappings, and KHL1 8-byte encoder."""
+"""ConfigV2 schema and enum mappings."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from enum import Enum, IntEnum
 import json
 import math
 from pathlib import Path
-import struct
 from typing import Any, TypeVar
 
 from .errors import EngineError, ErrorCode, PipelineStage
@@ -258,7 +257,7 @@ class AlignConfig:
 # Accept these fields on legacy input, but never persist or fingerprint them.
 RETIRED_SETTINGS = {
     "mask": frozenset({"tiled_inference", "tile_size", "tile_overlap", "small_text_enhancement",
-                       "koharu_layout", "mask_expand", "mask_coverage"}),
+                       "apex_zoom_recheck", "koharu_layout", "mask_expand", "mask_coverage"}),
     "resource": frozenset({"koharu_light", "koharu_percent"}),
 }
 
@@ -271,7 +270,6 @@ class MaskConfig:
     mask_expand_px: int = 0
     coverage_impl: str = ""
     coverage_version: str = ""
-    apex_zoom_recheck: bool = True
 
 
 @dataclass(frozen=True)
@@ -337,8 +335,6 @@ class ConfigV2:
                 f"align.align_review_mae_threshold must be finite and >= 0, got {a.align_review_mae_threshold}",
             )
         mk = self.mask
-        if type(mk.apex_zoom_recheck) is not bool:
-            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "apex_zoom_recheck must be a bool")
         if type(mk.mask_expand_px) is not int or not -64 <= mk.mask_expand_px <= 64:
             raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "mask_expand_px must be an integer from -64 to 64")
         out = self.output
@@ -369,18 +365,16 @@ class ConfigV2:
                 )
 
 
-def encode_khl1_options(align: AlignConfig, mask: MaskConfig) -> bytes:
-    """Pack the 8-byte KHL1 option header matching `scripts/layout/protocol.py`."""
-    return struct.pack(
-        "<BBBBBBBB",
-        int(align.roma_warp_mode),
-        int(align.roma_nonrigid_strength),
-        int(align.align_resample_filter),
-        int(align.top_tone_match),
-        int(align.top_sharpen),
-        1, 0,  # Reserved bytes in the alignment header.
-        int(align.top_denoise),
-    )
+def alignment_options(align: AlignConfig) -> dict[str, int]:
+    return {
+        "warp_mode": int(align.roma_warp_mode),
+        "nonrigid_strength": int(align.roma_nonrigid_strength),
+        "resample_filter": int(align.align_resample_filter),
+        "tone_match": int(align.top_tone_match),
+        "sharpen_level": int(align.top_sharpen),
+        "denoise_level": int(align.top_denoise),
+    }
+
 
 
 _V2_KNOWN_TOP_KEYS = frozenset({"operations", "stage_order", "version", "matching", "align", "mask", "output", "resource", "enhance"})
@@ -457,7 +451,6 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
         roma_refine=bool(mk.get("roma_refine", True)),
         manual_mode=bool(mk.get("manual_mode", False)),
         mask_expand_px=mk.get("mask_expand_px", 0),
-        apex_zoom_recheck=True,
     )
     output = OutputConfig(
         output_root=ou.get("output_root"),

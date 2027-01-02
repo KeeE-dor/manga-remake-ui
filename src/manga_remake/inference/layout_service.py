@@ -48,22 +48,15 @@ def _align_page_top(
     run_roma: bool,
     w: int,
     h: int,
-    top_prior: np.ndarray | None,
     *,
     device_override: str | None = None,
     allow_cpu_fallback: bool = True,
     roma_loader: Callable[[Path], Any] | None = None,
     runtime_state: Any = None,
-) -> tuple[np.ndarray, np.ndarray, dict[str, Any], int, np.ndarray | None]:
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any], int]:
     if not run_roma:
         interp = align_mod._interp_flag(opts["resample_filter"])
-        if top_prior is None:
-            aligned, in_bounds = align_mod._center_resize_with_bounds(top, w, h, interp)
-            warped_p = None
-        else:
-            aligned, in_bounds, warped_p = align_mod._center_resize_with_bounds(
-                top, w, h, interp, top_prior=top_prior
-            )
+        aligned, in_bounds = align_mod._center_resize_with_bounds(top, w, h, interp)
         metrics = {
             "mode": "identity" if in_bounds.all() else "center_resize",
             "p90_res": 0.0,
@@ -72,37 +65,20 @@ def _align_page_top(
             "panel_hits": 0,
             "in_bounds_pct": round(float(in_bounds.mean()) * 100.0, 2),
         }
-        return aligned, in_bounds, metrics, 0, warped_p
+        return aligned, in_bounds, metrics, 0
 
     t1 = time.perf_counter()
     refine_kwargs: dict[str, Any] = {
         "detector": detector,
         "options": opts,
-        "return_bounds": True,
         "device_override": device_override,
         "allow_cpu_fallback": allow_cpu_fallback,
         "roma_loader": roma_loader,
         "runtime_state": runtime_state,
     }
-    if top_prior is not None:
-        refine_kwargs["top_prior"] = top_prior
-    ref_res = align_mod.refine(base, top, raw, root, **refine_kwargs)
+    aligned, in_bounds, metrics = align_mod.refine(base, top, raw, root, **refine_kwargs)
     roma_ms = round((time.perf_counter() - t1) * 1000)
-    if isinstance(ref_res, tuple):
-        aligned, in_bounds, metrics = ref_res[0], ref_res[1], ref_res[2]
-        warped_p = ref_res[3] if len(ref_res) >= 4 else align_mod._resize_prior_fallback(top_prior, w, h)
-        return aligned, in_bounds, metrics, roma_ms, warped_p
-    metrics = {
-        "mode": "mock",
-        "p90_res": 0.0,
-        "grad_before": 0.0,
-        "grad_after": 0.0,
-        "panel_hits": 0,
-        "in_bounds_pct": 100.0,
-    }
-    in_bounds = np.ones((h, w), dtype=bool)
-    warped_p = align_mod._resize_prior_fallback(top_prior, w, h)
-    return ref_res, in_bounds, metrics, roma_ms, warped_p
+    return aligned, in_bounds, metrics, roma_ms
 
 
 def _post_align_top(
@@ -112,11 +88,9 @@ def _post_align_top(
     in_bounds: np.ndarray,
     metrics: dict[str, Any],
     opts: dict[str, Any],
-    prior: np.ndarray | None,
-    warped_top_prior: np.ndarray | None,
     *,
     steps=None,
-) -> tuple[np.ndarray, np.ndarray, str, np.ndarray | None]:
+) -> tuple[np.ndarray, np.ndarray, str]:
     import cv2
 
     from ..pipeline.operations import Steps
@@ -134,12 +108,7 @@ def _post_align_top(
     )
     metrics["rim_trim_px"] = rim_trim_px
     metrics["in_bounds_pct"] = round(float(in_bounds.mean()) * 100.0, 2)
-    merged_prior = prior
-    if warped_top_prior is not None and prior is not None:
-        merged_prior = steps.run(
-            "align.prior", np.maximum, prior, np.where(in_bounds, warped_top_prior, np.uint8(0))
-        )
-    return top, in_bounds, tone_status, merged_prior
+    return top, in_bounds, tone_status
 
 
 class LayoutInferenceService:
@@ -321,29 +290,12 @@ class LayoutInferenceService:
             cancel_token.check_cancelled(PipelineStage.ALIGN)
         return warp, confidence
 
-    def prepare_alignment(self, base, top_in, raw, opts, prior_copy, top_prior_copy, run_roma, cancel_token):
-        from ..pipeline.operations import Steps
-
-        return self.prepare_components(
-            base,
-            top_in,
-            raw,
-            opts,
-            prior_copy,
-            top_prior_copy,
-            run_roma,
-            cancel_token,
-            steps=Steps(token=cancel_token),
-        )
-
     def prepare_components(
         self,
         base,
         top_in,
         raw,
         opts,
-        prior_copy,
-        top_prior_copy,
         run_roma,
         cancel_token,
         *,
@@ -355,7 +307,7 @@ class LayoutInferenceService:
 
         detector = self.get_apex_detector() if detector is None else detector
         h, w = base.shape[:2]
-        aligned, in_bounds, metrics, roma_ms, warped_top_prior = steps.run(
+        aligned, in_bounds, metrics, roma_ms = steps.run(
             "align.warp",
             _align_page_top,
             align,
@@ -368,7 +320,6 @@ class LayoutInferenceService:
             run_roma,
             w,
             h,
-            top_prior_copy,
             device_override=self._requested_device,
             allow_cpu_fallback=self._allow_cpu_fallback,
             roma_loader=lambda _root: self.get_roma(),
@@ -376,7 +327,7 @@ class LayoutInferenceService:
         )
         if cancel_token is not None:
             cancel_token.check_cancelled(PipelineStage.ALIGN)
-        aligned, in_bounds, tone_status, merged_prior = _post_align_top(
-            enhance, base, aligned, in_bounds, metrics, opts, prior_copy, warped_top_prior, steps=steps
+        aligned, in_bounds, tone_status = _post_align_top(
+            enhance, base, aligned, in_bounds, metrics, opts, steps=steps
         )
-        return aligned, in_bounds, metrics, roma_ms, tone_status, merged_prior
+        return aligned, in_bounds, metrics, roma_ms, tone_status

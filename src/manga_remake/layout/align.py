@@ -136,13 +136,11 @@ def _resize_mask_to(mask, shape):
     return cv2.resize(mask.astype(np.uint8) * 255, (sw, sh), interpolation=cv2.INTER_NEAREST) > 0
 
 
-def _center_resize_with_bounds(top, w, h, interp, top_prior=None):
+def _center_resize_with_bounds(top, w, h, interp):
     th, tw = top.shape[:2]
     if (th, tw) == (h, w):
         ib = np.ones((h, w), dtype=bool)
-        if top_prior is None:
-            return top.copy(), ib
-        return top.copy(), ib, top_prior.copy()
+        return top.copy(), ib
     scale = min(w / max(1, tw), h / max(1, th))
     nw = max(1, min(w, int(round(tw * scale))))
     nh = max(1, min(h, int(round(th * scale))))
@@ -152,11 +150,7 @@ def _center_resize_with_bounds(top, w, h, interp, top_prior=None):
     x0, y0 = (w - nw) // 2, (h - nh) // 2
     canvas[y0:y0 + nh, x0:x0 + nw] = resized
     in_bounds[y0:y0 + nh, x0:x0 + nw] = True
-    if top_prior is None:
-        return canvas, in_bounds
-    p_canvas = np.zeros((h, w), dtype=np.uint8)
-    p_canvas[y0:y0 + nh, x0:x0 + nw] = cv2.resize(top_prior, (nw, nh), interpolation=cv2.INTER_LINEAR)
-    return canvas, in_bounds, p_canvas
+    return canvas, in_bounds
 
 
 def _sample_roma_correspondences(sel, warp, h, w, max_pts, th=None, tw=None):
@@ -252,19 +246,14 @@ def _fit_global_homography(p_top, p_base, tw, th, w, h):
     return H.astype(np.float64) if _is_valid_homography_for_dims(H, tw, th, w, h) else None
 
 
-def _warp_perspective_with_bounds(top, H, w, h, interp, top_prior=None):
+def _warp_perspective_with_bounds(top, H, w, h, interp):
     th, tw = top.shape[:2]
     warped = cv2.warpPerspective(top, H, (w, h), flags=interp, borderMode=cv2.BORDER_REPLICATE)
     ones = np.full((th, tw), 255, dtype=np.uint8)
     in_bounds = cv2.warpPerspective(
         ones, H, (w, h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0
     ) > 0
-    if top_prior is None:
-        return warped, in_bounds
-    warped_p = cv2.warpPerspective(
-        top_prior, H, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0
-    )
-    return warped, in_bounds, warped_p
+    return warped, in_bounds
 
 
 def _norm_conv_2d(w_map, wx_map, wy_map, sigma):
@@ -346,7 +335,7 @@ def _fit_smooth_residual_field(rtx, rty, H_inv, valid, confidence, h, w, tw, th,
 
 
 def _try_smooth_residual_warp(
-    top, H, rtx, rty, valid, confidence, ax, ay, valid_half, w, h, warp_mode, nonrigid_strength, interp, top_prior=None
+    top, H, rtx, rty, valid, confidence, ax, ay, valid_half, w, h, warp_mode, nonrigid_strength, interp
 ):
     """构建非刚性重映射并计算梯度余弦得分，供上层门控决定是否替代全局单应性。"""
     th, tw = top.shape[:2]
@@ -355,18 +344,13 @@ def _try_smooth_residual_warp(
         rtx, rty, H_inv, valid, confidence, h, w, tw, th, warp_mode, nonrigid_strength
     )
     if rx_s is None:
-        return (None, None, p90_res, 0.0, None) if top_prior is not None else (None, None, p90_res, 0.0)
+        return None, None, p90_res, 0.0
     map_x, map_y = _build_nonrigid_maps(H_inv, rx_s, ry_s, w, h)
     cand_s = cv2.remap(top, map_x, map_y, interpolation=interp, borderMode=cv2.BORDER_REPLICATE)
     ib_s = (map_x >= 0.0) & (map_x <= tw - 1.0) & (map_y >= 0.0) & (map_y <= th - 1.0)
     mask_s = valid_half & _resize_mask_to(ib_s, ax.shape)
     score_s = _grad_cosine_score_half(ax, ay, cv2.cvtColor(cand_s, cv2.COLOR_RGB2GRAY), mask_s)
-    if top_prior is None:
-        return cand_s, ib_s, p90_res, score_s
-    cand_p = cv2.remap(
-        top_prior, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0
-    )
-    return cand_s, ib_s, p90_res, score_s, cand_p
+    return cand_s, ib_s, p90_res, score_s
 
 
 def _fit_panel_affine_native(sel, paste_mask, warp, h, w, th, tw, scale_tb):
@@ -391,7 +375,7 @@ def _fit_panel_affine_native(sel, paste_mask, warp, h, w, th, tw, scale_tb):
 
 
 def _apply_panel_affine_roi(
-    a_gray, top, ones_top, M, p_bbox, paste_mask, valid_full, interp, result, in_bounds, cur_gray, top_prior, warped_prior
+    a_gray, top, ones_top, M, p_bbox, paste_mask, valid_full, interp, result, in_bounds, cur_gray
 ):
     """局部 ROI 应用分格仿射变换；仅当梯度余弦得分净提升 > 0.015 时才覆盖画布与先验。"""
     py0, py1, px0, px1 = p_bbox
@@ -417,16 +401,11 @@ def _apply_panel_affine_roi(
     result[py0:py1, px0:px1][pm_roi] = cand_roi[pm_roi]
     in_bounds[py0:py1, px0:px1][pm_roi] = ib_roi[pm_roi]
     cur_gray[py0:py1, px0:px1][pm_roi] = cand_gray_roi[pm_roi]
-    if top_prior is not None and warped_prior is not None:
-        p_roi = cv2.warpAffine(
-            top_prior, M_roi, roi_sz, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0
-        )
-        warped_prior[py0:py1, px0:px1][pm_roi] = p_roi[pm_roi]
     return True
 
 
 def _refine_panels_from_native(
-    a_gray, top, result, in_bounds, raw, warp, valid, valid_full, interp, top_prior=None, warped_prior=None
+    a_gray, top, result, in_bounds, raw, warp, valid, valid_full, interp
 ):
     """按检测分格逐格尝试原生仿射细化，弥补全局/平滑变换无法处理的跨分格排版位移。"""
     h, w = a_gray.shape[:2]
@@ -450,26 +429,22 @@ def _refine_panels_from_native(
             continue
         if _apply_panel_affine_roi(
             a_gray, top, ones_top, M, p_bbox, paste_mask, valid_full, interp,
-            result, in_bounds, cur_gray, top_prior, warped_prior,
+            result, in_bounds, cur_gray,
         ):
             hits += 1
     return hits
 
 
 def _try_global_homography_warp(
-    top, valid, warp, ax, ay, valid_half, base_cand, grad_before, same_shape, w, h, interp, top_prior=None
+    top, valid, warp, ax, ay, valid_half, base_cand, grad_before, same_shape, w, h, interp
 ):
     """拟合全局单应性并按梯度余弦验收门控决定是否采纳（同尺寸要求更严格的正增益）。"""
     th, tw = top.shape[:2]
     p_base, p_top = _sample_roma_correspondences(valid, warp, h, w, 8000, th=th, tw=tw)
     H = _fit_global_homography(p_top, p_base, tw, th, w, h)
     if H is None:
-        return (None, None, None, grad_before, None) if top_prior is not None else (None, None, None, grad_before)
-    if top_prior is None:
-        cand_H, ib_H = _warp_perspective_with_bounds(top, H, w, h, interp)
-        cand_p = None
-    else:
-        cand_H, ib_H, cand_p = _warp_perspective_with_bounds(top, H, w, h, interp, top_prior=top_prior)
+        return None, None, None, grad_before
+    cand_H, ib_H = _warp_perspective_with_bounds(top, H, w, h, interp)
     h_mask = valid_half & _resize_mask_to(ib_H, ax.shape)
     score_H = _grad_cosine_score_half(ax, ay, cv2.cvtColor(cand_H, cv2.COLOR_RGB2GRAY), h_mask)
     if same_shape:
@@ -478,14 +453,12 @@ def _try_global_homography_warp(
     else:
         accepted = score_H >= grad_before - 0.005
     out_c, out_ib, out_s = (cand_H if accepted else None), (ib_H if accepted else None), (score_H if accepted else grad_before)
-    if top_prior is None:
-        return H, out_c, out_ib, out_s
-    return H, out_c, out_ib, out_s, (cand_p if accepted else None)
+    return H, out_c, out_ib, out_s
 
 
 def _apply_roma_warp_with_bounds(
     base, top, raw, warp, confidence,
-    warp_mode=WARP_AUTO, nonrigid_strength=1, resample_filter=RESAMPLE_LANCZOS4, top_prior=None,
+    warp_mode=WARP_AUTO, nonrigid_strength=1, resample_filter=RESAMPLE_LANCZOS4,
 ):
     h, w = base.shape[:2]
     th, tw = top.shape[:2]
@@ -494,56 +467,37 @@ def _apply_roma_warp_with_bounds(
     valid_full = cv2.resize(valid.astype(np.uint8) * 255, (w, h), interpolation=cv2.INTER_NEAREST) > 0 if int(valid.sum()) >= 128 else None
     if valid_full is None or not valid_full.any():
         fb_m = {'mode': 'fallback_few_pts', 'p90_res': 0.0, 'grad_before': 0.0, 'grad_after': 0.0, 'panel_hits': 0}
-        res = _center_resize_with_bounds(top, w, h, interp, top_prior=top_prior)
-        return (res[0], res[1], fb_m, res[2]) if top_prior is not None else (res[0], res[1], fb_m)
+        res = _center_resize_with_bounds(top, w, h, interp)
+        return res[0], res[1], fb_m
     a_gray = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY)
     ax, ay = _precompute_grad_half(a_gray)
     valid_half = _resize_mask_to(valid_full, ax.shape)
-    init = _center_resize_with_bounds(top, w, h, interp, top_prior=top_prior)
-    result, in_bounds, warped_prior = init[0], init[1], (init[2] if top_prior is not None else None)
+    result, in_bounds = _center_resize_with_bounds(top, w, h, interp)
     same_shape = (th, tw) == (h, w)
     mode = 'identity' if same_shape else 'center_resize'
     grad_before = _grad_cosine_score_half(ax, ay, cv2.cvtColor(result, cv2.COLOR_RGB2GRAY), valid_half & _resize_mask_to(in_bounds, ax.shape))
-    h_res = _try_global_homography_warp(top, valid, warp, ax, ay, valid_half, result, grad_before, same_shape, w, h, interp, top_prior=top_prior)
-    H, cand_H, ib_H, best_score = h_res[:4]
+    h_res = _try_global_homography_warp(top, valid, warp, ax, ay, valid_half, result, grad_before, same_shape, w, h, interp)
+    H, cand_H, ib_H, best_score = h_res
     if cand_H is not None:
         result, in_bounds, mode = cand_H, ib_H, 'homography'
-        warped_prior = h_res[4] if top_prior is not None else None
     p90_res = 0.0
     if H is not None and warp_mode not in (WARP_GLOBAL_H, WARP_PANEL_AFFINE):
         s_res = _try_smooth_residual_warp(
-            top, H, rtx, rty, valid, confidence, ax, ay, valid_half, w, h, warp_mode, nonrigid_strength, interp, top_prior=top_prior
+            top, H, rtx, rty, valid, confidence, ax, ay, valid_half, w, h, warp_mode, nonrigid_strength, interp
         )
-        cand_s, ib_s, p90_res, score_s = s_res[:4]
+        cand_s, ib_s, p90_res, score_s = s_res
         if cand_s is not None and ((score_s > best_score + 0.005) if warp_mode == WARP_AUTO else (score_s >= best_score - 0.005)):
             result, in_bounds, best_score, mode = cand_s, ib_s, score_s, 'smooth_nonrigid'
-            warped_prior = s_res[4] if top_prior is not None else None
     panel_hits = 0
     if warp_mode != WARP_GLOBAL_H and raw[PANEL]:
         panel_hits = _refine_panels_from_native(
-            a_gray, top, result, in_bounds, raw, warp, valid, valid_full, interp, top_prior=top_prior, warped_prior=warped_prior
+            a_gray, top, result, in_bounds, raw, warp, valid, valid_full, interp
         )
         if panel_hits > 0:
             mode = f'{mode}+panel'
             best_score = _grad_cosine_score_half(ax, ay, cv2.cvtColor(result, cv2.COLOR_RGB2GRAY), valid_half & _resize_mask_to(in_bounds, ax.shape))
     metrics = {'mode': mode, 'p90_res': round(p90_res, 3), 'grad_before': round(grad_before, 4), 'grad_after': round(best_score, 4), 'panel_hits': panel_hits}
-    return (result, in_bounds, metrics, warped_prior) if top_prior is not None else (result, in_bounds, metrics)
-
-
-def _apply_roma_warp(base, top, raw, warp, confidence):
-    warped, _in_bounds, _metrics = _apply_roma_warp_with_bounds(base, top, raw, warp, confidence)
-    return warped
-
-
-_ORIG_APPLY_ROMA_WARP = _apply_roma_warp
-
-
-def _resize_prior_fallback(top_prior, w, h):
-    if top_prior is None:
-        return None
-    if top_prior.shape[:2] == (h, w):
-        return top_prior.copy()
-    return cv2.resize(top_prior, (w, h), interpolation=cv2.INTER_LINEAR)
+    return result, in_bounds, metrics
 
 
 @runtime.serialized_roma
@@ -614,7 +568,7 @@ def _run_roma_match(base, top, root, detector, target_device, keep_both, roma_lo
 
 
 @torch.inference_mode()
-def refine(base, top, raw, root, detector=None, options=None, return_bounds=False, top_prior=None, *, device_override=None, allow_cpu_fallback=True, roma_loader=None, runtime_state=None):
+def refine(base, top, raw, root, detector=None, options=None, *, device_override=None, allow_cpu_fallback=True, roma_loader=None, runtime_state=None):
     """对外配准入口：调度 Detector/RoMa 显存卸载策略，完成稠密匹配、分层几何变形与指标日志上报。"""
     t_roma = time.perf_counter()
     opts = _DEFAULT_ALIGN_OPTS if options is None else options
@@ -627,24 +581,11 @@ def refine(base, top, raw, root, detector=None, options=None, return_bounds=Fals
         raise ValueError('unexpected RoMa shape')
     roma_ms = round((time.perf_counter() - t_roma) * 1000)
     t_warp = time.perf_counter()
-    h, w = base.shape[:2]
-    warped_prior = None
-    if _apply_roma_warp is not _ORIG_APPLY_ROMA_WARP:
-        warped = _apply_roma_warp(base, top, raw, warp, confidence)
-        in_bounds = np.ones((h, w), dtype=bool)
-        metrics = {'mode': 'mock', 'p90_res': 0.0, 'grad_before': 0.0, 'grad_after': 0.0, 'panel_hits': 0}
-        warped_prior = _resize_prior_fallback(top_prior, w, h)
-    elif top_prior is None:
-        warped, in_bounds, metrics = _apply_roma_warp_with_bounds(
-            base, top, raw, warp, confidence,
-            warp_mode=opts['warp_mode'], nonrigid_strength=opts['nonrigid_strength'], resample_filter=opts['resample_filter'],
-        )
-    else:
-        warped, in_bounds, metrics, warped_prior = _apply_roma_warp_with_bounds(
-            base, top, raw, warp, confidence,
-            warp_mode=opts['warp_mode'], nonrigid_strength=opts['nonrigid_strength'],
-            resample_filter=opts['resample_filter'], top_prior=top_prior,
-        )
+    warped, in_bounds, metrics = _apply_roma_warp_with_bounds(
+        base, top, raw, warp, confidence,
+        warp_mode=opts['warp_mode'], nonrigid_strength=opts['nonrigid_strength'],
+        resample_filter=opts['resample_filter'],
+    )
     warp_ms = round((time.perf_counter() - t_warp) * 1000)
     in_bounds_pct = round(float(in_bounds.mean()) * 100.0, 2)
     metrics['in_bounds_pct'] = in_bounds_pct
@@ -652,11 +593,8 @@ def refine(base, top, raw, root, detector=None, options=None, return_bounds=Fals
     _log(
         'info', 'roma_refine', roma_ms=roma_ms, warp_ms=warp_ms, keep_both=keep_both, vram_free_mb=free_mb,
         warp_mode=opts['warp_mode'], strength=opts['nonrigid_strength'], resample=opts['resample_filter'],
-        tone_match=opts['tone_match'], sharpen=opts['sharpen_level'], mask_expand=opts['mask_expand'],
-        mask_coverage=opts['mask_coverage'],
+        tone_match=opts['tone_match'], sharpen=opts['sharpen_level'],
         mode=metrics['mode'], p90_res=metrics['p90_res'], grad_before=metrics['grad_before'],
         grad_after=metrics['grad_after'], in_bounds_pct=in_bounds_pct, panel_hits=metrics['panel_hits'],
     )
-    if not return_bounds:
-        return warped
-    return (warped, in_bounds, metrics, warped_prior) if top_prior is not None else (warped, in_bounds, metrics)
+    return warped, in_bounds, metrics

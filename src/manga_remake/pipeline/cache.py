@@ -63,7 +63,6 @@ def mask_params_fingerprint(config: ConfigV2) -> str:
             "roma_refine": mk.roma_refine,
             "manual_mode": mk.manual_mode,
             "mask_expand_px": mk.mask_expand_px,
-            "apex_zoom_recheck": True,
         }
     )
 

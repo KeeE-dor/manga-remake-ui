@@ -4,9 +4,8 @@ import cv2
 import numpy as np
 import pytest
 
-from manga_remake.domain.config import ConfigV2, TopDenoiseLevel as D, encode_khl1_options, load_config_dict
+from manga_remake.domain.config import ConfigV2, TopDenoiseLevel as D, alignment_options, load_config_dict
 from manga_remake.layout.enhance import _apply_top_denoise, _auto_denoise_level
-from manga_remake.layout.protocol import _parse_align_options
 from manga_remake.pipeline.plan import apply_preset, export_preset
 
 
@@ -16,7 +15,7 @@ def test_denoise_roundtrip_without_sharpen(level):
     cfg = replace(cfg, align=replace(cfg.align, top_denoise=level))
     assert apply_preset(ConfigV2(), export_preset(cfg)).align == cfg.align
     assert load_config_dict(asdict(cfg)).align == cfg.align
-    assert _parse_align_options(encode_khl1_options(cfg.align, cfg.mask))["denoise_level"] == level
+    assert alignment_options(cfg.align)["denoise_level"] == level
 
 
 def test_legacy_strong_and_explicit_off():

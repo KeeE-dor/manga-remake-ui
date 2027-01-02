@@ -168,9 +168,6 @@ class MaskEngine:
             route=aligned.route,
             raw_objs=_obj_count(inputs.get("raw_layout")),
             top_objs=_obj_count(inputs.get("translated")),
-            prior_used=False,
-            prior_px=0,
-            prior_in_valid_px=0,
             valid_px=valid_px,
             total_px=total_px,
             in_bounds_pct=round(100.0 * valid_px / max(1, total_px), 2),
@@ -338,21 +335,3 @@ class CleanBounds:
             operations=steps.records,
         )
         return dict(processed_top=as_readonly_view(top), report=report)
-
-
-class EnhancementStage:
-    """Legacy direct-call interface for fixed-input comparisons."""
-
-    spec = StageSpec(
-        "enhance.top",
-        "3",
-        ENH,
-        ("base_rgb", "align_result", "mask_result"),
-        ("processed_top",),
-    )
-
-    def run(self, inputs, ctx):
-        data = dict(inputs)
-        data.update(SelectTop().run(data, ctx))
-        data.update(Sharpen().run(data, ctx))
-        return CleanBounds().run(data, ctx)

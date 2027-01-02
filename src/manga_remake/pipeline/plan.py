@@ -42,7 +42,6 @@ _PARAM_ALLOWLIST: dict[str, frozenset[str]] = {
     }),
     "mask.coverage": frozenset({
         "model_id", "mask_expand_px", "manual_mode",
-        "apex_zoom_recheck",
     }),
     "match.pages": frozenset({"similar_threshold", "use_hungarian_matching"}),
     "export": frozenset({"output_format", "jpeg_quality", "png_compress_level", "conflict_policy"}),
@@ -370,9 +369,6 @@ def _apply_mask_params(cfg: ConfigV2, params: dict[str, Any]) -> ConfigV2:
         mk = replace(mk, mask_expand_px=_require_int(params["mask_expand_px"], "mask_expand_px"))
     if "manual_mode" in params:
         mk = replace(mk, manual_mode=_require_bool(params["manual_mode"], "manual_mode"))
-    if "apex_zoom_recheck" in params:
-        _require_bool(params["apex_zoom_recheck"], "apex_zoom_recheck")
-        mk = replace(mk, apex_zoom_recheck=True)
     return replace(cfg, mask=mk)
 
 
@@ -401,7 +397,7 @@ def _apply_slot_params(cfg: ConfigV2, slot: str, params: Any) -> ConfigV2:
         if slot == "export":
             out = cfg.output
             if "output_format" in params:
-                out = replace(out, output_format=_parse_str_enum(params["output_format"], OutputFormat, "output_format", []))
+                out = replace(out, output_format=_parse_str_enum(params["output_format"], OutputFormat, "output_format"))
             if "jpeg_quality" in params:
                 out = replace(out, jpeg_quality=_require_int(params["jpeg_quality"], "jpeg_quality"))
             if "png_compress_level" in params:
@@ -411,7 +407,7 @@ def _apply_slot_params(cfg: ConfigV2, slot: str, params: Any) -> ConfigV2:
                 out = replace(out, png_compress_level=lvl)
             if "conflict_policy" in params:
                 out = replace(out, conflict_policy=_parse_str_enum(
-                    params["conflict_policy"], ConflictPolicy, "conflict_policy", []))
+                    params["conflict_policy"], ConflictPolicy, "conflict_policy"))
             return replace(cfg, output=out)
     except EngineError as exc:
         raise ValueError(str(exc)) from exc
@@ -429,11 +425,7 @@ def apply_preset(cfg: ConfigV2, preset: dict[str, Any]) -> ConfigV2:
         raise ValueError("Unsupported preset schema/template")
     if type(preset.get("snapshot", False)) is not bool:
         raise ValueError("Invalid preset snapshot flag")
-    # Recognise complete v1 snapshots written before the explicit flag existed.
-    legacy_full = all(any(isinstance(r, dict) and r.get("slot") == slot
-                          and isinstance(r.get("params"), dict) and (keys - {"mask_expand_px"}) <= r["params"].keys()
-                          for r in rows) for slot, keys in _PARAM_ALLOWLIST.items())
-    if preset.get("snapshot", legacy_full):
+    if preset.get("snapshot", False):
         cfg = replace(cfg, operations=(), stage_order=())
     seen: set[str] = set()
     for row in rows:
@@ -547,7 +539,6 @@ def _slot_param_dicts(cfg: ConfigV2) -> dict[str, dict[str, Any]]:
             model_id=cfg.mask.model_id,
             mask_expand_px=cfg.mask.mask_expand_px,
             manual_mode=cfg.mask.manual_mode,
-            apex_zoom_recheck=True,
         ),
         "export": dict(
             output_format=cfg.output.output_format.value,

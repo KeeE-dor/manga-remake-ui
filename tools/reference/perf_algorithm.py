@@ -952,7 +952,6 @@ def _build_enriched_bundle(
         bundle["aligned_top"] = align_result.aligned_top
         bundle["refine_route"] = align_result.route
         bundle["valid_mask"] = align_result.valid_mask
-        bundle["warped_prior"] = align_result.warped_prior
         if align_result.valid_mask is not None:
             bundle["valid_stats"] = {
                 "valid_px": int(np.count_nonzero(align_result.valid_mask)),
@@ -981,7 +980,6 @@ def _extract_bundle(result: Any) -> dict[str, Any]:
         return {
             "aligned_top": layers.top if layers else None,
             "valid_mask": None,
-            "warped_prior": None,
             "coverage_mask": layers.mask if layers else None,
             "text_mask": layers.review_text if layers else None,
             "oob_mask": None,
@@ -1012,7 +1010,6 @@ def _canonical_inliers_digest(inliers: Any) -> str | None:
 _ARRAY_SPECS = (
     ("aligned_top", "align.geometry", True),
     ("valid_mask", "align.geometry", False),
-    ("warped_prior", "align.geometry", False),
     ("coverage_mask", "mask.coverage", False),
     ("text_mask", "mask.coverage", False),
     ("oob_mask", "mask.coverage", False),
@@ -1708,7 +1705,7 @@ class SubstageTimer:
 
             self._patch(_layout_service_mod, "_align_page_top", _wrapped_align_page_top)
             self._patch(apex_mask, "compose_apex_result", self._wrap_callable("mask_compose", apex_mask.compose_apex_result))
-            for name in ("EnhancementStage", "SelectTop", "Sharpen", "SerialFilter", "CleanBounds"):
+            for name in ("SelectTop", "Sharpen", "SerialFilter", "CleanBounds"):
                 cls = getattr(_mask_engine_mod, name, None)
                 if cls is not None:
                     self._patch(cls, "run", self._wrap_callable("enhance", cls.run))
@@ -2092,7 +2089,7 @@ def run_self_drift_check(*, repeats: int = 3) -> dict[str, Any]:
         cov, txt, _ = _synthetic_mask(sample, warped)
         flat = blend_soft_alpha(sample.base_rgb, warped, cov)
         bundle = {
-            "aligned_top": warped, "valid_mask": sample.valid_bounds, "warped_prior": None,
+            "aligned_top": warped, "valid_mask": sample.valid_bounds,
             "coverage_mask": cov, "text_mask": txt, "oob_mask": np.where(sample.valid_bounds, 0, cov).astype(np.uint8),
             "flattened": flat, "pair_status": "completed", "locked": True,
             "actual_algorithm": "align.direct_resize", "coarse_route": "align.direct_resize",

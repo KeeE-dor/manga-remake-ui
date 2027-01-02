@@ -10,7 +10,8 @@ from manga_remake.domain.config import AlgorithmId as Id, ConfigV2, MaskConfig, 
 from manga_remake.domain.errors import EngineError, ErrorCode, PipelineStage, WARN_MASK_EMPTY
 from manga_remake.domain.types import AlignResult, CropRegion, MaskResult, PageRef, VersionGuard
 from manga_remake.engines.blend import BlendEngine, apply_manual_mask, blend_soft_alpha
-from manga_remake.engines.mask import EnhancementStage, MaskEngine, build_page_graph
+from manga_remake.engines.mask import MaskEngine, build_page_graph
+from manga_remake.engines.mask.engine import SelectTop, Sharpen, CleanBounds
 from manga_remake.layout.apex_mask import ApexDetection, adjust_mask_pixels
 from manga_remake.pipeline import BoundedMemoryCache, SerialPipelineRunner, StageContext
 
@@ -58,14 +59,14 @@ def _make_scene(changed: bool = True):
 
 
 def _fixed(base, top, det_b, det_p, valid, route="identity"):
-    aligned = AlignResult(top, valid, "base_to_top_sampling", route, warped_prior=None)
+    aligned = AlignResult(top, valid, "base_to_top_sampling", route)
     return dict(base_rgb=base, raw_layout=det_b, translated=det_p, align_result=aligned)
 
 
 def _render(data, cfg):
     ctx = StageContext(cfg)
     state = dict(data)
-    for stage in (MaskEngine(), EnhancementStage(), BlendEngine()):
+    for stage in (MaskEngine(), SelectTop(), Sharpen(), CleanBounds(), BlendEngine()):
         state.update(stage.run(state, ctx))
     return state
 
@@ -105,13 +106,13 @@ def _runner(base, top, valid, detections, roma=True):
         predict_crop_detail=Mock(return_value=(np.zeros((10, 10), bool), np.zeros((10, 10), bool))),
         device="cpu",
     )
-    prepare = Mock(return_value=(top.copy(), valid, {"mode": "identity"}, 0, "off", None))
+    prepare = Mock(return_value=(top.copy(), valid, {"mode": "identity"}, 0, "off"))
     layout = SimpleNamespace(
         requested_device="cpu",
         actual_device="cpu",
         allow_cpu_fallback=True,
         get_apex_detector=lambda: detector,
-        prepare_alignment=prepare,
+        prepare_components=prepare,
     )
     graph = build_page_graph(None, layout)
     runner = SerialPipelineRunner(ConfigV2(mask=MaskConfig(roma_refine=roma)), cache=BoundedMemoryCache())
@@ -143,7 +144,7 @@ def test_switch_reuses_match_roma_and_detections():
     sharp = run(3, TopSharpenLevel.STRONG)
     again = run(0)
     assert match.call_count == prepare.call_count == 1 and detect.call_count == 2
-    assert prepare.call_args.args[6] is True
+    assert prepare.call_args.args[4] is True
     assert [r.cache_hit for r in second.reports] == [True, True, False, False, False, False, False]
     assert [r.cache_hit for r in sharp.reports] == [True, True, True, False, False, False, False]
     assert [r.cache_hit for r in again.reports] == [True, True, True, False, False, True, True]
@@ -173,7 +174,10 @@ def test_switch_recomputes_oob_fill_without_changing_aligned_top():
         if enabled:
             alpha[1, 1] = 255
         data["mask_result"] = MaskResult(alpha, alpha, alpha, "apex_d1+zoom", shape)
-        result = EnhancementStage().run(data, StageContext(ConfigV2()))
+        result = dict(data)
+        ctx = StageContext(ConfigV2())
+        for stage in (SelectTop(), Sharpen(), CleanBounds()):
+            result.update(stage.run(result, ctx))
         assert result["processed_top"][1, 1, 0] == (255 if enabled else 10)
     np.testing.assert_array_equal(original, data["align_result"].aligned_top)
 

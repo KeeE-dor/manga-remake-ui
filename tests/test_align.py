@@ -110,39 +110,34 @@ class Layout:
             ),
         )
 
-    def prepare_alignment(self, base, selected, raw, opts, prior, native, roma, token):
-        self.args = selected, prior, native, roma
-        return base.copy(), np.ones(base.shape[:2], bool), {"mode": "test"}, 1, "off", prior
+    def prepare_components(self, base, selected, raw, opts, roma, token, *, steps, detector=None):
+        self.args = selected, roma
+        return base.copy(), np.ones(base.shape[:2], bool), {"mode": "test"}, 1, "off"
 
 
-@pytest.mark.parametrize("roma,manual,flags", [(True, False, 13), (False, False, 8), (True, True, 15)])
-def test_inputs_and_flags(roma, manual, flags):
+@pytest.mark.parametrize("roma,manual", [(True, False), (False, False), (True, True)])
+def test_alignment_inputs(roma, manual):
     data, layout = _inputs(), Layout()
     result = AlignmentEngine(None, layout).run(data, _ctx(roma_refine=roma, manual_mode=manual))["align_result"]
-    assert result.metrics["flags"] == flags
-    selected, prior, native, actual = layout.args
+    assert "flags" not in result.metrics
+    selected, actual = layout.args
     assert actual is roma and selected.shape == data["top_rgb" if roma else "base_rgb"].shape
-    assert prior is None and native is None
     assert not result.aligned_top.flags.writeable and not result.valid_mask.flags.writeable
     assert _estimate_bytes(result) >= 4 * data["base_rgb"].shape[0] * data["base_rgb"].shape[1]
 
 
-def test_no_false_prior_beyond_bounds():
+def test_post_align_preserves_invalid_bounds():
     a = np.full((32, 32, 3), 100, np.uint8)
     valid = np.ones(a.shape[:2], bool)
     valid[:4] = False
-    prior = np.zeros(valid.shape, np.uint8)
-    prior[1, 1] = 41
-    _, bounds, _, merged = _post_align_top(enhance, a, a, valid, {}, protocol._DEFAULT_ALIGN_OPTS,
-                                            prior, np.full_like(prior, 255))
-    assert merged[1, 1] == 41 and merged[0, 0] == 0 and merged[bounds].min() == 255
+    _, bounds, _ = _post_align_top(enhance, a, a, valid, {}, protocol._DEFAULT_ALIGN_OPTS)
+    assert not bounds[:4].any() and bounds[4:].all()
 
 
 @pytest.mark.parametrize("mode", [Id.MASK_FULL_TOP, Id.MASK_BLANK_PROJECT])
 def test_explicit_local_mode_no_models(mode):
     result = AlignmentEngine(None, Layout()).run(_inputs(), _ctx(model_id=mode, roma_refine=False))
     assert result["align_result"].valid_mask.all() and result["raw_layout"] is None
-    assert result["align_result"].warped_prior is None
 
 
 def test_cancel_or_missing_apex_cannot_become_full_top():
@@ -190,11 +185,11 @@ def test_low_confidence_and_half_pixel_centers(interp):
     p, q = align._sample_roma_correspondences(chosen, grid, 80, 90, 500, th=60, tw=60)
     np.testing.assert_allclose(p[0], [90/32-.5, 80/32-.5])
     np.testing.assert_allclose(q[0], [60/32-.5, 60/32-.5])
-    rgb, valid, metrics, prior = align._apply_roma_warp_with_bounds(
+    rgb, valid, metrics = align._apply_roma_warp_with_bounds(
         a["base_rgb"], a["top_rgb"], [[], [], [], []], grid, chosen.astype(float)*.65,
-        resample_filter=interp, top_prior=np.full((60, 60), 200, np.uint8))
+        resample_filter=interp)
     assert metrics["mode"] == "fallback_few_pts" and rgb.shape == a["base_rgb"].shape
-    assert valid.sum() == 80*80 and not prior[~valid].any()
+    assert valid.sum() == 80*80
 
 
 def test_runner_preserves_manual_pair_retries_and_caches(monkeypatch):
@@ -229,7 +224,6 @@ def test_manual_mode_without_roma_uses_direct_resize():
     result = AlignmentEngine(None, Layout()).run(data, _ctx(manual_mode=True, roma_refine=False))["align_result"]
     expected = sampling.direct_resize(data["top_rgb"], data["base_rgb"].shape[:2])
     np.testing.assert_array_equal(result.aligned_top, expected)
-    assert result.warped_prior is None
     assert result.route == "align_only"
 
 
@@ -659,7 +653,6 @@ def test_overlap_coarse_matches_serial_and_runs_concurrently(monkeypatch):
     s_res, o_res = serial_out["align_result"], overlap_out["align_result"]
     np.testing.assert_array_equal(o_res.aligned_top, s_res.aligned_top)
     np.testing.assert_array_equal(o_res.valid_mask, s_res.valid_mask)
-    assert o_res.warped_prior is None and s_res.warped_prior is None
     assert overlap_out["report"].details["coarse"] == serial_out["report"].details["coarse"]
     assert overlap_out["report"].warning_codes == serial_out["report"].warning_codes
     assert overlap_out["report"].actual_algorithm == serial_out["report"].actual_algorithm
@@ -758,12 +751,12 @@ def test_overlap_coarse_cancel_drains_and_retries_cleanly(monkeypatch):
             coarse_finished.set()
 
     class CancelLayout(GpuLayout):
-        def prepare_alignment(self, base, selected, raw, opts, prior, native, roma, token):
+        def prepare_components(self, base, selected, raw, opts, roma, token, *, steps, detector=None):
             if should_cancel[0]:
                 assert coarse_entered.wait(timeout=2.0)
                 token.cancel()
                 token.check_cancelled(PipelineStage.ALIGN)
-            return super().prepare_alignment(base, selected, raw, opts, prior, native, roma, token)
+            return super().prepare_components(base, selected, raw, opts, roma, token, steps=steps, detector=detector)
 
     monkeypatch.setattr(engine, "coarse_align", fake_coarse)
 
@@ -922,8 +915,8 @@ def test_align_mae_uses_final_valid_region_even_when_coarse_deferred():
     aligned[:16, :] = 0
 
     class ValidAwareLayout(Layout):
-        def prepare_alignment(self, base_rgb, top_rgb, raw, opts, prior, native_prior, roma, token):
-            return aligned.copy(), valid.copy(), {"mode": "roma"}, 5, "off", prior
+        def prepare_components(self, base_rgb, top_rgb, raw, opts, roma, token, *, steps, detector=None):
+            return aligned.copy(), valid.copy(), {"mode": "roma"}, 5, "off"
 
     cfg_tight = _ctx(roma_refine=True)
     cfg_tight.config = replace(
@@ -947,8 +940,8 @@ def test_align_mae_threshold_has_no_hard_32_cap():
     valid = np.ones((64, 64), bool)
 
     class FixedDiffLayout(Layout):
-        def prepare_alignment(self, base_rgb, top_rgb, raw, opts, prior, native_prior, roma, token):
-            return aligned.copy(), valid.copy(), {"mode": "roma"}, 4, "off", prior
+        def prepare_components(self, base_rgb, top_rgb, raw, opts, roma, token, *, steps, detector=None):
+            return aligned.copy(), valid.copy(), {"mode": "roma"}, 4, "off"
 
     ctx_relaxed = _ctx(roma_refine=True)
     ctx_relaxed.config = replace(

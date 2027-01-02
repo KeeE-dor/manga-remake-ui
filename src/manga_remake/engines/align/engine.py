@@ -7,12 +7,11 @@ import time
 
 import numpy as np
 
-from ...domain.config import AlgorithmId as Id, encode_khl1_options
+from ...domain.config import AlgorithmId as Id, alignment_options
 from ...domain.errors import EngineError, ErrorCode, PipelineStage, WARN_ALIGN_FALLBACK, WARN_ALIGN_NEEDS_REVIEW
 from ...domain.types import AlignResult, StageReport, _require_rgb_u8
 from ...inference.manifest import load_models_manifest
 from ...inference.device import check_provider_policy, emit_inference_log, inference_failure, provider_key
-from ...layout import protocol
 from ...pipeline.stage import StageSpec
 from ...pipeline.operations import ImageSteps, Steps
 from .coarse import Coarse, coarse_align
@@ -50,27 +49,15 @@ def _is_non_cpu_device(service) -> bool:
 class Prepared:
     image: np.ndarray
     valid: np.ndarray
-    prior: np.ndarray | None
     raw: object
     details: dict
     device: str
     failure: str | None = None
 
 
-def _flags(base, top, manual, roma):
-    flags = protocol.FLAG_ALIGN_OPTIONS
-    if roma:
-        flags |= protocol.FLAG_ROMA
-    if manual:
-        flags |= protocol.FLAG_ALIGN_ONLY
-    if base.shape != top.shape:
-        flags |= protocol.FLAG_NATIVE_TOP
-    return flags
-
-
 def _local(image, mode, failure=None):
     valid = np.ones(image.shape[:2], bool)
-    return Prepared(image, valid, None, None, dict(mode=mode, flags=0, in_bounds_pct=100.0), "cpu", failure)
+    return Prepared(image, valid, None, dict(mode=mode, in_bounds_pct=100.0), "cpu", failure)
 
 
 def _valid_mae(base: np.ndarray, image: np.ndarray, valid: np.ndarray | None) -> float:
@@ -120,8 +107,6 @@ def _report(base, coarse, prepared, config, elapsed, coarse_ms, page):
         grade=grade,
         refinement=prepared.details,
         raw_objs=_raw_obj_count(prepared.raw),
-        prior_used=False,
-        prior_px=0,
         valid_px=valid_px,
         total_px=total_px,
         in_bounds_pct=round(100.0 * valid_px / max(1, total_px), 2),
@@ -162,11 +147,10 @@ class AlignmentEngine:
             lock_reason="必需的几何对齐阶段，为后续分割和合成提供底图坐标系输入",
         )
 
-    def _refine(self, base, selected, manual, ctx, steps):
+    def _refine(self, base, selected, ctx, steps):
         cfg, token = ctx.config, ctx.cancel_token
-        opts = protocol._parse_align_options(encode_khl1_options(cfg.align, cfg.mask))
+        opts = alignment_options(cfg.align)
         roma = cfg.mask.roma_refine
-        flags = _flags(base, selected, manual, roma)
         token.check_cancelled(STAGE)
         start = time.monotonic()
         apex_det = self.layout.get_apex_detector()
@@ -174,14 +158,11 @@ class AlignmentEngine:
         roma_raw = raw.to_roma_groups() if hasattr(raw, "to_roma_groups") else raw
         raw_ms = round((time.monotonic() - start) * 1000)
         token.check_cancelled(STAGE)
-        args = (base, selected, roma_raw, opts, None, None, roma, token)
-        if hasattr(self.layout, "prepare_components"):
-            output = self.layout.prepare_components(*args, steps=steps, detector=apex_det)
-        else:
-            output = self.layout.prepare_alignment(*args)
-        image, valid, details, ms, tone, merged = output
-        details.update(raw_ms=raw_ms, roma_ms=ms, tone_status=tone, flags=flags)
-        return Prepared(image, valid, merged, raw, details, self.layout.actual_device)
+        image, valid, details, ms, tone = self.layout.prepare_components(
+            base, selected, roma_raw, opts, roma, token, steps=steps, detector=apex_det
+        )
+        details.update(raw_ms=raw_ms, roma_ms=ms, tone_status=tone)
+        return Prepared(image, valid, raw, details, self.layout.actual_device)
 
     def _should_overlap_coarse(self, ctx, manual, roma) -> bool:
         if self._overlap_coarse is False:
@@ -270,7 +251,7 @@ class AlignmentEngine:
         check_provider_policy(self.layout, ctx.config, STAGE)
         selected = top if roma else processed
         try:
-            return self._refine(base, selected, manual, ctx, steps)
+            return self._refine(base, selected, ctx, steps)
         except (EngineError, RuntimeError, FileNotFoundError) as error:
             if manual and not (isinstance(error, EngineError) and error.code != ErrorCode.EXTERNAL_TOOL_FAILED):
                 token.check_cancelled(STAGE)
@@ -307,7 +288,6 @@ class AlignmentEngine:
             prepared.valid,
             "base_to_top_sampling",
             route,
-            warped_prior=None,
             metrics=metrics,
             report=report,
         )

@@ -56,22 +56,21 @@ def _make_dual_scene() -> tuple[np.ndarray, np.ndarray]:
 def test_apex_d1_config_preset_and_fingerprint_isolation() -> None:
     base_cfg = ConfigV2()
     assert base_cfg.mask.model_id == Id.MASK_APEX_D1
-    assert base_cfg.mask.apex_zoom_recheck is True
+    assert "apex_zoom_recheck" not in config_dict(base_cfg)["mask"]
     blank_cfg = replace(base_cfg, mask=replace(base_cfg.mask, model_id=Id.MASK_BLANK_PROJECT))
 
     raw_dict = config_dict(base_cfg)
     raw_dict["mask"]["apex_zoom_recheck"] = False
     rt = load_config_dict(raw_dict)
     assert rt.mask.model_id == Id.MASK_APEX_D1
-    assert rt.mask.apex_zoom_recheck is True
+    assert "apex_zoom_recheck" not in config_dict(rt, raw_dict)["mask"]
 
     preset = export_preset(base_cfg, "apex-test", include_params=True)
     for row in preset["overrides"]:
         if row.get("slot") == "mask.coverage" and isinstance(row.get("params"), dict):
-            row["params"]["apex_zoom_recheck"] = False
+            assert "apex_zoom_recheck" not in row["params"]
     applied = apply_preset(ConfigV2(), preset)
     assert applied.mask.model_id == Id.MASK_APEX_D1
-    assert applied.mask.apex_zoom_recheck is True
 
     # Fingerprint isolation: switching model_id invalidates align + mask
     assert align_params_fingerprint(base_cfg) != align_params_fingerprint(blank_cfg)
@@ -168,8 +167,8 @@ def test_pipeline_runs_apex_d1_and_switches_to_blank_project() -> None:
         ),
     )
 
-    def fake_prepare_components(b, t_in, raw, opts, prior, top_prior, roma, tok, *, steps, detector=None):
-        return t_in.copy(), np.ones((h, w), dtype=bool), {"mode": "identity"}, 0, "off", prior
+    def fake_prepare_components(b, t_in, raw, opts, roma, tok, *, steps, detector=None):
+        return t_in.copy(), np.ones((h, w), dtype=bool), {"mode": "identity"}, 0, "off"
 
     layout = SimpleNamespace(
         requested_device="cpu",
@@ -252,7 +251,6 @@ def test_ui_mask_controls_apex_only_and_mode_toggle(window) -> None:
     assert window.controls._field_rows[expand_spin].isEnabled()
     cfg, _ui, _ = window.values()
     assert cfg.mask.model_id == Id.MASK_APEX_D1
-    assert cfg.mask.apex_zoom_recheck is True
 
 
 def test_apex_v2_white_on_black_shifted_sfx_and_split_text_effect() -> None:

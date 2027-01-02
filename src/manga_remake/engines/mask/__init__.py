@@ -1,7 +1,7 @@
 """Post-alignment stages consume one geometric result across coverage strategies."""
-from .engine import DetectionStage, MaskEngine, EnhancementStage
+from .engine import DetectionStage, MaskEngine
 
-__all__ = ["DetectionStage", "MaskEngine", "EnhancementStage", "build_page_graph"]
+__all__ = ["DetectionStage", "MaskEngine", "build_page_graph"]
 
 
 def build_page_graph(manager, layout):

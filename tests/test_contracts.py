@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import struct
+from manga_remake.domain.config import alignment_options
 import subprocess
 import sys
 
@@ -50,7 +50,6 @@ from manga_remake.domain import (
     TopToneMatchMode,
     VersionGuard,
     as_readonly_view,
-    encode_khl1_options,
     load_config_dict,
     load_config_json,
     warning_requires_review,
@@ -243,7 +242,7 @@ def test_config_v2_and_strict_rejection() -> None:
         )
 
 
-def test_khl1_option_encoding_matches_protocol() -> None:
+def test_alignment_options() -> None:
     align = AlignConfig(
         roma_warp_mode=RomaWarpMode.SMOOTH_NON_RIGID,
         roma_nonrigid_strength=NonRigidStrength.TIGHT,
@@ -251,8 +250,10 @@ def test_khl1_option_encoding_matches_protocol() -> None:
         top_tone_match=TopToneMatchMode.STRONG,
         top_sharpen=TopSharpenLevel.MEDIUM,
     )
-    packed = encode_khl1_options(align, MaskConfig())
-    assert packed == struct.pack("<BBBBBBBB", 3, 2, 1, 3, 2, 1, 0, 0)
+    assert alignment_options(align) == {
+        "warp_mode": 3, "nonrigid_strength": 2, "resample_filter": 1,
+        "tone_match": 3, "sharpen_level": 2, "denoise_level": 0,
+    }
 
 
 def test_batch_summary_conservation_all_seven_statuses() -> None:

@@ -328,7 +328,6 @@ class AlignResult:
     transform_direction: str
     route: str
     coord_space: CoordinateSpace = CoordinateSpace.BASE_ALIGNED
-    warped_prior: NDArray[np.uint8] | None = None
     metrics: dict[str, float] = field(default_factory=dict)
     report: StageReport | None = None
 
@@ -344,9 +343,6 @@ class AlignResult:
         valid_ro = _require_bool_2d(self.valid_mask, "valid_mask", hw, PipelineStage.ALIGN)
         object.__setattr__(self, "aligned_top", top_ro)
         object.__setattr__(self, "valid_mask", valid_ro)
-        if self.warped_prior is not None:
-            wp_ro = _require_mask_u8(self.warped_prior, "warped_prior", hw, PipelineStage.ALIGN)
-            object.__setattr__(self, "warped_prior", wp_ro)
 
 
 @dataclass(frozen=True)
