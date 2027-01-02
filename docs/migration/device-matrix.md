@@ -30,7 +30,7 @@ Recorded during Phase P2 migration verification (`verify_20261229T032357Z`). Non
 
 ## Local OpenCV Distribution Inventory (Read-Only)
 
-Observed in the development Python environment (`manga-env`) via `manga_remake.inference.device.probe_opencv_distributions()`:
+Observed in the development Python environment (`原开发环境`) via `manga_remake.inference.device.probe_opencv_distributions()`:
 
 - `opencv-contrib-python` `4.13.0.92`
 - `opencv-python` `4.13.0.92`

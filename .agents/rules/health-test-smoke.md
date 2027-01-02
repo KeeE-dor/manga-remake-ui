@@ -15,8 +15,8 @@
 3. **标准自检命令**：
    在 `D:\manga-remake\manga-remake-py` 目录执行：
    ```powershell
-   D:\Anaconda\envs\manga-env\python.exe -m pytest
-   D:\Anaconda\envs\manga-env\python.exe tools/verify.py --profile fast   # T2/T3/T4 改用 --profile full
+   .\.venv\Scripts\python.exe -m pytest
+   .\.venv\Scripts\python.exe tools/verify.py --profile fast   # T2/T3/T4 改用 --profile full
    ```
 4. **验收与汇报要求**：
    - 核对测试通过数、退出码与关键阶段无异常报错或意外降级。

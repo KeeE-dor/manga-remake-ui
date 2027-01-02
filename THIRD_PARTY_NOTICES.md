@@ -19,7 +19,7 @@ Exact pinned versions for the Windows x64 portable package are recorded in `pack
 
 | Component | License | Role in Python 2.0 Distribution | Redistribution Notes |
 |---|---|---|---|
-| **CPython 3.12 (`python-build-standalone`)** | PSF-2.0 / MIT | Embedded standalone Windows x64 interpreter (`python/`) | Include PSF license terms; no dependency on host Python/Conda. |
+| **CPython 3.12 (`python-build-standalone`)** | PSF-2.0 / MIT | Embedded standalone Windows x64 interpreter (`python/`) | Include PSF license terms; no dependency on host Python. |
 | **PyQt6 / PyQt6-Qt6 / PyQt6_sip** | **GPL-3.0** (or Riverbank / Qt Commercial) | Desktop GUI workbench, editor canvas, native file dialogs | **Important copyleft notice**: redistributing bundled PyQt6 binaries is governed by GPL-3.0 unless a commercial PyQt6/Qt license is obtained. |
 | **PyTorch & TorchVision** | BSD-3-Clause (plus NVIDIA CUDA Toolkit EULA for `cu130` wheels) | Koharu Layout 3 apexD1 segmentation & RoMa V2 refinement | Follow BSD-3-Clause and NVIDIA CUDA redistribution terms for GPU builds. |
 | **ONNX Runtime (`onnxruntime-gpu` / `onnxruntime`)** | MIT | Local ONNX inference (DINOv2, ResNet50, XFeat) | MIT licensed; CUDA EP uses bundled PyTorch CUDA runtime DLLs on Windows. |

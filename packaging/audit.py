@@ -16,7 +16,7 @@ FORBIDDEN_TEXT_PATTERNS = (
     re.compile(r"manga-remake-rs", re.IGNORECASE),
     re.compile(r"manga-remake-ui\.exe", re.IGNORECASE),
     re.compile(r"DirectML\.dll", re.IGNORECASE),
-    re.compile(r"[A-Za-z]:[\\/]Anaconda", re.IGNORECASE),
+    re.compile(r"[A-Za-z]:[\\/](?:[^\\/]+[\\/]envs[\\/]|[^\\/]*python\d*[\\/]|(?:[^\\/]+[\\/])*\.venv[\\/])", re.IGNORECASE),
     re.compile(r"[A-Za-z]:\\Users\\", re.IGNORECASE),
     re.compile(r"rust_ref_probe", re.IGNORECASE),
 )

@@ -5,7 +5,7 @@
 ## 关键路径与环境
 
 - **仓库根目录**：`D:\manga-remake\manga-remake-py`（所有 `pytest`、Python 验证与 `git` 命令均在此目录执行）
-- **本地 Python 环境**：`D:\Anaconda\envs\manga-env\python.exe`
+- **本地 Python 环境**：`.\.venv\Scripts\python.exe`
 - **独立模型目录**：`D:\manga-remake\manga-remake-py\models\`（共 6 个必需模型文件：`apexD1.safetensors`、`dinov2_vits14.onnx`、`matcher_resnet50.onnx`、`roma.pt`、`xfeat_backbone.onnx`、`xfeat_backbone.onnx.data`）
 - **只读测试图集**（已加入 `.gitignore`，严禁修改或写入源文件）：
   - 快速烟雾图集（底图 / 顶图）：`D:\manga-remake\manga-remake-py\测试图集\底图`、`D:\manga-remake\manga-remake-py\测试图集\顶图`
@@ -30,17 +30,17 @@
 
 ```powershell
 # 1. 全量单元测试
-D:\Anaconda\envs\manga-env\python.exe -m pytest
+.\.venv\Scripts\python.exe -m pytest
 
 # 2. 轻量验证（导入隔离 + 全量 pytest + 模型存在与大小检查）
-D:\Anaconda\envs\manga-env\python.exe tools/verify.py --profile fast
+.\.venv\Scripts\python.exe tools/verify.py --profile fast
 
 # 3. 完整验证（含模型 SHA-256 校验、ONNX 会话烟雾测试与测试图集可用性检查）
-D:\Anaconda\envs\manga-env\python.exe tools/verify.py --profile full
+.\.venv\Scripts\python.exe tools/verify.py --profile full
 
 # 4. 模型与运行环境自检
 $env:PYTHONPATH = 'src'
-D:\Anaconda\envs\manga-env\python.exe -m manga_remake doctor --models models
+.\.venv\Scripts\python.exe -m manga_remake doctor --models models
 ```
 
 ## 配套规范（必读）

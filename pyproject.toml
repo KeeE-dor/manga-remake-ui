@@ -13,13 +13,13 @@ dependencies = [
 
 [project.optional-dependencies]
 desktop = ["PyQt6==6.9.1"]
-inference = [
-    "onnxruntime>=1.18",
+inference = ["manga-remake[vision]", "onnxruntime>=1.18", "torch==2.13.0", "torchvision==0.28.0"]
+inference-cu130 = ["manga-remake[vision]", "onnxruntime-gpu==1.28.0", "torch==2.13.0", "torchvision==0.28.0"]
+vision = [
+    "scipy>=1.14,<2",
     "opencv-python-headless>=4.10.0,<5",
     "rich>=13.0.0",
     "Pillow>=10.0",
-    "torch>=2.2",
-    "torchvision",
     "safetensors>=0.8.0",
     "einops>=0.8.0",
 ]
@@ -52,3 +52,28 @@ exclude = ["src/manga_remake/vendor_vision", "tools/reference"]
 [tool.ruff.lint]
 select = ["E", "F"]
 ignore = ["E501"]
+
+[tool.uv]
+environments = ["python_version == '3.12' and sys_platform == 'win32' and platform_machine == 'AMD64'"]
+conflicts = [[{extra = "inference"}, {extra = "inference-cu130"}]]
+
+[tool.uv.sources]
+torch = [{index = "cpu", extra = "inference"}, {index = "cu130", extra = "inference-cu130"}]
+torchvision = [{index = "cpu", extra = "inference"}, {index = "cu130", extra = "inference-cu130"}]
+onnxruntime-gpu = {index = "tuna"}
+onnxruntime = {index = "tuna"}
+
+[[tool.uv.index]]
+name = "tuna"
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+explicit = true
+
+[[tool.uv.index]]
+name = "cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true

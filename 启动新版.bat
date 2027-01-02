@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 title Manga Remake - Python
-set "PYTHON=D:\Anaconda\envs\manga-env\python.exe"
+set "PYTHON=%~dp0.venv\Scripts\python.exe"
 set "PYTHONPATH=%~dp0src"
 set "PYTHONUTF8=1"
 set "PYTHONHOME="
@@ -11,6 +11,7 @@ set "WORKDIR=%~dp0"
 
 if not exist "%PYTHON%" (
     echo 找不到 Python 环境 "%PYTHON%"
+    echo 请按 README.md 中的说明运行 uv sync 安装环境。
     goto failed
 )
 if not exist "%PYTHONPATH%\manga_remake\__main__.py" (

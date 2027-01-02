@@ -9,7 +9,7 @@
 
 | 验收维度 | 状态 | 实测证据摘要 | 需人工审阅项 |
 |---|---|---|---|
-| **9.1 运行依赖盘点** | **PASS** | `src/manga_remake/` 扫描 216 个源码文件，0 处 Rust / Cargo / `DirectML.dll` / `manga-remake-ui.exe` / `D:\Anaconda` / `tools/` / `subprocess` 运行期依赖；`packaging/audit.py` + 17 类反向故障注入全通过 | PyQt6 为 GPL-3.0，公开发布需核对许可（见 `THIRD_PARTY_NOTICES.md`） |
+| **9.1 运行依赖盘点** | **PASS** | `src/manga_remake/` 扫描 216 个源码文件，0 处 Rust / Cargo / `DirectML.dll` / `manga-remake-ui.exe` / `开发环境目录` / `tools/` / `subprocess` 运行期依赖；`packaging/audit.py` + 17 类反向故障注入全通过 | PyQt6 为 GPL-3.0，公开发布需核对许可（见 `THIRD_PARTY_NOTICES.md`） |
 | **9.2 可复现打包** | **PASS** | 产出无模型骨架包（`26,558` 文件，`4.07 GB`）与含模型完整包（`26,565` 文件，`5.63 GB`，7 个模型含 `xfeat_backbone.onnx.data` 全量 SHA-256 通过），单一 `opencv-python-headless==4.14.0.94`，`runtime-lock.json` 与 `SHA256SUMS.txt` 全量一致，0 份测试图/日志/配置/缓存泄露 | 公开渠道默认推荐无模型骨架包 |
 | **9.3 纯净环境验收** | **PASS** | 剥离宿主机 `PYTHON*`/`CONDA_*`/`MANGA_*`/`CARGO*`/`QT_*` 且最小 `PATH` 启动；安装路径含空格、中文与方括号（`漫画 重嵌 [v2.0]`）；无模型离线启动返回退出码 `2` 与中文指引并写入 `logs/`；完整包 `doctor` / `gui --check-launch` 退出码 `0`；诱饵 `APPDATA`/`LOCALAPPDATA`/`USERPROFILE` 零非预期写入 | 无 |
 | **9.4 设备矩阵** | **PASS（本机已验项）** | Windows CPU 与 Windows CUDA 实测通过；VRAM 释放 `1.35 GB → 0.64 GB`；`allow_cpu_fallback=False` 严格阻断、`True` 输出结构化降级告警；非本机平台均如实标注 `未验证` | 其余平台须上机实测后再宣称支持 |
@@ -34,7 +34,7 @@
 - **Qt 平台插件**：`PyQt6 6.9.1` / `PyQt6-Qt6 6.9.2`（`qwindows.dll` 已就位；Windows 启动在主线程预加载 `torch` 规避 Qt6 与 `torch._C` DLL 初始化冲突）
 - **GPU / cuDNN 路径兼容**：`boot.py` 注入 `torch/lib` 到 `PATH` 与 `os.add_dll_directory()`，已实测通过含中文、空格与方括号路径下的 cuDNN 92400 + CUDA 推理
 - **OpenCV 策略**：全包仅存在唯一 4.x 发行版 `opencv-python-headless==4.14.0.94`
-- **退役项确认**：发行包内不含 `manga-remake-ui.exe`、`DirectML.dll`、`start-rust.bat`、`Cargo.toml`、`scripts/koharu_layout.py` 或任何宿主机 Conda/Rust 路径
+- **退役项确认**：发行包内不含 `manga-remake-ui.exe`、`DirectML.dll`、`start-rust.bat`、`Cargo.toml`、`scripts/koharu_layout.py` 或任何宿主机 Python/Rust 路径
 
 ---
 

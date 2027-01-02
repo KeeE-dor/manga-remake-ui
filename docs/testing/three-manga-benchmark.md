@@ -128,7 +128,7 @@
 
 所有 GPU 推理与实图基准前，**必须**先按 [parallel-development.md](file:///D:/manga-remake/manga-remake-py/.agents/rules/parallel-development.md) 申请 `@('gpu')` 票据，测试完成并在 `finally` 中核对 `id` 和 `owner` 后释放；**严禁同时持有文件锁等待 GPU**。
 
-- Python 解释器：`D:\Anaconda\envs\manga-env\python.exe`
+- Python 解释器：`.\.venv\Scripts\python.exe`
 - 模型目录：`D:\manga-remake\manga-remake-py\models`
 - 模块路径：`$env:PYTHONPATH = 'D:\manga-remake\manga-remake-py\src'`
 
