@@ -26,7 +26,13 @@ def _as_rgb_batch(images: np.ndarray | Sequence[np.ndarray]) -> list[np.ndarray]
     return items
 
 
-def _letterbox_one(idx, rgb, out, size, fill, image_cls):
+def imagenet_pad_fill(pad_value: int = 0) -> np.ndarray:
+    """Return ImageNet-normalized RGB fill values for a constant uint8 background."""
+    return (float(pad_value) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
+
+
+def letterbox_imagenet_one(idx, rgb, out, size, fill, image_cls):
+    """Resize one RGB HWC image with Lanczos and write ImageNet-normalized CHW into `out[idx]`."""
     if rgb.ndim != 3 or rgb.shape[2] != 3:
         raise ValueError(f"expected RGB HWC image, got shape={rgb.shape}")
     h, w = rgb.shape[:2]
@@ -57,17 +63,17 @@ def preprocess_imagenet_letterbox_rgb(
     from PIL import Image
 
     batch = _as_rgb_batch(images)
-    fill = (float(pad_value) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
+    fill = imagenet_pad_fill(pad_value)
     out = np.empty((len(batch), 3, size, size), dtype=np.float32)
     if len(batch) >= 2:
         workers = min(len(batch), os.cpu_count() or 4, 8)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_letterbox_one, idx, rgb, out, size, fill, Image)
+            futures = [pool.submit(letterbox_imagenet_one, idx, rgb, out, size, fill, Image)
                        for idx, rgb in enumerate(batch)]
             for fut in futures:
                 fut.result()
     else:
-        _letterbox_one(0, batch[0], out, size, fill, Image)
+        letterbox_imagenet_one(0, batch[0], out, size, fill, Image)
     return out
 
 

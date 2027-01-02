@@ -1,5 +1,6 @@
 """Batch matching with threshold-independent feature and matrix caches."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import partial
 import os
 import time
@@ -9,8 +10,8 @@ from ...domain.config import AlgorithmId
 from ...domain.errors import PipelineStage
 from ...domain.types import StageReport
 from ...inference.device import check_provider_policy, emit_inference_log
-from ...inference.preprocess import (extract_dinov2_cls_embedding, l2_normalize_embeddings,
-                                    preprocess_imagenet_letterbox_rgb)
+from ...inference.preprocess import (extract_dinov2_cls_embedding, imagenet_pad_fill,
+                                    l2_normalize_embeddings, letterbox_imagenet_one)
 from ...pipeline.cache import StageCacheKey, BoundedMemoryCache
 from ...pipeline.stage import StageSpec
 from ...pipeline.operations import Steps
@@ -22,21 +23,38 @@ MODELS = {AlgorithmId.MATCHER_RESNET50: "matcher_resnet50.onnx",
           AlgorithmId.MATCHER_DINOV2: "dinov2_vits14.onnx"}
 
 
-def _load_pages(pages, token):
+def _load_and_letterbox(idx, page, out, size, fill, image_cls, token):
     if token:
         token.check_cancelled(PipelineStage.MATCH)
-    if len(pages) < 2:
-        return [load_rgb(page) for page in pages]
-    workers = min(len(pages), os.cpu_count() or 4, 8)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(load_rgb, pages))
+    rgb = load_rgb(page)
+    letterbox_imagenet_one(idx, rgb, out, size, fill, image_cls)
 
 
-def _prepare_batch_tensor(pages, token):
-    rgbs = _load_pages(pages, token)
+def _prepare_batch_tensor(pages, token, *, pool=None):
+    if not pages:
+        raise ValueError("images batch must be non-empty")
     if token:
         token.check_cancelled(PipelineStage.MATCH)
-    return preprocess_imagenet_letterbox_rgb(rgbs)
+    from PIL import Image
+
+    out = np.empty((len(pages), 3, 224, 224), dtype=np.float32)
+    fill = imagenet_pad_fill(0)
+    if len(pages) == 1:
+        _load_and_letterbox(0, pages[0], out, 224, fill, Image, token)
+        return out
+    cm = (nullcontext(pool) if pool is not None
+          else ThreadPoolExecutor(max_workers=min(len(pages), os.cpu_count() or 4, 8)))
+    with cm as active_pool:
+        futures = [active_pool.submit(_load_and_letterbox, idx, page, out, 224, fill, Image, token)
+                   for idx, page in enumerate(pages)]
+        try:
+            for fut in futures:
+                fut.result()
+        except BaseException:
+            for fut in futures:
+                fut.cancel()
+            raise
+    return out
 
 
 def _infer_batch(manager, tensor, model, token):
@@ -85,9 +103,16 @@ class MatchEngine:
         self.device = "cpu"
 
     def _store_batch(self, batch, features, table):
+        items = []
         for key, vec in zip(batch, features, strict=True):
-            table[key] = vec.copy()
-            self.cache.put(key, table[key], size_bytes=vec.nbytes)
+            copied = vec.copy()
+            table[key] = copied
+            items.append((key, copied, vec.nbytes))
+        if hasattr(self.cache, "put_batch"):
+            self.cache.put_batch(items)
+        else:
+            for key, copied, size_bytes in items:
+                self.cache.put(key, copied, size_bytes=size_bytes)
         self.extracted += len(batch)
 
     def _track_batches(self, batches, missing):
@@ -100,11 +125,12 @@ class MatchEngine:
             if self.progress and len(batch) > 1:
                 self.progress('提取特征', done, len(missing), missing[batch[-1]])
 
-    def _features_prefetch(self, batches, missing, model, token, steps, table):
+    def _features_prefetch(self, batches, missing, model, token, steps, table, prep_pool):
         if token:
             token.check_cancelled(PipelineStage.MATCH)
+        prep = partial(_prepare_batch_tensor, pool=prep_pool)
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="match-prefetch") as prefetcher:
-            next_fut = prefetcher.submit(_prepare_batch_tensor, [missing[k] for k in batches[0]], token)
+            next_fut = prefetcher.submit(prep, [missing[k] for k in batches[0]], token)
             try:
                 for idx, batch in enumerate(self._track_batches(batches, missing)):
                     if token:
@@ -113,7 +139,7 @@ class MatchEngine:
                     next_fut = None
                     if idx + 1 < len(batches) and not (token and token.is_cancelled()):
                         next_fut = prefetcher.submit(
-                            _prepare_batch_tensor, [missing[k] for k in batches[idx + 1]], token
+                            prep, [missing[k] for k in batches[idx + 1]], token
                         )
                     features = steps.run("match.features", _infer_batch, self.manager, tensor, model, token)
                     if token:
@@ -137,7 +163,9 @@ class MatchEngine:
         pending = list(missing)
         batches = [pending[start:start + self.batch_size] for start in range(0, len(pending), self.batch_size)]
         if "match.features" not in steps.bound and len(batches) > 1:
-            self._features_prefetch(batches, missing, model, token, steps, table)
+            workers = min(self.batch_size, os.cpu_count() or 4, 8)
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="match-prep") as prep_pool:
+                self._features_prefetch(batches, missing, model, token, steps, table, prep_pool)
         else:
             for batch in self._track_batches(batches, missing):
                 if token:

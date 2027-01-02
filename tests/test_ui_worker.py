@@ -228,3 +228,63 @@ def test_cancel_running_job_without_progress_or_gui_socket_io(tmp_path, monkeypa
             tasks.close()
             tasks.pool.shutdown(wait=True)
             serving.result(timeout=5)
+
+
+def test_remote_workspace_use_cache_flag_and_restore(tmp_path, monkeypatch):
+    from manga_remake.pipeline.cache import BoundedMemoryCache, NoopCache
+
+    raw_dir, top_dir = tmp_path / "raw", tmp_path / "top"
+    raw_dir.mkdir()
+    top_dir.mkdir()
+    Image.new("RGB", (64, 64), (40, 60, 80)).save(raw_dir / "001.png")
+    Image.new("RGB", (64, 64), (200, 210, 220)).save(top_dir / "001.png")
+
+    cfg = ConfigV2()
+    cfg = replace(
+        cfg,
+        align=replace(cfg.align, algorithm_id=AlgorithmId.ALIGN_DIRECT_RESIZE),
+        mask=replace(cfg.mask, manual_mode=True, roma_refine=False),
+        resource=replace(cfg.resource, use_gpu_directml=False),
+    )
+    work = RemoteWorkspace(cfg, tmp_path)
+    try:
+        pairs, _ = work.match(raw_dir, top_dir, "name")
+        inputs = dict(
+            base_rgb=np.full((64, 64, 3), 120, np.uint8),
+            top_rgb=np.full((64, 64, 3), 100, np.uint8),
+        )
+        seen_flags = []
+        orig_request = work._client.request
+
+        def spy_request(payload, **kwargs):
+            if payload.get("cmd") in ("render", "render_inputs"):
+                seen_flags.append((payload["cmd"], payload.get("use_cache")))
+            return orig_request(payload, **kwargs)
+
+        monkeypatch.setattr(work._client, "request", spy_request)
+
+        # Default BoundedMemoryCache passes use_cache=True; second render_inputs hits worker cache.
+        out1 = work.render_inputs(pairs[0], CancelToken(), inputs)
+        out2 = work.render_inputs(pairs[0], CancelToken(), inputs)
+        assert not any(r.cache_hit for r in out1.reports)
+        assert out2.reports[0].cache_hit and sum(r.cache_hit for r in out2.reports) >= 4
+
+        # Switching to NoopCache passes use_cache=False, skips worker cache, and restores worker's BoundedMemoryCache.
+        work.runner.cache = NoopCache()
+        out3 = work.render_inputs(pairs[0], CancelToken(), inputs)
+        out4 = work.render(pairs[0], CancelToken())
+        assert not any(r.cache_hit for r in out3.reports)
+        assert not any(r.cache_hit for r in out4.reports)
+
+        work.runner.cache = BoundedMemoryCache()
+        out5 = work.render_inputs(pairs[0], CancelToken(), inputs)
+        assert out5.reports[0].cache_hit and sum(r.cache_hit for r in out5.reports) >= 4
+        assert seen_flags == [
+            ("render_inputs", True),
+            ("render_inputs", True),
+            ("render_inputs", False),
+            ("render", False),
+            ("render_inputs", True),
+        ]
+    finally:
+        work.close()

@@ -262,3 +262,84 @@ def test_match_progress_batches_and_cache(tmp_path, monkeypatch):
     work.match(raw, top, 'model')
     assert not any(e[0].startswith('match:提取特征:') for e in events)
     work.close()
+
+
+def test_prepare_batch_tensor_matches_letterbox_bit_exact(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from manga_remake.engines.match.engine import _prepare_batch_tensor
+    from manga_remake.inference.preprocess import preprocess_imagenet_letterbox_rgb
+
+    rng = np.random.default_rng(99)
+    for idx, (w, h) in enumerate(((17, 23), (40, 15), (32, 32))):
+        rgb = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+        Image.fromarray(rgb).save(tmp_path / f"{idx}.png")
+    scanned = scan_pages(tmp_path, "raw")
+    expected = preprocess_imagenet_letterbox_rgb([load_rgb(p) for p in scanned])
+
+    np.testing.assert_array_equal(_prepare_batch_tensor(scanned, None), expected)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        np.testing.assert_array_equal(_prepare_batch_tensor(scanned, None, pool=pool), expected)
+    np.testing.assert_array_equal(_prepare_batch_tensor(scanned[:1], None), expected[:1])
+
+
+def test_feature_cache_put_batch_and_error_disable(tmp_path):
+    import sqlite3
+    from manga_remake.engines.match.feature_cache import FeatureCache
+    from manga_remake.pipeline.cache import StageCacheKey
+
+    rng = np.random.default_rng(11)
+    feat_keys = [
+        StageCacheKey("match.feature", "1", (f"fp-{i}",), "full", "rgb224", "m", "lanczos-cls")
+        for i in range(3)
+    ]
+    vecs = [rng.random(16, dtype=np.float32) for _ in range(3)]
+    non_feat = StageCacheKey("match.similarity", "1", ("fp-0",), "all", "batch", "m", "1")
+    items = [(k, v, v.nbytes) for k, v in zip(feat_keys, vecs)]
+    items.append((non_feat, np.zeros((2, 2), dtype=np.float32), 16))
+
+    cache = FeatureCache(tmp_path)
+    try:
+        cache.put_batch(items)
+        assert cache.writes == 3
+        row = cache._open().execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_features_t'"
+        ).fetchone()
+        assert row is not None
+    finally:
+        cache.close()
+
+    reloaded = FeatureCache(tmp_path)
+    try:
+        for k, v in zip(feat_keys, vecs):
+            np.testing.assert_array_equal(reloaded.get(k), v)
+        assert reloaded.get(non_feat) is None
+
+        # Simulate DB error mid-transaction: rolls back and disables disk writes cleanly.
+        reloaded._open()
+
+        class _BrokenDB:
+            in_transaction = True
+
+            def __init__(self, real):
+                self._real = real
+                self.rolled_back = False
+
+            def execute(self, sql, *args):
+                if sql == "ROLLBACK":
+                    self.rolled_back = True
+                return self._real.execute(sql, *args)
+
+            def executemany(self, *args):
+                raise sqlite3.OperationalError("disk full")
+
+            def close(self):
+                self._real.close()
+
+        broken = _BrokenDB(reloaded.db)
+        reloaded.db = broken
+        k_err = StageCacheKey("match.feature", "1", ("fp-err",), "full", "rgb224", "m", "lanczos-cls")
+        reloaded.put_batch([(k_err, vecs[0], vecs[0].nbytes)])
+        assert broken.rolled_back
+        assert reloaded.disabled
+    finally:
+        reloaded.close()

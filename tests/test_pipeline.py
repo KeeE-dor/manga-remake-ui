@@ -261,3 +261,94 @@ def test_repairing_or_top_fingerprint_change_invalidates_page_cache() -> None:
     # Same base + same top_a ID, changed content_fingerprint -> MISS on every stage
     out_a_v2 = runner.run_page(graph, raw_ref, dec_a, {"base_rgb": base, "top_rgb": top_a_img}, g, matched_ref=top_a_v2)
     assert all(not r.cache_hit for r in out_a_v2.reports)
+
+
+def test_noop_cache_skips_stage_key_digest_and_keeps_validation(monkeypatch) -> None:
+    raw_ref, top_ref, base, top = _make_synthetic_pair()
+    graph = build_fake_page_graph()
+    guard = VersionGuard("j-noop", 1, 0)
+    dec = PairDecision.manual(raw_ref.page_id, top_ref.page_id)
+
+    cached_runner = SerialPipelineRunner(ConfigV2(), cache=BoundedMemoryCache(), simulated=True)
+    expected = cached_runner.run_page(graph, raw_ref, dec, {"base_rgb": base, "top_rgb": top}, guard, matched_ref=top_ref)
+
+    noop_runner = SerialPipelineRunner(ConfigV2(), cache=NoopCache(), simulated=True)
+    monkeypatch.setattr(noop_runner, "_stage_key", lambda *a, **kw: pytest.fail("_stage_key called with NoopCache"))
+    monkeypatch.setattr(StageCacheKey, "digest", lambda *a, **kw: pytest.fail("digest called with NoopCache"))
+
+    actual = noop_runner.run_page(graph, raw_ref, dec, {"base_rgb": base, "top_rgb": top}, guard, matched_ref=top_ref)
+    assert actual.status == PageBusinessStatus.COMPLETED
+    assert np.array_equal(actual.layers.flattened, expected.layers.flattened)
+
+    wrong_top = PageRef("top", "other.png", "other.png", "fp_other", CropRegion.FULL)
+    bad = noop_runner.run_page(graph, raw_ref, dec, {"base_rgb": base, "top_rgb": top}, guard, matched_ref=wrong_top)
+    assert bad.status == PageBusinessStatus.FAILED
+    assert bad.error is not None and bad.error.code == ErrorCode.INPUT_CHANGED
+
+
+def test_batch_stage_cache_in_flow_and_execute(tmp_path) -> None:
+    from PIL import Image
+    from manga_remake.application import batch
+    from manga_remake.application.flow import Flow
+    from manga_remake.application.workflow import Workspace
+    from manga_remake.domain.types import PageLayers
+
+    raw_dir, top_dir = tmp_path / "raw", tmp_path / "top"
+    raw_dir.mkdir()
+    top_dir.mkdir()
+    for name in ("01.png", "02.png"):
+        Image.new("RGB", (16, 16), (30, 40, 50)).save(raw_dir / name)
+        Image.new("RGB", (16, 16), (180, 190, 200)).save(top_dir / name)
+
+    work = Workspace(ConfigV2(), tmp_path)
+    try:
+        orig_cache = work.runner.cache
+        assert isinstance(orig_cache, BoundedMemoryCache)
+        pairs, _ = work.match(raw_dir, top_dir, "name")
+        base = np.full((16, 16, 3), 30, np.uint8)
+        mask = np.full((16, 16), 255, np.uint8)
+        layers = PageLayers(base, base, mask, None, base)
+        seen_caches: list[type] = []
+
+        def fake_render(pair, token):
+            seen_caches.append(type(work.runner.cache))
+            return PageOutcome(pair.raw.page_id, PageBusinessStatus.COMPLETED, VersionGuard("r", 1, 0), layers=layers)
+
+        work.render = fake_render
+        work.render_inputs = lambda pair, token, inputs: fake_render(pair, token)
+
+        # 1-page batch.execute keeps BoundedMemoryCache.
+        jobs_one = batch.preflight(work, pairs[:1], tmp_path / "out_one")
+        assert batch.execute(work, jobs_one)["ok"]
+        assert seen_caches == [BoundedMemoryCache]
+        assert work.runner.cache is orig_cache
+
+        # 2-page batch.execute uses NoopCache and restores orig_cache even on failure.
+        seen_caches.clear()
+        jobs_two = batch.preflight(work, pairs, tmp_path / "out_two")
+        assert batch.execute(work, jobs_two)["ok"]
+        assert seen_caches == [NoopCache, NoopCache]
+        assert work.runner.cache is orig_cache
+
+        # 2-page Flow.run uses NoopCache and restores orig_cache even when a page fails.
+        seen_caches.clear()
+        jobs_flow = batch.preflight(work, pairs, tmp_path / "out_flow")
+        for j in jobs_flow:
+            j.renderer = lambda pair, token: (
+                seen_caches.append(type(work.runner.cache)),
+                (_ for _ in ()).throw(ValueError("boom")),
+            )[1]
+        res = Flow().run(work, jobs_flow, "fail", CancelToken(), lambda *_: None)
+        assert not res["ok"]
+        assert seen_caches == [NoopCache, NoopCache]
+        assert work.runner.cache is orig_cache
+
+        # 1-page Flow.run preserves BoundedMemoryCache.
+        seen_caches.clear()
+        jobs_flow_one = batch.preflight(work, pairs[:1], tmp_path / "out_flow_one")
+        res_one = Flow().run(work, jobs_flow_one, "fail", CancelToken(), lambda *_: None)
+        assert res_one["ok"]
+        assert seen_caches == [BoundedMemoryCache]
+        assert work.runner.cache is orig_cache
+    finally:
+        work.close()

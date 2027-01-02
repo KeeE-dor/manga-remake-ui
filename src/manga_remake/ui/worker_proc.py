@@ -29,6 +29,7 @@ from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..domain.types import PageLayers, PageOutcome
 from ..inference.manifest import resolve_models_dir
 from ..pipeline import BoundedMemoryCache, CancelToken, SerialPipelineRunner
+from ..pipeline.cache import NoopCache
 from ..storage.files import log
 
 _HEADER_STRUCT = struct.Struct("<I")
@@ -312,6 +313,9 @@ class _WorkerServer:
 
     def _dispatch_render(self, req: dict[str, Any], req_id: int, token: CancelToken) -> dict[str, Any]:
         work = self._ensure_work(req["cfg"], req["models"])
+        prev_cache = work.runner.cache
+        if req.get("use_cache") is False:
+            work.runner.cache = NoopCache()
         work.runner.recompute = req.get("recompute")
         work.runner.progress = self._progress_cb(req_id)
         try:
@@ -320,6 +324,7 @@ class _WorkerServer:
             else:
                 out = work.render(req["pair"], token)
         finally:
+            work.runner.cache = prev_cache
             work.runner.recompute = None
         layers = out.layers
         actual_device = work.layout.actual_device if work.layout else work.options["requested_device"]
@@ -666,9 +671,19 @@ class RemoteWorkspace:
         finally:
             self._client.release_shm(packed.get("shm"))
 
+    def _run_inproc(self, method_name: str, *args):
+        fb = self._fallback_work()
+        prev_cache = fb.runner.cache
+        if isinstance(self.runner.cache, NoopCache):
+            fb.runner.cache = NoopCache()
+        try:
+            return getattr(fb, method_name)(*args)
+        finally:
+            fb.runner.cache = prev_cache
+
     def render(self, pair, token=None):
         if self._use_inproc_fallback():
-            return self._fallback_work().render(pair, token)
+            return self._run_inproc("render", pair, token)
         token = token or CancelToken()
         token.check_cancelled(PipelineStage.ALIGN)
         data = self._client.request(
@@ -678,6 +693,7 @@ class RemoteWorkspace:
                 "models": self.models,
                 "pair": pair,
                 "recompute": self.runner.recompute,
+                "use_cache": not isinstance(self.runner.cache, NoopCache),
             },
             token=token,
             progress=self.runner.progress,
@@ -686,7 +702,7 @@ class RemoteWorkspace:
 
     def render_inputs(self, pair, token, inputs):
         if self._use_inproc_fallback():
-            return self._fallback_work().render_inputs(pair, token, inputs)
+            return self._run_inproc("render_inputs", pair, token, inputs)
         token = token or CancelToken()
         token.check_cancelled(PipelineStage.ALIGN)
         packed, shm = _pack_arrays(inputs)
@@ -698,6 +714,7 @@ class RemoteWorkspace:
                     "models": self.models,
                     "pair": pair,
                     "recompute": self.runner.recompute,
+                    "use_cache": not isinstance(self.runner.cache, NoopCache),
                     "inputs_shm": packed,
                 },
                 token=token,

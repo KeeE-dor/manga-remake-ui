@@ -1,5 +1,6 @@
 """Plan all destinations before inference, then commit each verified artifact."""
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -10,7 +11,7 @@ from ..domain.config import AlgorithmId as Id
 from ..domain.errors import EngineError, ErrorCode, PipelineStage
 from ..pipeline.plan import BUILTINS, compile_plan
 from ..inference.manifest import compute_sha256_cached, load_models_manifest, model_path
-from ..pipeline import CancelToken
+from ..pipeline import CancelToken, NoopCache
 from ..storage.files import atomic, config_dict, digest, json_bytes, log, project_bytes, read_json
 
 VERSION = "p6.1"
@@ -358,20 +359,38 @@ def _row(job):
     return row
 
 
+@contextmanager
+def batch_stage_cache(work, render_count: int):
+    if render_count <= 1 or not hasattr(work, "runner") or isinstance(work.runner.cache, NoopCache):
+        yield
+        return
+    prev = work.runner.cache
+    work.runner.cache = NoopCache()
+    try:
+        yield
+    finally:
+        work.runner.cache = prev
+
+
 def execute(work, jobs, action="render", dry=False, policy="fail", token=None, progress=None):
     token = token or CancelToken()
     rows = []
-    for i, job in enumerate(jobs):
-        row = _row(job)
-        rows.append(row)
-        if dry or job.status not in ("ready", "resume", "reused"):
-            continue
-        try:
-            token.check_cancelled(PipelineStage.EXPORT)
-            notify = lambda stage: progress(stage, i+1, len(jobs)) if progress else None
-            row.update(_run(work, job, token, action, notify))
-        except (OSError, EngineError, ValueError) as exc:
-            fail_row(row, exc, i)
+    render_count = (
+        sum(1 for j in jobs if j.status in ("ready", "resume") and j.edited is None and len(j.done) < len(j.paths) - 1)
+        if action == "render" and not dry else 0
+    )
+    with batch_stage_cache(work, render_count):
+        for i, job in enumerate(jobs):
+            row = _row(job)
+            rows.append(row)
+            if dry or job.status not in ("ready", "resume", "reused"):
+                continue
+            try:
+                token.check_cancelled(PipelineStage.EXPORT)
+                notify = lambda stage: progress(stage, i+1, len(jobs)) if progress else None
+                row.update(_run(work, job, token, action, notify))
+            except (OSError, EngineError, ValueError) as exc:
+                fail_row(row, exc, i)
     counts = Counter(r["status"] for r in rows)
     ok = bool(rows) and not (counts["failed"] or counts["cancelled"] or counts["unpaired"])
     return dict(ok=bool(ok and (policy == "skip" or not counts["conflict"])), dry_run=dry,

@@ -10,6 +10,7 @@ from ..pipeline import CancelToken
 from ..storage.files import log
 from .batch import (
     _row,
+    batch_stage_cache,
     commit,
     fail_row,
     outcome_info,
@@ -189,7 +190,10 @@ class Flow:
         rows = [_row(job) for job in jobs]
         pending_write = None
         decoded = None
-        with ThreadPoolExecutor(1, "decode") as reader, ThreadPoolExecutor(1, "write") as writer:
+        render_count = sum(1 for j in jobs if eligible(j) and len(j.done) < len(j.paths) - 1)
+        with (batch_stage_cache(work, render_count),
+              ThreadPoolExecutor(1, "decode") as reader,
+              ThreadPoolExecutor(1, "write") as writer):
             try:
                 for i, job in enumerate(jobs):
                     self.gate(token)

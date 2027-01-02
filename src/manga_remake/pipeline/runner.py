@@ -249,7 +249,11 @@ class SerialPipelineRunner:
                 if refresh:
                     dirty.update(spec.outputs)
                 token.check_cancelled(spec.pipeline_stage, page_id=page_id)
-                parents = tuple(f"{name}:{producers.get(name, 'input')}" for name in spec.inputs)
+                parents = (
+                    ()
+                    if isinstance(ctx.cache, NoopCache)
+                    else tuple(f"{name}:{producers.get(name, 'input')}" for name in spec.inputs)
+                )
                 if self.progress:
                     self.progress(spec.stage_id)
                 outputs, report, key_digest = self._run_stage(
@@ -304,12 +308,13 @@ class SerialPipelineRunner:
         upstream_keys: tuple[str, ...],
         refresh=False,
     ) -> tuple[dict[str, Any], StageReport, str]:
-        stage = graph.stages[spec.stage_id]
-        key = self._stage_key(stage, page_ref, input_fingerprints, upstream_keys)
-        key_digest = key.digest()
         if not set(spec.inputs).issubset(state):
             raise EngineError(spec.pipeline_stage, ErrorCode.INVALID_SHAPE, f"{spec.stage_id}: missing inputs")
-        cached = None if refresh or not spec.enabled else ctx.cache.get(key)
+        stage = graph.stages[spec.stage_id]
+        use_cache = not isinstance(ctx.cache, NoopCache)
+        key = self._stage_key(stage, page_ref, input_fingerprints, upstream_keys) if use_cache else None
+        key_digest = key.digest() if key is not None else ""
+        cached = None if not use_cache or refresh or not spec.enabled else ctx.cache.get(key)
         if cached is not None:
             outputs, report = cached
             _check_outputs(spec, outputs)
@@ -334,7 +339,7 @@ class SerialPipelineRunner:
         if not raw_out.get("cacheable", True) or report.fallback_reason:
             # All downstream keys describe the healthy path, never a transient fallback.
             ctx.cache = NoopCache()
-        elif spec.enabled and not raw_out.get("transient_view"):
+        elif use_cache and spec.enabled and not raw_out.get("transient_view"):
             ctx.cache.put(key, (filtered, report))
         return filtered, report, key_digest
 

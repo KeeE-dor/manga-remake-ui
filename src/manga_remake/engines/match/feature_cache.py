@@ -27,6 +27,7 @@ class FeatureCache(BoundedMemoryCache):
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
             db.execute("CREATE TABLE IF NOT EXISTS features(k TEXT PRIMARY KEY, t INTEGER, data BLOB, checksum TEXT)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_features_t ON features(t)")
             self.db = db
         return self.db
 
@@ -56,21 +57,42 @@ class FeatureCache(BoundedMemoryCache):
             self._disable(exc)
             return None
 
-    def put(self, key, value, size_bytes=None):
-        super().put(key, value, size_bytes)
-        if self.disabled or key.stage_id != "match.feature" or value.dtype != np.float32 or value.ndim != 1:
-            return
+    def _encode_row(self, key, value, ts):
+        if (key.stage_id != "match.feature" or not isinstance(value, np.ndarray)
+                or value.dtype != np.float32 or value.ndim != 1):
+            return None
         digest = key.digest()
         data = value.tobytes()
         checksum = hashlib.sha256(digest.encode() + data).hexdigest()
+        return (digest, ts, data, checksum)
+
+    def put_batch(self, items):
+        for key, value, size_bytes in items:
+            super().put(key, value, size_bytes)
+        if self.disabled or not items:
+            return
+        ts = time_ns()
+        rows = [row for key, value, _ in items if (row := self._encode_row(key, value, ts)) is not None]
+        if not rows:
+            return
+        db = None
         try:
             db = self._open()
-            db.execute("INSERT OR REPLACE INTO features VALUES(?,?,?,?)", (digest, time_ns(), data, checksum))
-            self.writes += 1
-            if self.writes % 128 == 1:
+            db.execute("BEGIN")
+            db.executemany("INSERT OR REPLACE INTO features VALUES(?,?,?,?)", rows)
+            prev_writes = self.writes
+            new_writes = prev_writes + len(rows)
+            if (new_writes - 1) // 128 > (prev_writes - 1) // 128:
                 db.execute("DELETE FROM features WHERE k IN (SELECT k FROM features ORDER BY t DESC LIMIT -1 OFFSET 8192)")
+            db.execute("COMMIT")
+            self.writes = new_writes
         except (sqlite3.Error, OSError) as exc:
+            if db is not None and db.in_transaction:
+                db.execute("ROLLBACK")
             self._disable(exc)
+
+    def put(self, key, value, size_bytes=None):
+        self.put_batch([(key, value, size_bytes)])
 
     def clear_disk(self):
         try:
