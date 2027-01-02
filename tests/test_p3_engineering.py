@@ -136,6 +136,8 @@ def test_packaging_per_backend_lock_and_source_audit():
     shortcut_cmd = (REPO_ROOT / "packaging" / "create-shortcut.cmd").read_text(encoding="utf-8")
     assert "MangaRemake.exe" in shortcut_cmd
     assert "python\\pythonw.exe" in shortcut_cmd
+    assert "[IO.File]::Exists($exe)" in shortcut_cmd
+    assert "Test-Path $exe" not in shortcut_cmd
     launcher_cs = (REPO_ROOT / "packaging" / "launcher.cs").read_text(encoding="utf-8")
     assert "WaitForExit(3000)" in launcher_cs
     assert "gui_unhandled_exception" in launcher_cs
