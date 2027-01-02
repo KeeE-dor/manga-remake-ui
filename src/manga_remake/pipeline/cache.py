@@ -75,7 +75,7 @@ def mask_params_fingerprint(config: ConfigV2) -> str:
             "mask_expand": int(mk.mask_expand),
             "mask_expand_px": mk.mask_expand_px,
             "mask_coverage": int(mk.mask_coverage),
-            "apex_zoom_recheck": mk.apex_zoom_recheck,
+            "apex_zoom_recheck": True,
         }
     )
 

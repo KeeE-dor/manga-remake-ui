@@ -126,16 +126,14 @@ def _coverage(inputs, ctx, aligned, shape, steps, stats, *, layout=None):
         raw, translated = inputs["raw_layout"], inputs["translated"]
         if raw is None or translated is None:
             raise EngineError(SEG, ErrorCode.INVALID_SHAPE, "Missing apexD1 detections")
-        zoom_predictor = None
-        if cfg.apex_zoom_recheck and layout is not None:
-            zoom_predictor = layout.get_apex_detector().predict_crop_detail
+        zoom_predictor = layout.get_apex_detector().predict_crop_detail if layout is not None else None
         cover, text, counters = apex_mask.compose_apex_result(
             inputs["base_rgb"], aligned.aligned_top, raw, translated,
-            valid_bounds=aligned.valid_mask, zoom_recheck=cfg.apex_zoom_recheck,
+            valid_bounds=aligned.valid_mask, zoom_recheck=True,
             zoom_predictor=zoom_predictor, mask_expand_px=cfg.mask_expand_px,
         )
         stats.update(counters)
-        source = "apex_d1+zoom" if cfg.apex_zoom_recheck else "apex_d1"
+        source = "apex_d1+zoom"
         warnings = () if raw.obj_count and translated.obj_count else ("overlay.no_layout",)
         return cover, text, source, warnings, None
     if mode != Id.MASK_HYBRID_TEXT_BUBBLE:

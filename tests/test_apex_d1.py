@@ -57,25 +57,28 @@ def _make_dual_scene() -> tuple[np.ndarray, np.ndarray]:
 
 def test_apex_d1_config_preset_and_fingerprint_isolation() -> None:
     base_cfg = ConfigV2()
-    apex_5a = replace(base_cfg, mask=replace(base_cfg.mask, model_id=Id.MASK_APEX_D1, apex_zoom_recheck=False))
-    apex_5b = replace(base_cfg, mask=replace(base_cfg.mask, model_id=Id.MASK_APEX_D1, apex_zoom_recheck=True))
+    assert base_cfg.mask.apex_zoom_recheck is True
+    apex_cfg = replace(base_cfg, mask=replace(base_cfg.mask, model_id=Id.MASK_APEX_D1))
 
-    # Config round-trip
-    rt = load_config_dict(config_dict(apex_5b))
+    # Config round-trip & legacy False auto-upgrade to forced True
+    raw_dict = config_dict(apex_cfg)
+    raw_dict["mask"]["apex_zoom_recheck"] = False
+    rt = load_config_dict(raw_dict)
     assert rt.mask.model_id == Id.MASK_APEX_D1
     assert rt.mask.apex_zoom_recheck is True
 
-    # Preset round-trip
-    preset = export_preset(apex_5b, "apex-test", include_params=True)
+    # Preset round-trip & legacy False forced True
+    preset = export_preset(apex_cfg, "apex-test", include_params=True)
+    for row in preset["overrides"]:
+        if row.get("slot") == "mask.coverage" and isinstance(row.get("params"), dict):
+            row["params"]["apex_zoom_recheck"] = False
     applied = apply_preset(ConfigV2(), preset)
     assert applied.mask.model_id == Id.MASK_APEX_D1
     assert applied.mask.apex_zoom_recheck is True
 
-    # Fingerprint isolation: switching model_id invalidates align + mask;
-    # toggling apex_zoom_recheck invalidates mask ONLY (align + detections reused!).
-    assert align_params_fingerprint(base_cfg) != align_params_fingerprint(apex_5a)
-    assert align_params_fingerprint(apex_5a) == align_params_fingerprint(apex_5b)
-    assert mask_params_fingerprint(apex_5a) != mask_params_fingerprint(apex_5b)
+    # Fingerprint isolation: switching model_id invalidates align + mask
+    assert align_params_fingerprint(base_cfg) != align_params_fingerprint(apex_cfg)
+    assert mask_params_fingerprint(base_cfg) != mask_params_fingerprint(apex_cfg)
 
 
 def test_apex_mask_filters_unchanged_recovers_extra_active_box_and_zoom() -> None:
@@ -201,7 +204,7 @@ def test_pipeline_switches_cleanly_between_legacy_and_apex_d1(monkeypatch: pytes
     assert ctd_mock.call_count == 0
     assert layout.get_detector.call_count == 0
     assert apex_det.detect_detail.call_count == 2
-    assert any(r.actual_algorithm == "apex_d1" for r in out_apex.reports)
+    assert any(r.actual_algorithm == "apex_d1+zoom" for r in out_apex.reports)
 
     # Switching back to legacy hybrid on the same runner uses legacy detector + CTD
     runner.config = ConfigV2(mask=MaskConfig(model_id=Id.MASK_HYBRID_TEXT_BUBBLE, roma_refine=True))
@@ -242,21 +245,18 @@ def test_batch_signature_with_apex_d1_does_not_import_torch(tmp_path: Path) -> N
 def test_ui_mask_controls_dual_scheme_toggle(window) -> None:
     model_box = window.controls.fields["mask", "model_id"]
     cov_box = window.controls.fields["mask", "mask_coverage"]
-    zoom_toggle = window.controls.fields["mask", "apex_zoom_recheck"]
+    assert ("mask", "apex_zoom_recheck") not in window.controls.fields
 
-    # Default is legacy hybrid: mask_coverage enabled, apex_zoom_recheck disabled
+    # Default is legacy hybrid: mask_coverage enabled
     assert model_box.currentData() == Id.MASK_HYBRID_TEXT_BUBBLE
     assert window.controls._field_rows[cov_box].isEnabled()
-    assert not window.controls._field_rows[zoom_toggle].isEnabled()
 
-    # Switch to apexD1: mask_coverage disabled, apex_zoom_recheck enabled
+    # Switch to apexD1: mask_coverage disabled, zoom recheck always forced on
     idx_apex = model_box.findData(Id.MASK_APEX_D1)
     assert idx_apex >= 0
     model_box.setCurrentIndex(idx_apex)
     assert not window.controls._field_rows[cov_box].isEnabled()
-    assert window.controls._field_rows[zoom_toggle].isEnabled()
 
-    zoom_toggle.setChecked(True)
     cfg, _ui, _ = window.values()
     assert cfg.mask.model_id == Id.MASK_APEX_D1
     assert cfg.mask.apex_zoom_recheck is True

@@ -389,7 +389,8 @@ def _apply_mask_params(cfg: ConfigV2, params: dict[str, Any]) -> ConfigV2:
     if "tile_overlap" in params:
         mk = replace(mk, tile_overlap=_require_int(params["tile_overlap"], "tile_overlap"))
     if "apex_zoom_recheck" in params:
-        mk = replace(mk, apex_zoom_recheck=_require_bool(params["apex_zoom_recheck"], "apex_zoom_recheck"))
+        _require_bool(params["apex_zoom_recheck"], "apex_zoom_recheck")
+        mk = replace(mk, apex_zoom_recheck=True)
     return replace(cfg, mask=mk)
 
 
@@ -569,7 +570,7 @@ def _slot_param_dicts(cfg: ConfigV2) -> dict[str, dict[str, Any]]:
             tiled_inference=cfg.mask.tiled_inference,
             tile_size=cfg.mask.tile_size,
             tile_overlap=cfg.mask.tile_overlap,
-            apex_zoom_recheck=cfg.mask.apex_zoom_recheck,
+            apex_zoom_recheck=True,
         ),
         "export": dict(
             output_format=cfg.output.output_format.value,

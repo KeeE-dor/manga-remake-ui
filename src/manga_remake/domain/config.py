@@ -350,7 +350,7 @@ class MaskConfig:
     coverage_impl: str = ""
     coverage_version: str = ""
     small_text_enhancement: bool = True
-    apex_zoom_recheck: bool = False
+    apex_zoom_recheck: bool = True
 
 
 @dataclass(frozen=True)
@@ -594,7 +594,7 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
         mask_expand=_parse_wire_enum(mk.get("mask_expand", MaskExpandLevel.STANDARD), MaskExpandLevel, "mask.mask_expand"),
         mask_expand_px=mk.get("mask_expand_px", 0),
         mask_coverage=_parse_wire_enum(mk.get("mask_coverage", MaskCoverageMode.TEXT_ONLY), MaskCoverageMode, "mask.mask_coverage"),
-        apex_zoom_recheck=bool(mk.get("apex_zoom_recheck", False)),
+        apex_zoom_recheck=True,
     )
     output = OutputConfig(
         output_root=ou.get("output_root"),
