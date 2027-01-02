@@ -114,15 +114,15 @@ class StatusBarWidget(QFrame):
         self.progress = QProgressBar(self)
         self.progress.setObjectName("remakeProgress")
         self.progress.setFixedHeight(5)
+        self.progress.setFixedWidth(180)
         self.progress.setTextVisible(False)
         self.progress.hide()
-        self.progress.setMinimumWidth(48)
-        layout.addWidget(self.progress, 1)
+        layout.addWidget(self.progress)
 
         self.pace_label = _ElidedLabel(self)
         self.pace_label.setObjectName("remakePace")
         self.pace_label.hide()
-        layout.addWidget(self.pace_label)
+        layout.addWidget(self.pace_label, 1)
         self.editor_info = QLabel()
         self.editor_info.setObjectName("muted")
         self.editor_info.hide()
@@ -193,7 +193,6 @@ class StatusBarWidget(QFrame):
         self.counter.setText(f'<span style="color:{p.text_main}">{title}</span>{digits}')
         self.counter.show()
         self.pace_label.setText(self._format_pace())
-        self.pace_label.setFixedWidth(self.pace_label.fontMetrics().horizontalAdvance(self.pace_label.text()) + 4)
         for widget in (self.counter, self.progress, self.pace_label):
             widget.setToolTip(self._breakdown)
         self.pace_label.show()
@@ -234,9 +233,6 @@ class StatusBarWidget(QFrame):
         self._remaking = bool(active and remaking)
         if not self._remaking:
             self.counter.hide()
-            self.pace_label.setMinimumWidth(0)
-            self.pace_label.setMaximumWidth(16777215)
-        self.layout().setStretch(self.layout().indexOf(self.pace_label), int(not self._remaking))
         self.editor_metrics(self.editor_info.text())
         self._paused = bool(active and paused)
         self._pausable = bool(active and pausable)
@@ -341,7 +337,6 @@ class StatusBarWidget(QFrame):
         from .motion import tween
         self._stopping = True
         self.counter.hide()
-        self.pace_label.setFixedWidth(self.pace_label.fontMetrics().horizontalAdvance(self._tr("正在停止…", "Stopping…")) + 6)
         self.stop.setEnabled(False)
         self.pause_btn.setEnabled(False)
         self.pace_label.setText(self._tr("正在停止…", "Stopping…"))

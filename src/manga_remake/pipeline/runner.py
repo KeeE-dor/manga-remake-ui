@@ -241,7 +241,11 @@ class SerialPipelineRunner:
             token.check_cancelled(PipelineStage.ALIGN, page_id=page_id)
             input_fps = _page_input_fingerprints(page_ref, decision, matched_ref, state, ctx)
             for spec in graph.ordered_specs:
-                refresh = spec.stage_id == self.recompute or bool(dirty.intersection(spec.inputs))
+                refresh = (
+                    self.recompute in (True, "*")
+                    or spec.stage_id == self.recompute
+                    or bool(dirty.intersection(spec.inputs))
+                )
                 if refresh:
                     dirty.update(spec.outputs)
                 token.check_cancelled(spec.pipeline_stage, page_id=page_id)

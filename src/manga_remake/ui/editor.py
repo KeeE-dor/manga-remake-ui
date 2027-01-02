@@ -430,7 +430,7 @@ class Editor:
         bar.brush_buttons = (self.ed_brush_btn, self.ed_brush_tune_btn, self.ed_opacity_btn)
 
         self.ed_ref_toggle_btn = self._icon_button(
-            "refresh-ccw", tr("切换底图 / 顶图（当前：底图）", "Switch base / top (Base)")
+            "arrow-left-right", tr("切换底图 / 顶图（当前：底图）", "Switch base / top (Base)")
         )
         self.ed_ref_toggle_btn.setProperty("variant", "icon")
         self.ed_ref_toggle_btn.clicked.connect(self._toggle_ref_mode)

@@ -2701,7 +2701,8 @@ class Window(Editor, QMainWindow):
             if hasattr(j.pair, "raw")
             and (
                 j.status in ("ready", "resume")
-                or (policy in ("overwrite", "version") and j.status == "conflict")
+                or (policy == "overwrite" and j.status in ("conflict", "reused"))
+                or (policy == "version" and j.status == "conflict")
             )
         }
 
@@ -2726,7 +2727,16 @@ class Window(Editor, QMainWindow):
                 current = preflight(w, [j.pair for j in jobs], root, policy=policy, token=t, edits=edits)
             elif policy == "overwrite":
                 for job in current:
-                    if job.status in ("conflict", "resume"):
+                    if job.status in ("conflict", "resume", "reused"):
+                        if (
+                            job.edited is None
+                            and "manifest.json" in job.paths
+                            and "mask.png" in job.paths
+                            and not cfg.mask.manual_mode
+                            and cfg.mask.model_id == AlgorithmId.MASK_FULL_TOP
+                        ):
+                            job.paths.pop("mask.png", None)
+                            job.previous.pop("mask.png", None)
                         job.done.clear()
                         job.status = "ready"
             def notify(stage, *args, **kwargs):
@@ -2735,7 +2745,13 @@ class Window(Editor, QMainWindow):
                     if job.status in ("ready", "resume"):
                         on_page_done(job, {"status": "render" if stage == "render" else "saving", "pair": job.pair})
                 return n(stage, *args, **kwargs)
-            result = self.flow.run(w, current, policy, t, notify, on_page_done=on_page_done)
+            prev_recompute = w.runner.recompute
+            if policy == "overwrite" and cfg.output.overwrite_existing_remake:
+                w.runner.recompute = "*"
+            try:
+                result = self.flow.run(w, current, policy, t, notify, on_page_done=on_page_done)
+            finally:
+                w.runner.recompute = prev_recompute
             return result, current
 
         def complete(outcome):
