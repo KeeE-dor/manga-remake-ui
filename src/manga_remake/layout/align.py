@@ -500,11 +500,25 @@ def _apply_roma_warp_with_bounds(
     return result, in_bounds, metrics
 
 
+def _roma_input(arr):
+    if isinstance(arr, np.ndarray):
+        return arr if (arr.flags.c_contiguous and arr.flags.writeable) else np.array(arr, copy=True, order="C")
+    return arr.copy() if hasattr(arr, "copy") else arr
+
+
 @runtime.serialized_roma
 def _invoke_roma_on_device(model, base, top, root, dev, roma_loader=None, *, runtime_state=None):
     if model is None:
         model = roma_loader(root) if roma_loader is not None else runtime.load_roma(root)
-    if hasattr(model, "to") and (roma_loader is not None or runtime._ROMA_DEVICE != dev):
+    tracked_dev = runtime_state.roma_device if runtime_state is not None else runtime._ROMA_DEVICE
+    needs_move = False
+    if hasattr(model, "to"):
+        param = next(model.parameters(), None) if hasattr(model, "parameters") else None
+        if param is not None:
+            needs_move = (param.device.type != dev) or (tracked_dev != dev)
+        else:
+            needs_move = (roma_loader is not None) or (tracked_dev != dev)
+    if needs_move:
         model.to(dev)
     if runtime_state is None:
         runtime._ROMA_DEVICE = dev
@@ -513,7 +527,7 @@ def _invoke_roma_on_device(model, base, top, root, dev, roma_loader=None, *, run
     runtime._set_roma_device(dev)
     ctx = torch.autocast('cuda', dtype=torch.bfloat16, enabled=torch.cuda.is_bf16_supported()) if dev == 'cuda' else contextlib.nullcontext()
     with ctx:
-        return model, model.match(base.copy(), top.copy())
+        return model, model.match(_roma_input(base), _roma_input(top))
 
 
 @runtime.serialized_roma

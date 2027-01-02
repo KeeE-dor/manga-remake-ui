@@ -982,7 +982,7 @@ class KoharuLayout(nn.Module):
         return (prior + more).masked_fill(~where, low)[:, :h, :w]
 
     @torch.inference_mode()
-    def infer_shared(self, image, low_score=0.10, obj_score=0.40):
+    def infer_shared(self, image, low_score=0.10, obj_score=0.40, need_extra=True):
         """Single-pass inference sharing backbone, ViT, late_vit, ink, and context between normal
         and recovered low-confidence / on-object proposals."""
         rgb = np.ascontiguousarray(image if isinstance(image, np.ndarray) else np.asarray(image.convert("RGB")))
@@ -998,12 +998,13 @@ class KoharuLayout(nn.Module):
         found = self.find(x)
         keep, texts, boxes, kinds, _scores = self.choose(x, found)
 
-        s, k = found["score"], found["kind"]
-        sub = ((s >= low_score) & (k < 2)) | ((s >= obj_score) & (k == 2))
-        sub[keep] = False
-        t_idx = torch.where(sub & (k != EFFECT))[0]
-        e_idx = torch.where(sub & (k == EFFECT))[0]
-        extra_keep = torch.cat([t_idx, e_idx])
+        if need_extra:
+            s, k = found["score"], found["kind"]
+            sub = ((s >= low_score) & (k < 2)) | ((s >= obj_score) & (k == 2))
+            sub[keep] = False
+            t_idx = torch.where(sub & (k != EFFECT))[0]
+            e_idx = torch.where(sub & (k == EFFECT))[0]
+            extra_keep = torch.cat([t_idx, e_idx])
 
         low, vit, maps = self.config["low"], found["vit"], found["maps"]
         if self.late_vit is not None:
@@ -1049,7 +1050,7 @@ class KoharuLayout(nn.Module):
             return (merged >= 0).cpu().numpy().copy()
 
         text_mask, effect_mask = paint_subset(keep, texts, split=True)
-        extra_mask = paint_subset(extra_keep, len(t_idx), split=False)
+        extra_mask = paint_subset(extra_keep, len(t_idx), split=False) if need_extra else np.zeros(shape, dtype=bool)
         scale = max(shape) / max(h, w)
         return (
             text_mask,

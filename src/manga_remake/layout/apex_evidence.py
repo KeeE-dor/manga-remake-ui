@@ -12,6 +12,7 @@ shift-tolerant stroke evidence channels:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 
 import cv2
 import numpy as np
@@ -65,7 +66,7 @@ class ChangeEvidence:
     c1_box: np.ndarray
     c2_box: np.ndarray
 
-    @property
+    @functools.cached_property
     def ev_dark(self) -> np.ndarray:
         return self.e1 | self.e2
 
@@ -94,15 +95,22 @@ def _density_filter(strong: np.ndarray, min_count: int) -> np.ndarray:
 
 def rgb_chroma(rgb: np.ndarray) -> np.ndarray:
     """Per-pixel chroma span max(R,G,B) - min(R,G,B) as uint8."""
-    return (rgb.max(axis=2) - rgb.min(axis=2)).astype(np.uint8)
+    r, g, b = cv2.split(rgb)
+    return cv2.subtract(cv2.max(cv2.max(r, g), b), cv2.min(cv2.min(r, g), b))
+
+
+def rgb_absdiff_max(a_rgb: np.ndarray, b_rgb: np.ndarray) -> np.ndarray:
+    """Per-pixel L_inf RGB absolute difference max(|R1-R2|, |G1-G2|, |B1-B2|) as uint8."""
+    c0, c1, c2 = cv2.split(cv2.absdiff(a_rgb, b_rgb))
+    return cv2.max(cv2.max(c0, c1), c2)
 
 
 def color_envelope_distance(src_rgb: np.ndarray, other_rgb: np.ndarray, kernel: np.ndarray) -> np.ndarray:
     """Per-pixel L_inf RGB distance of `src_rgb` outside `other_rgb`'s local [erode, dilate] range."""
-    src_i16 = src_rgb.astype(np.int16)
-    hi = np.maximum(0, src_i16 - cv2.dilate(other_rgb, kernel).astype(np.int16))
-    lo = np.maximum(0, cv2.erode(other_rgb, kernel).astype(np.int16) - src_i16)
-    return np.maximum(hi, lo).max(axis=2).astype(np.uint8)
+    hi = cv2.subtract(src_rgb, cv2.dilate(other_rgb, kernel))
+    lo = cv2.subtract(cv2.erode(other_rgb, kernel), src_rgb)
+    c0, c1, c2 = cv2.split(cv2.max(hi, lo))
+    return cv2.max(cv2.max(c0, c1), c2)
 
 
 def dark_evidence(
@@ -121,9 +129,11 @@ def light_evidence(
     other: np.ndarray,
     kernel: np.ndarray = K9,
     policy: EvidencePolicy = DEFAULT_EVIDENCE_POLICY,
+    light_eroded: np.ndarray | None = None,
 ) -> np.ndarray:
     """Reliable solid light-on-dark stroke evidence (erode3 rejects B&W halftone dots)."""
-    strong = (cv2.erode(light, K3) > policy.light_ink_min) & (cv2.dilate(other, kernel) < policy.dark_bg_max)
+    eroded = cv2.erode(light, K3) if light_eroded is None else light_eroded
+    strong = (eroded > policy.light_ink_min) & (cv2.dilate(other, kernel) < policy.dark_bg_max)
     return _density_filter(strong, policy.density_min)
 
 
@@ -157,10 +167,12 @@ def extract_change_evidence(
     e1_box = dark_evidence(b_gray, p_gray, K7, policy) & valid_top
     e2_box = dark_evidence(p_gray, b_gray, K7, policy) & valid_top
 
-    l1 = light_evidence(b_gray, p_gray, K9, policy) & valid_top
-    l2 = light_evidence(p_gray, b_gray, K9, policy) & valid_top
-    l1_box = light_evidence(b_gray, p_gray, K5, policy) & valid_top
-    l2_box = light_evidence(p_gray, b_gray, K5, policy) & valid_top
+    b_erode3 = cv2.erode(b_gray, K3)
+    p_erode3 = cv2.erode(p_gray, K3)
+    l1 = light_evidence(b_gray, p_gray, K9, policy, light_eroded=b_erode3) & valid_top
+    l2 = light_evidence(p_gray, b_gray, K9, policy, light_eroded=p_erode3) & valid_top
+    l1_box = light_evidence(b_gray, p_gray, K5, policy, light_eroded=b_erode3) & valid_top
+    l2_box = light_evidence(p_gray, b_gray, K5, policy, light_eroded=p_erode3) & valid_top
 
     if has_color:
         c1 = color_evidence(base_rgb, top_rgb, either_chroma, K9, policy) & valid_top

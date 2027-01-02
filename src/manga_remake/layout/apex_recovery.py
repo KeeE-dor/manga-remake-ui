@@ -11,6 +11,7 @@ from .apex_evidence import (
     KD,
     ChangeEvidence,
     EvidencePolicy,
+    rgb_absdiff_max,
 )
 
 MAX_EFFECT_BOX_AREA = 40_000
@@ -55,7 +56,7 @@ def rescue_candidates(
     take |= _select_supported_components(labels, n, wob_fg, base_mask, ev.ev_light, cand_bin, 15)
 
     if ev.has_color and np.any(ev.ev_color):
-        rgb_diff = np.abs(ev.b_rgb.astype(np.int16) - ev.p_rgb.astype(np.int16)).max(axis=2)
+        rgb_diff = rgb_absdiff_max(ev.b_rgb, ev.p_rgb)
         color_fg = ev.either_chroma & (rgb_diff >= policy.color_cand_dist_min) & cand_bin
         take |= _select_supported_components(labels, n, color_fg, base_mask, ev.ev_color, cand_bin, 15)
 
@@ -155,7 +156,7 @@ def complete_active_boxes(
         out |= _grow_box_strokes(cand, ev_map & box_mask & ~v_cur, box_mask, unchanged_dark | unchanged_light, 12)
 
     if ev.has_color and (np.any(ev.c1_box) or np.any(ev.c2_box)):
-        rgb_diff = np.abs(ev.b_rgb.astype(np.int16) - ev.p_rgb.astype(np.int16)).max(axis=2)
+        rgb_diff = rgb_absdiff_max(ev.b_rgb, ev.p_rgb)
         unchanged_rgb = rgb_diff < policy.color_unchanged_max
         cand_c = ev.either_chroma & (rgb_diff >= policy.color_cand_dist_min) & box_mask
         for ev_map in (ev.c1_box, ev.c2_box):

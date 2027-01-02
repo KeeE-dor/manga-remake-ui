@@ -10,12 +10,13 @@ sources under a hard per-page GPU crop budget (`RecheckPolicy.max_calls`):
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 from typing import Callable
 
 import cv2
 import numpy as np
 
-from .apex_evidence import ChangeEvidence
+from .apex_evidence import ChangeEvidence, rgb_absdiff_max
 from .apex_filter import BlurPyramid, TEXT_FILTER_POLICY, filter_unchanged_components
 from .apex_recovery import iter_active_boxes, rescue_candidates, select_zoom_windows
 
@@ -90,9 +91,9 @@ def _box_iou(a: tuple[int, int, int, int], b: np.ndarray) -> float:
 
 
 def _contrast_mask(ev: ChangeEvidence, sl: tuple[slice, slice], gray_thresh: int) -> np.ndarray:
-    diff = np.abs(ev.b_gray[sl].astype(np.int16) - ev.p_gray[sl].astype(np.int16)) > gray_thresh
+    diff = cv2.absdiff(ev.b_gray[sl], ev.p_gray[sl]) > gray_thresh
     if ev.has_color:
-        rgb_diff = np.abs(ev.b_rgb[sl].astype(np.int16) - ev.p_rgb[sl].astype(np.int16)).max(axis=2)
+        rgb_diff = rgb_absdiff_max(ev.b_rgb[sl], ev.p_rgb[sl])
         diff |= ev.either_chroma[sl] & (rgb_diff >= 55)
     return diff & ev.valid_top[sl]
 
@@ -203,30 +204,45 @@ def plan_zoom_tasks(
     return groups
 
 
-def _run_crop_predictor(predictor: CropPredictor, crop_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    out = predictor(crop_rgb)
+def _run_crop_predictor(
+    predictor: CropPredictor, crop_rgb: np.ndarray, *, need_extra: bool = True
+) -> tuple[np.ndarray, np.ndarray]:
+    params = inspect.signature(predictor).parameters
+    accepts_need_extra = "need_extra" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    out = predictor(crop_rgb, need_extra=need_extra) if accepts_need_extra else predictor(crop_rgb)
     if isinstance(out, tuple) and len(out) == 2:
         return np.asarray(out[0], dtype=bool), np.asarray(out[1], dtype=bool)
     mask = np.asarray(out, dtype=bool)
     return mask, mask
 
 
-def _focus_mask(shape: tuple[int, int], box: tuple[int, int, int, int], pad: int) -> np.ndarray:
+def _focus_bounds(shape: tuple[int, int], box: tuple[int, int, int, int], pad: int) -> tuple[int, int, int, int]:
     h, w = shape
+    return max(0, box[1] - pad), min(h, box[3] + pad), max(0, box[0] - pad), min(w, box[2] + pad)
+
+
+def _focus_mask(shape: tuple[int, int], box: tuple[int, int, int, int], pad: int) -> np.ndarray:
+    y0, y1, x0, x1 = _focus_bounds(shape, box, pad)
     m = np.zeros(shape, dtype=bool)
-    m[max(0, box[1] - pad):min(h, box[3] + pad), max(0, box[0] - pad):min(w, box[2] + pad)] = True
+    m[y0:y1, x0:x1] = True
     return m
 
 
-def _gate_sfx_rim(norm_full: np.ndarray, g: np.ndarray, focus: np.ndarray) -> np.ndarray:
-    """Accept only high-confidence crop_norm components inside `focus` that connect to confirmed `g`."""
-    cand = norm_full & focus
+def _gate_sfx_rim(
+    norm_full: np.ndarray, g: np.ndarray, bounds: tuple[int, int, int, int]
+) -> np.ndarray:
+    """Accept only high-confidence crop_norm components inside `bounds` that connect to confirmed `g`."""
+    y0, y1, x0, x1 = bounds
+    sl = np.s_[y0:y1, x0:x1]
+    cand = norm_full[sl]
     if not np.any(cand):
-        return np.zeros_like(g)
+        return np.zeros_like(cand)
     n, labels, _, _ = cv2.connectedComponentsWithStats(cand.astype(np.uint8))
     if n <= 1:
-        return np.zeros_like(g)
-    touch = np.bincount(labels[cand & g], minlength=n) > 0
+        return np.zeros_like(cand)
+    touch = np.bincount(labels[cand & g[sl]], minlength=n) > 0
     touch[0] = False
     return touch[labels]
 
@@ -262,13 +278,17 @@ def apply_zoom_recheck(
 
     for host, members in groups:
         crop = imgs[host.side][host.ry:host.ry + host.rh, host.rx:host.rx + host.rw]
-        crop_norm, crop_extra = _run_crop_predictor(zoom_predictor, crop)
+        need_extra = any(task.reason != "sfx_rim" for task in members)
+        crop_norm, crop_extra = _run_crop_predictor(zoom_predictor, crop, need_extra=need_extra)
         norm_full = np.zeros(shape, dtype=bool)
-        extra_full = np.zeros(shape, dtype=bool)
         norm_full[host.ry:host.ry + host.rh, host.rx:host.rx + host.rw] = crop_norm
-        extra_full[host.ry:host.ry + host.rh, host.rx:host.rx + host.rw] = crop_extra
         norm_full &= ev.valid_top
-        extra_full &= ev.valid_top
+        if need_extra:
+            extra_full = np.zeros(shape, dtype=bool)
+            extra_full[host.ry:host.ry + host.rh, host.rx:host.rx + host.rw] = crop_extra
+            extra_full &= ev.valid_top
+        else:
+            extra_full = None
 
         for task in members:
             if task.reason == "residual":
@@ -283,8 +303,9 @@ def apply_zoom_recheck(
                 added |= local_norm | local_extra
             elif task.reason == "sfx_rim" and task.focus_box is not None:
                 rim_cnt += 1
-                focus = _focus_mask(shape, task.focus_box, policy.sfx_focus_pad)
-                added |= _gate_sfx_rim(norm_full, g, focus)
+                bounds = _focus_bounds(shape, task.focus_box, policy.sfx_focus_pad)
+                sl = np.s_[bounds[0]:bounds[1], bounds[2]:bounds[3]]
+                added[sl] |= _gate_sfx_rim(norm_full, g, bounds)
 
     if np.any(residual_loc):
         added |= rescue_candidates(ev, v_cur, residual_loc & ev.valid_top)

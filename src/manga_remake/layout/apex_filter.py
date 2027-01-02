@@ -11,6 +11,7 @@ filtering so:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 
 import cv2
 import numpy as np
@@ -74,16 +75,24 @@ class BlurPyramid:
 
     b_blur: np.ndarray
     p_blur: np.ndarray
-    b_sm: np.ndarray
-    p_sm: np.ndarray
+    _b_gray: np.ndarray
+    _p_gray: np.ndarray
+
+    @functools.cached_property
+    def b_sm(self) -> np.ndarray:
+        return cv2.GaussianBlur(self._b_gray, (13, 13), 3.0)
+
+    @functools.cached_property
+    def p_sm(self) -> np.ndarray:
+        return cv2.GaussianBlur(self._p_gray, (13, 13), 3.0)
 
 
 def build_blur_pyramid(b_gray: np.ndarray, p_gray: np.ndarray) -> BlurPyramid:
     return BlurPyramid(
         b_blur=cv2.GaussianBlur(b_gray, (7, 7), 1.2),
         p_blur=cv2.GaussianBlur(p_gray, (7, 7), 1.2),
-        b_sm=cv2.GaussianBlur(b_gray, (13, 13), 3.0),
-        p_sm=cv2.GaussianBlur(p_gray, (13, 13), 3.0),
+        _b_gray=b_gray,
+        _p_gray=p_gray,
     )
 
 
