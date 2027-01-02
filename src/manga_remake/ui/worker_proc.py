@@ -50,10 +50,19 @@ def _write_frame(sock: socket.socket, payload: Any) -> None:
     sock.sendall(_HEADER_STRUCT.pack(len(data)) + data)
 
 
-def _read_exact(sock: socket.socket, n: int) -> bytes:
+def _read_exact(sock: socket.socket, n: int, *, poll=None) -> bytes:
     buf = bytearray()
     while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+        if poll is not None:
+            wait = poll()
+            if not select.select([sock], [], [], wait)[0]:
+                continue
+            try:
+                chunk = sock.recv(n - len(buf))
+            except (BlockingIOError, TimeoutError, socket.timeout):
+                continue
+        else:
+            chunk = sock.recv(n - len(buf))
         if not chunk:
             raise EOFError("worker socket closed")
         buf.extend(chunk)
@@ -84,12 +93,12 @@ def _authenticate(sock: socket.socket, key: bytes, *, parent: bool) -> None:
     sock.settimeout(None)
 
 
-def _read_frame(sock: socket.socket) -> Any:
-    header = _read_exact(sock, _HEADER_STRUCT.size)
+def _read_frame(sock: socket.socket, *, poll=None) -> Any:
+    header = _read_exact(sock, _HEADER_STRUCT.size, poll=poll)
     (size,) = _HEADER_STRUCT.unpack(header)
     if size <= 0 or size > _MAX_FRAME_BYTES:
         raise ValueError(f"Invalid worker frame size: {size}")
-    return pickle.loads(_read_exact(sock, size))
+    return pickle.loads(_read_exact(sock, size, poll=poll))
 
 
 def _pack_arrays(arrays: dict[str, np.ndarray | None]) -> tuple[dict[str, Any], SharedMemory | None]:
@@ -525,9 +534,14 @@ class WorkerProcessClient:
         self._trusted = tuple((ext.folder, ext.name, ext.version) for ext in extensions)
         self._models_dir = models_dir
         self._cancel_timeout_sec = float(cancel_timeout_sec)
+        self._state_lock = threading.Lock()
+        self._closed = False
         self._proc: multiprocessing.Process | None = None
         self._sock: socket.socket | None = None
         self._stderr_log: Path | None = None
+        self._starting_srv: socket.socket | None = None
+        self._starting_proc: multiprocessing.Process | None = None
+        self._starting_conn: socket.socket | None = None
         self._request_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._req_seq = 0
@@ -537,55 +551,124 @@ class WorkerProcessClient:
 
     @property
     def pid(self) -> int | None:
-        return self._proc.pid if self._proc is not None and self._proc.is_alive() else None
+        proc = self._proc
+        return proc.pid if proc is not None and proc.is_alive() else None
 
     @property
     def alive(self) -> bool:
-        return self._proc is not None and self._proc.is_alive() and self._sock is not None
+        proc, sock = self._proc, self._sock
+        return proc is not None and proc.is_alive() and sock is not None
+
+    @staticmethod
+    def _close_sock(sock: socket.socket | None, *, shutdown: bool = False) -> None:
+        if sock is None:
+            return
+        if shutdown:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _kill_proc(proc: multiprocessing.Process | None, *, timeout: float = 2.0) -> None:
+        if proc is None or proc.pid is None:
+            return
+        try:
+            if proc.is_alive():
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.join(timeout=timeout)
+        except Exception:
+            pass
+
+    def _cleanup_starting(
+        self,
+        starting_srv: socket.socket | None,
+        starting_proc: multiprocessing.Process | None,
+        starting_conn: socket.socket | None,
+    ) -> None:
+        self._close_sock(starting_srv)
+        self._close_sock(starting_conn, shutdown=True)
+        self._kill_proc(starting_proc, timeout=2.0)
 
     def ensure_started(self) -> socket.socket:
-        if self._proc is not None and self._proc.is_alive() and self._sock is not None:
-            return self._sock
-        if self._proc is not None or self._sock is not None or self._stderr_log is not None:
+        with self._state_lock:
+            if self._closed:
+                raise EngineError(PipelineStage.ALIGN, ErrorCode.CANCELLED, "推理子进程已关闭")
+            proc, sock = self._proc, self._sock
+            has_stale = proc is not None or sock is not None or self._stderr_log is not None
+        if proc is not None and proc.is_alive() and sock is not None:
+            return sock
+        if has_stale:
             self._cleanup_dead()
         t0 = perf_counter()
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.bind(("127.0.0.1", 0))
-        port = srv.getsockname()[1]
-        srv.listen(1)
-        srv.settimeout(30.0)
-        token = secrets.token_bytes(32)
-        with tempfile.NamedTemporaryFile(prefix="manga-worker-", suffix=".log", delete=False) as tmp:
-            stderr_log = Path(tmp.name)
-        ctx = multiprocessing.get_context("spawn")
-        proc = ctx.Process(
-            target=serve_socket,
-            args=(port, token, self._trusted, self._models_dir, str(stderr_log)),
-            name="manga-inference-worker",
-            daemon=True,
-        )
-        conn = None
+        stderr_log: Path | None = None
+        conn: socket.socket | None = None
+        proc = None
         try:
+            srv.bind(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+            srv.listen(1)
+            srv.settimeout(30.0)
+            token = secrets.token_bytes(32)
+            with tempfile.NamedTemporaryFile(prefix="manga-worker-", suffix=".log", delete=False) as tmp:
+                stderr_log = Path(tmp.name)
+            ctx = multiprocessing.get_context("spawn")
+            proc = ctx.Process(
+                target=serve_socket,
+                args=(port, token, self._trusted, self._models_dir, str(stderr_log)),
+                name="manga-inference-worker",
+                daemon=True,
+            )
+            with self._state_lock:
+                if self._closed:
+                    raise EngineError(PipelineStage.ALIGN, ErrorCode.CANCELLED, "推理子进程已关闭")
+                self._starting_srv = srv
+                self._starting_proc = proc
             proc.start()
             conn, _ = srv.accept()
+            with self._state_lock:
+                if self._closed:
+                    raise EngineError(PipelineStage.ALIGN, ErrorCode.CANCELLED, "推理子进程已关闭")
+                self._starting_conn = conn
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.settimeout(15.0)
             _authenticate(conn, token, parent=True)
-        except Exception:
-            if conn is not None:
-                conn.close()
-            if proc.pid is not None:
-                if proc.is_alive():
-                    proc.kill()
-                proc.join(timeout=3.0)
+            with self._state_lock:
+                self._starting_srv = None
+                self._starting_proc = None
+                self._starting_conn = None
+                if self._closed:
+                    raise EngineError(PipelineStage.ALIGN, ErrorCode.CANCELLED, "推理子进程已关闭")
+                self._proc = proc
+                self._sock = conn
+                self._stderr_log = stderr_log
+                self.spawn_count += 1
+        except Exception as exc:
+            with self._state_lock:
+                self._starting_srv = None
+                self._starting_proc = None
+                self._starting_conn = None
+                closed = self._closed
+            self._close_sock(conn, shutdown=True)
+            self._kill_proc(proc, timeout=3.0)
             self.last_stderr_tail = _read_and_remove_stderr_log(stderr_log)
+            if closed and not isinstance(exc, EngineError):
+                raise EngineError(PipelineStage.ALIGN, ErrorCode.CANCELLED, "推理子进程已关闭") from exc
             raise
         finally:
-            srv.close()
-        self._proc = proc
-        self._sock = conn
-        self._stderr_log = stderr_log
-        self.spawn_count += 1
+            with self._state_lock:
+                self._starting_srv = None
+                self._starting_proc = None
+                self._starting_conn = None
+            self._close_sock(srv)
         self._last_spawn_ms = round((perf_counter() - t0) * 1000.0, 2)
         log("info", "inference_worker_started", pid=proc.pid, spawn_ms=self._last_spawn_ms)
         return conn
@@ -598,16 +681,13 @@ class WorkerProcessClient:
             _write_frame(sock, msg)
 
     def _cleanup_dead(self) -> tuple[int | None, str]:
-        proc, sock, log_path = self._proc, self._sock, self._stderr_log
-        self._proc = None
-        self._sock = None
-        self._stderr_log = None
+        with self._state_lock:
+            proc, sock, log_path = self._proc, self._sock, self._stderr_log
+            self._proc = None
+            self._sock = None
+            self._stderr_log = None
         self._req_seq = 0
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
+        self._close_sock(sock)
         rc: int | None = None
         if proc is not None:
             proc.join(timeout=0.1)
@@ -625,29 +705,23 @@ class WorkerProcessClient:
     def _wait_reply(self, sock, req_id, token, progress):
         # Only the pipeline thread writes requests/cancellation. Qt merely sets the token.
         cancel_deadline: float | None = None
-        while True:
-            if token is not None:
-                if token.is_cancelled():
-                    self._send({"cmd": "cancel", "req_id": req_id})
-                    cancel_deadline = monotonic() + self._cancel_timeout_sec
-                    token = None
-                elif not select.select([sock], [], [], 0.025)[0]:
-                    continue
+
+        def poll_wait() -> float:
+            nonlocal token, cancel_deadline
+            if token is not None and token.is_cancelled():
+                self._send({"cmd": "cancel", "req_id": req_id})
+                cancel_deadline = monotonic() + self._cancel_timeout_sec
+                token = None
             if cancel_deadline is not None:
                 remaining = cancel_deadline - monotonic()
                 if remaining <= 0:
                     raise TimeoutError("worker cancel timed out")
-                if not select.select([sock], [], [], min(0.025, remaining))[0]:
-                    continue
-                sock.settimeout(max(0.05, remaining))
-            try:
-                msg = _read_frame(sock)
-            finally:
-                if cancel_deadline is not None:
-                    try:
-                        sock.settimeout(None)
-                    except OSError:
-                        pass
+                return min(0.025, remaining)
+            return 0.025
+
+        poll = poll_wait if token is not None else None
+        while True:
+            msg = _read_frame(sock, poll=poll)
             if msg.get("req_id") != req_id:
                 raise ValueError("Unexpected worker reply")
             if msg.get("kind") == "result":
@@ -704,10 +778,12 @@ class WorkerProcessClient:
             return reply["data"]
 
     def request_if_idle(self, payload: dict[str, Any]) -> Any | None:
+        if self._closed:
+            return None
         if not self._request_lock.acquire(blocking=False):
             return None
         try:
-            if not self.alive:
+            if self._closed or not self.alive:
                 return None
             sock = self._sock
             if sock is None:
@@ -740,37 +816,40 @@ class WorkerProcessClient:
             pass
 
     def abort(self) -> None:
-        log_path, self._stderr_log = self._stderr_log, None
+        with self._state_lock:
+            self._closed = True
+            proc, sock, log_path = self._proc, self._sock, self._stderr_log
+            self._proc = None
+            self._sock = None
+            self._stderr_log = None
+            starting_srv, self._starting_srv = self._starting_srv, None
+            starting_proc, self._starting_proc = self._starting_proc, None
+            starting_conn, self._starting_conn = self._starting_conn, None
         self._req_seq = 0
-        proc, self._proc = self._proc, None
+        self._cleanup_starting(starting_srv, starting_proc, starting_conn)
         if proc is None:
             _read_and_remove_stderr_log(log_path)
             return
-        sock, self._sock = self._sock, None
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
+        self._close_sock(sock, shutdown=True)
         try:
-            if proc.is_alive():
-                proc.kill()
-            proc.join(timeout=2.0)
+            self._kill_proc(proc, timeout=2.0)
         finally:
             if log_path is not None:
                 self.last_stderr_tail = _read_and_remove_stderr_log(log_path)
             log("info", "inference_worker_aborted", pid=proc.pid)
 
     def close(self) -> None:
-        proc, sock, log_path = self._proc, self._sock, self._stderr_log
-        self._proc = None
-        self._sock = None
-        self._stderr_log = None
+        with self._state_lock:
+            self._closed = True
+            proc, sock, log_path = self._proc, self._sock, self._stderr_log
+            self._proc = None
+            self._sock = None
+            self._stderr_log = None
+            starting_srv, self._starting_srv = self._starting_srv, None
+            starting_proc, self._starting_proc = self._starting_proc, None
+            starting_conn, self._starting_conn = self._starting_conn, None
         self._req_seq = 0
+        self._cleanup_starting(starting_srv, starting_proc, starting_conn)
         if proc is None:
             if log_path is not None:
                 _read_and_remove_stderr_log(log_path)
@@ -787,15 +866,9 @@ class WorkerProcessClient:
                 proc.kill()
                 proc.join(timeout=2.0)
         except Exception:
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=2.0)
+            self._kill_proc(proc, timeout=2.0)
         finally:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+            self._close_sock(sock)
             if log_path is not None:
                 _read_and_remove_stderr_log(log_path)
             log("info", "inference_worker_closed", pid=proc.pid)

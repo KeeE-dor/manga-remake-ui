@@ -1853,13 +1853,13 @@ class Window(Editor, QMainWindow):
             {slot: field.text() for slot, field in zip(PathCache.FOLDER_SLOTS, self.paths)},
             persist=False,
         )
-        cache_text = self.path_cache.snapshot_text() if cache_changed else None
+        cache_snapshot = self.path_cache.snapshot() if cache_changed else None
         # Keep atomic file writes independent of the rendering queue.
         snapshot = copy(self.prefs)
 
         def write():
-            if cache_text is not None:
-                self.path_cache.persist_snapshot(cache_text)
+            if cache_snapshot is not None:
+                self.path_cache.persist_snapshot(cache_snapshot[1], rev=cache_snapshot[0])
             snapshot.save(cfg, ui)
             return snapshot
 

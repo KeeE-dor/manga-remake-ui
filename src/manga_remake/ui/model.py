@@ -274,6 +274,10 @@ class PathCache:
 
     def __init__(self, path: Path):
         self.path = Path(path)
+        self._io_lock = threading.Lock()
+        self._data_lock = threading.Lock()
+        self._rev: int = 0
+        self._persisted_rev: int = 0
         self.data: dict[str, str] = self._load()
 
     def _load(self) -> dict[str, str]:
@@ -290,30 +294,42 @@ class PathCache:
         return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
 
     def get(self, key: str) -> str:
-        return self.data.get(key, "")
+        with self._data_lock:
+            return self.data.get(key, "")
 
-    def snapshot_text(self) -> str:
-        return json.dumps(self.data, ensure_ascii=False, indent=2)
+    def snapshot(self) -> tuple[int, str]:
+        with self._data_lock:
+            return self._rev, json.dumps(self.data, ensure_ascii=False, indent=2)
 
-    def persist_snapshot(self, text: str) -> None:
-        tmp: Path | None = None
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{uuid4().hex}.tmp")
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, self.path)
-            tmp = None
-        except OSError as exc:
-            log("warning", "path_cache_persist_failed", path=str(self.path), reason=type(exc).__name__)
-        finally:
-            if tmp is not None:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+    def persist_snapshot(self, text: str, rev: int | None = None) -> bool:
+        with self._io_lock:
+            with self._data_lock:
+                current_rev = self._rev
+            if rev is not None and (rev < current_rev or rev <= self._persisted_rev):
+                return False
+            tmp: Path | None = None
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{uuid4().hex}.tmp")
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, self.path)
+                tmp = None
+            except OSError as exc:
+                log("warning", "path_cache_persist_failed", path=str(self.path), reason=type(exc).__name__)
+                return False
+            finally:
+                if tmp is not None:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            if rev is not None and rev > self._persisted_rev:
+                self._persisted_rev = rev
+            return True
 
     def _persist(self) -> None:
-        self.persist_snapshot(self.snapshot_text())
+        rev, text = self.snapshot()
+        self.persist_snapshot(text, rev=rev)
 
     def remember_folder(self, slot: str, folder: str) -> None:
         folder = folder.strip()
@@ -321,27 +337,32 @@ class PathCache:
             return
         p = Path(folder)
         parent = p.parent if p.parent != p else p
-        self.data[slot] = folder
-        self.data["last_dir"] = str(parent)
+        with self._data_lock:
+            self.data[slot] = folder
+            self.data["last_dir"] = str(parent)
+            self._rev += 1
         self._persist()
 
     def remember_folders(self, values: dict[str, str], *, persist: bool = True) -> bool:
         changed = False
         last_folder = ""
-        for slot, raw_val in values.items():
-            folder = raw_val.strip()
-            if not folder:
-                continue
-            if self.data.get(slot) != folder:
-                self.data[slot] = folder
-                changed = True
-            last_folder = folder
-        if last_folder:
-            p = Path(last_folder)
-            parent = str(p.parent if p.parent != p else p)
-            if self.data.get("last_dir") != parent:
-                self.data["last_dir"] = parent
-                changed = True
+        with self._data_lock:
+            for slot, raw_val in values.items():
+                folder = raw_val.strip()
+                if not folder:
+                    continue
+                if self.data.get(slot) != folder:
+                    self.data[slot] = folder
+                    changed = True
+                last_folder = folder
+            if last_folder:
+                p = Path(last_folder)
+                parent = str(p.parent if p.parent != p else p)
+                if self.data.get("last_dir") != parent:
+                    self.data["last_dir"] = parent
+                    changed = True
+            if changed:
+                self._rev += 1
         if changed and persist:
             self._persist()
         return changed
@@ -350,7 +371,9 @@ class PathCache:
         file_path = file_path.strip()
         if not file_path:
             return
-        self.data[key] = str(Path(file_path).parent)
+        with self._data_lock:
+            self.data[key] = str(Path(file_path).parent)
+            self._rev += 1
         self._persist()
 
     def folder_start_dir(self, slot: str, current: str = "", siblings: tuple[str, ...] = ()) -> str:

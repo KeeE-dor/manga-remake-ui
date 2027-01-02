@@ -7,7 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from multiprocessing import AuthenticationError
 from multiprocessing.shared_memory import SharedMemory
+from pathlib import Path
 import socket
+import struct
 import sys
 import threading
 from time import monotonic, sleep
@@ -700,3 +702,122 @@ def test_pair_scores_yields_when_foreground_busy(tmp_path, app):
     finally:
         scores.close()
         scores.pool.shutdown(wait=True)
+
+
+def _stalling_startup_worker_entry(port, token, trusted=(), models=None, stderr_log_path=None):
+    if stderr_log_path is not None:
+        _attach_stderr_log(stderr_log_path)
+    sleep(30.0)
+
+
+def test_worker_abort_during_startup_unblocks_and_kills_process(tmp_path, monkeypatch):
+    import manga_remake.ui.worker_proc as wp
+
+    created_logs = []
+    orig_named_tmp = wp.tempfile.NamedTemporaryFile
+
+    def capture_named_tmp(*args, **kwargs):
+        f = orig_named_tmp(*args, **kwargs)
+        created_logs.append(Path(f.name))
+        return f
+
+    monkeypatch.setattr(wp, "serve_socket", _stalling_startup_worker_entry)
+    monkeypatch.setattr(wp.tempfile, "NamedTemporaryFile", capture_named_tmp)
+    client = WorkerProcessClient(tmp_path)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            fut = pool.submit(client.ensure_started)
+            deadline = monotonic() + 5.0
+            while monotonic() < deadline:
+                with client._state_lock:
+                    proc = client._starting_proc
+                if proc is not None and proc.is_alive():
+                    break
+                sleep(0.01)
+            else:
+                pytest.fail("Worker process did not start within 5s")
+            t0 = monotonic()
+            client.abort()
+            with pytest.raises(EngineError) as exc_info:
+                fut.result(timeout=2.0)
+            elapsed = monotonic() - t0
+        assert elapsed < 2.0
+        assert exc_info.value.code == ErrorCode.CANCELLED
+        assert client._proc is None
+        assert client._starting_proc is None
+        assert not proc.is_alive()
+        assert len(created_logs) == 1 and not created_logs[0].exists()
+    finally:
+        client.close()
+
+
+def test_worker_cancel_during_partial_frame_times_out_promptly(tmp_path, monkeypatch):
+    client = WorkerProcessClient(tmp_path, cancel_timeout_sec=0.25)
+    a, b = socket.socketpair()
+    client._sock = a
+    monkeypatch.setattr(client, "ensure_started", lambda: a)
+    stop = threading.Event()
+
+    def stall_mid_frame():
+        _read_frame(b)
+        b.sendall(struct.pack("<I", 64) + b"xx")
+        stop.wait(timeout=5.0)
+
+    token = CancelToken()
+    timer = threading.Timer(0.05, token.cancel)
+    with a, b, ThreadPoolExecutor(1) as pool:
+        peer = pool.submit(stall_mid_frame)
+        timer.start()
+        try:
+            t0 = monotonic()
+            with pytest.raises(EngineError) as exc_info:
+                client.request({"cmd": "ping"}, token=token)
+            elapsed = monotonic() - t0
+        finally:
+            timer.cancel()
+            stop.set()
+            peer.result(timeout=5.0)
+            client.close()
+    assert exc_info.value.code == ErrorCode.CANCELLED
+    assert elapsed < 1.5
+    assert not client.alive
+    assert client._sock is None
+    assert client._req_seq == 0
+
+
+def test_worker_cancel_deadline_enforced_under_trickle_bytes(tmp_path, monkeypatch):
+    client = WorkerProcessClient(tmp_path, cancel_timeout_sec=0.25)
+    a, b = socket.socketpair()
+    client._sock = a
+    monkeypatch.setattr(client, "ensure_started", lambda: a)
+    stop = threading.Event()
+
+    def trickle_worker():
+        _read_frame(b)
+        b.sendall(struct.pack("<I", 200))
+        while not stop.wait(0.08):
+            try:
+                b.sendall(b"x")
+            except OSError:
+                break
+
+    token = CancelToken()
+    timer = threading.Timer(0.05, token.cancel)
+    with a, b, ThreadPoolExecutor(1) as pool:
+        peer = pool.submit(trickle_worker)
+        timer.start()
+        try:
+            t0 = monotonic()
+            with pytest.raises(EngineError) as exc_info:
+                client.request({"cmd": "ping"}, token=token)
+            elapsed = monotonic() - t0
+        finally:
+            timer.cancel()
+            stop.set()
+            peer.result(timeout=5.0)
+            client.close()
+    assert exc_info.value.code == ErrorCode.CANCELLED
+    assert elapsed < 1.5
+    assert not client.alive
+    assert client._sock is None
+    assert client._req_seq == 0

@@ -391,3 +391,18 @@ def test_window_save_persists_path_cache_off_thread(window: Window, tmp_path: Pa
     wait_for(lambda: window._settings_write is None)
     assert window._finish_settings_write()
     assert PathCache(window.path_cache.path).get("raw_dir") == str(new_raw)
+
+
+def test_path_cache_stale_snapshot_cannot_overwrite_newer_folder(tmp_path: Path):
+    dir_a = tmp_path / "book_a"
+    dir_b = tmp_path / "book_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    cache_path = tmp_path / "last_paths.json"
+    cache = PathCache(cache_path)
+    cache.remember_folders({"raw_dir": str(dir_a)}, persist=False)
+    rev1, text1 = cache.snapshot()
+
+    cache.remember_folder("raw_dir", str(dir_b))
+    assert cache.persist_snapshot(text1, rev=rev1) is False
+    assert PathCache(cache_path).get("raw_dir") == str(dir_b)
