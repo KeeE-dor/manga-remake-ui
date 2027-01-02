@@ -162,12 +162,31 @@ def _read_git_commit() -> str:
 
 def _compile_launcher(dest: Path) -> None:
     import os
+    import time
 
     compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     icon = ROOT / "src/manga_remake/assets/app-icon.ico"
-    subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64",
-                    "/reference:System.Windows.Forms.dll", "/optimize+", f"/win32icon:{icon}",
-                    f"/out:{dest / 'MangaRemake.exe'}", str(_PKG_DIR / "launcher.cs")], check=True)
+    out_exe = dest / "MangaRemake.exe"
+    cmd = [
+        str(compiler), "/nologo", "/target:winexe", "/platform:x64",
+        "/reference:System.Windows.Forms.dll", "/optimize+", f"/win32icon:{icon}",
+        f"/out:{out_exe}", str(_PKG_DIR / "launcher.cs"),
+    ]
+    tmp_dir = dest.parent / f".csc_tmp_{dest.name}"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, TEMP=str(tmp_dir), TMP=str(tmp_dir))
+    try:
+        for attempt in range(3):
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            if proc.returncode == 0 and out_exe.is_file():
+                return
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+                out_exe.unlink(missing_ok=True)
+        raise RuntimeError(f"csc.exe failed ({proc.returncode}): {(proc.stdout + proc.stderr).strip()}")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _copy_top_level_files(dest: Path) -> None:
