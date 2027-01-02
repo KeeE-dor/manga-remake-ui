@@ -261,6 +261,7 @@ class Canvas(_PageCanvas):
         self._space_pan = self._panned = False
         self._stroke_button = None
         self._stroke_dirty: set[tuple[int, int]] = set()
+        self._stroke_levels_pending: set[tuple[int, int]] = set()
         self._stroke_base_version = None
         self._overlay_img = None
         self._images = ()
@@ -283,6 +284,7 @@ class Canvas(_PageCanvas):
             self.held = None
         self.pen = self.drag = self._stroke_button = None
         self._stroke_dirty.clear()
+        self._stroke_levels_pending.clear()
         self._stroke_base_version = None
         self._interacting = False
         self._overlay_img = None
@@ -423,11 +425,18 @@ class Canvas(_PageCanvas):
         painter.drawEllipse(self._cursor_pos, max(0.5, r - 0.5), max(0.5, r - 0.5))
         painter.restore()
 
+    def _uses_result_mipmap(self) -> bool:
+        return bool(
+            self.doc
+            and self.layer == 0
+            and _image_scale(self, self.doc, self.zoom) * self.devicePixelRatioF() <= 0.51
+        )
+
     def _frame_layers(self):
         self._sync_doc_buffers()
         name = {0: "result", 1: "base", 2: "top"}.get(self.layer)
         if self.layer == 0 and (
-            self.doc.before
+            (self.doc.before and self._stroke_levels_pending)
             or getattr(self.doc, "_result_levels_version", None) != self.doc.version
         ):
             name = None
@@ -440,6 +449,48 @@ class Canvas(_PageCanvas):
             layers.append((self._ensure_overlay(), overlay))
         return layers
 
+    def _patch_result_levels(self, dirty_tiles) -> bool:
+        doc = self.doc
+        levels = getattr(doc, "display_levels", None) if doc else None
+        result_levels = levels.get("result") if levels else None
+        if not doc or not dirty_tiles or not result_levels:
+            return False
+        h, w = doc.mask.shape
+        rects = _dirty_rects(dirty_tiles, w, h)
+        if not rects:
+            return True
+        self._sync_doc_buffers()
+        prev_img, prev_w, prev_h, cur_rects = self._images[0], w, h, rects
+        for level_img in result_levels:
+            lw, lh = level_img.width(), level_img.height()
+            next_rects = []
+            p = QPainter(level_img)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            for ax0, ay0, ax1, ay1 in cur_rects:
+                dx0 = 0 if prev_w != 2 * lw else max(0, int(math.floor(ax0 * lw / prev_w)) - 2)
+                dy0 = 0 if prev_h != 2 * lh else max(0, int(math.floor(ay0 * lh / prev_h)) - 2)
+                dx1 = lw if prev_w != 2 * lw else min(lw, int(math.ceil(ax1 * lw / prev_w)) + 2)
+                dy1 = lh if prev_h != 2 * lh else min(lh, int(math.ceil(ay1 * lh / prev_h)) + 2)
+                if dx0 >= dx1 or dy0 >= dy1:
+                    continue
+                px0 = max(0, int(math.floor(dx0 * prev_w / lw)))
+                py0 = max(0, int(math.floor(dy0 * prev_h / lh)))
+                px1 = min(prev_w, int(math.ceil(dx1 * prev_w / lw)))
+                py1 = min(prev_h, int(math.ceil(dy1 * prev_h / lh)))
+                src_patch = prev_img.copy(px0, py0, px1 - px0, py1 - py0)
+                if src_patch.format() != QImage.Format.Format_RGB32:
+                    src_patch = src_patch.convertToFormat(QImage.Format.Format_RGB32)
+                patch = src_patch.scaled(
+                    dx1 - dx0, dy1 - dy0,
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                p.drawImage(dx0, dy0, patch)
+                next_rects.append((dx0, dy0, dx1, dy1))
+            p.end()
+            prev_img, prev_w, prev_h, cur_rects = level_img, lw, lh, next_rects
+        return True
+
     def _sync_result_levels(self, dirty_tiles, prev_version):
         doc = self.doc
         if not doc or not dirty_tiles:
@@ -451,30 +502,8 @@ class Canvas(_PageCanvas):
         if not result_levels or getattr(doc, "_result_levels_version", None) != prev_version:
             self.resultLevelsStale.emit(doc)
             return
-        h, w = doc.mask.shape
-        rects = _dirty_rects(dirty_tiles, w, h)
-        if not rects:
-            return
-        self._sync_doc_buffers()
-        src_img = self._images[0]
-        for level_img in result_levels:
-            lw, lh = level_img.width(), level_img.height()
-            sx, sy = lw / w, lh / h
-            p = QPainter(level_img)
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            for rx0, ry0, rx1, ry1 in rects:
-                dx0 = max(0, int(math.floor(rx0 * sx)) - 1)
-                dy0 = max(0, int(math.floor(ry0 * sy)) - 1)
-                dx1 = min(lw, int(math.ceil(rx1 * sx)) + 1)
-                dy1 = min(lh, int(math.ceil(ry1 * sy)) + 1)
-                if dx0 >= dx1 or dy0 >= dy1:
-                    continue
-                dst_rect = QRectF(dx0, dy0, dx1 - dx0, dy1 - dy0)
-                src_rect = QRectF(dx0 / sx, dy0 / sy, (dx1 - dx0) / sx, (dy1 - dy0) / sy)
-                p.drawImage(dst_rect, src_img, src_rect)
-            p.end()
-        doc._result_levels_version = doc.version
+        if self._patch_result_levels(dirty_tiles):
+            doc._result_levels_version = doc.version
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -497,6 +526,19 @@ class Canvas(_PageCanvas):
         self._sync_doc_buffers()
         if dirty:
             self._stroke_dirty.update(dirty)
+            levels = getattr(self.doc, "display_levels", None)
+            can_live_patch = bool(
+                self._uses_result_mipmap()
+                and levels
+                and levels.get("result")
+                and getattr(self.doc, "_result_levels_version", None) == self._stroke_base_version
+            )
+            if can_live_patch:
+                patch_tiles = tuple(self._stroke_levels_pending | set(dirty)) if self._stroke_levels_pending else dirty
+                self._stroke_levels_pending.clear()
+                self._patch_result_levels(patch_tiles)
+            else:
+                self._stroke_levels_pending.update(dirty)
         self._update_tiles(dirty)
         self.pen = end
 
@@ -537,14 +579,27 @@ class Canvas(_PageCanvas):
             self.segment(pos)
         prev_ver = self._stroke_base_version
         dirty_tiles = tuple(self._stroke_dirty)
+        pending = tuple(self._stroke_levels_pending)
         self.pen = None
         self._stroke_button = None
         self._stroke_dirty.clear()
+        self._stroke_levels_pending.clear()
         self._stroke_base_version = None
-        if self.doc is not None:
-            self.doc.finish()
-            self._sync_result_levels(dirty_tiles, prev_ver)
-            self.edited.emit()
+        if self.doc is None:
+            return
+        self.doc.finish()
+        if pending:
+            self._sync_result_levels(pending, prev_ver)
+            if self._uses_result_mipmap():
+                self._update_tiles(pending)
+        elif dirty_tiles:
+            levels = getattr(self.doc, "display_levels", None)
+            result_levels = levels.get("result") if levels else None
+            if levels and result_levels and getattr(self.doc, "_result_levels_version", None) == prev_ver:
+                self.doc._result_levels_version = self.doc.version
+            elif levels:
+                self.resultLevelsStale.emit(self.doc)
+        self.edited.emit()
 
     def _end_interaction(self) -> None:
         old_rect = self._cursor_rect()
@@ -603,6 +658,7 @@ class Canvas(_PageCanvas):
         if btn in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton) and can_draw:
             self._stroke_button = btn
             self._stroke_dirty.clear()
+            self._stroke_levels_pending.clear()
             self._stroke_base_version = self.doc.version
             self.pen = self.position(e.position())
             self.segment(e.position())

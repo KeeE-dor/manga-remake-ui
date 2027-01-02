@@ -660,10 +660,7 @@ def test_document_cow_promotes_and_rebinds_canvas_buffers(doc, tmp_path, qt_app)
 
 
 def test_dirty_rects_and_disjoint_sync_result_levels(tmp_path, qt_app):
-    from PyQt6.QtCore import QRectF
-    from PyQt6.QtGui import QPainter
-    from manga_remake.editor import TILE
-    from manga_remake.editor.canvas import Canvas, _dirty_rects, _qimage, build_result_levels
+    from manga_remake.editor.canvas import Canvas, _dirty_rects, build_result_levels
 
     # 1. Adjacent horizontal tiles merge into one run.
     assert _dirty_rects([(256, 0), (0, 0)], 1024, 1024) == [(0, 0, 512, 256)]
@@ -672,7 +669,7 @@ def test_dirty_rects_and_disjoint_sync_result_levels(tmp_path, qt_app):
     # 3. Disjoint diagonal tiles stay separate runs.
     assert _dirty_rects([(0, 0), (768, 768)], 1024, 1024) == [(0, 0, 256, 256), (768, 768, 1024, 1024)]
 
-    # 4. Disjoint _sync_result_levels matches full-image redraw across mipmap levels.
+    # 4. Disjoint _sync_result_levels matches full-image build_result_levels across mipmap levels.
     h, w = 2048, 2048
     yy, xx = np.mgrid[0:h, 0:w]
     base = np.stack([(xx * 3) % 256, (yy * 5) % 256, ((xx + yy) * 2) % 256], axis=-1).astype(np.uint8)
@@ -684,26 +681,13 @@ def test_dirty_rects_and_disjoint_sync_result_levels(tmp_path, qt_app):
 
     doc_inc = Document(layers, page)
     doc_full = Document(layers, page)
-    src0 = _qimage(doc_inc.composite)
-    base_levels = []
-    for ref in build_result_levels(doc_inc.composite, Event()):
-        img = QImage(ref.size(), QImage.Format.Format_RGB32)
-        p = QPainter(img)
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        p.drawImage(QRectF(0, 0, img.width(), img.height()), src0, QRectF(0, 0, w, h))
-        p.end()
-        base_levels.append(img)
+    base_levels = build_result_levels(doc_inc.composite, Event())
     assert len(base_levels) == 2
     doc_inc.display_levels = {"result": tuple(img.copy() for img in base_levels)}
-    doc_full.display_levels = {"result": tuple(img.copy() for img in base_levels)}
     doc_inc._result_levels_version = doc_inc.version
-    doc_full._result_levels_version = doc_full.version
 
     canvas_inc = Canvas()
-    canvas_full = Canvas()
     canvas_inc.attach(doc_inc)
-    canvas_full.attach(doc_full)
 
     prev_ver = doc_inc.version
     dirty = doc_inc.paint((40, 40), (70, 70), 12, 255) + doc_inc.paint((1900, 1900), (1930, 1930), 12, 255)
@@ -714,12 +698,55 @@ def test_dirty_rects_and_disjoint_sync_result_levels(tmp_path, qt_app):
 
     assert len(_dirty_rects(dirty, w, h)) > 1
     canvas_inc._sync_result_levels(dirty, prev_ver)
-    all_tiles = [(tx, ty) for ty in range(0, h, TILE) for tx in range(0, w, TILE)]
-    canvas_full._sync_result_levels(all_tiles, prev_ver)
+    full_levels = build_result_levels(doc_full.composite, Event())
 
     assert doc_inc._result_levels_version == doc_inc.version
-    for lvl_inc, lvl_full in zip(doc_inc.display_levels["result"], doc_full.display_levels["result"]):
+    for lvl_inc, lvl_full in zip(doc_inc.display_levels["result"], full_levels):
         assert lvl_inc == lvl_full
+
+
+def test_screentone_first_stroke_no_mipmap_tile_seam(tmp_path, qt_app):
+    from PyQt6.QtCore import Qt
+    from manga_remake.editor.canvas import Canvas, build_result_levels
+
+    h, w = 2880, 2030
+    yy, xx = np.mgrid[0:h, 0:w]
+    tone = np.where(((xx + yy) % 4) < 2, 0, 255).astype(np.uint8)
+    base = np.stack([tone, tone, tone], axis=-1)
+    top = np.full((h, w, 3), 255, dtype=np.uint8)
+    raw = tmp_path / "tone.png"
+    Image.fromarray(base).save(raw)
+    page = PageRef("raw", "tone.png", "tone", digest(raw), path=raw)
+    doc = Document(PageLayers(base, top, np.zeros((h, w), np.uint8), None, base), page)
+    doc.display_levels = {"result": build_result_levels(doc.composite, Event())}
+    doc._result_levels_version = doc.version
+
+    canvas = Canvas()
+    canvas.resize(600, 800)
+    canvas.attach(doc)
+    assert canvas._uses_result_mipmap()
+
+    canvas.mousePressEvent(_mouse_event(
+        QEvent.Type.MouseButtonPress, (260, 320), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+    ))
+    canvas.mouseMoveEvent(_mouse_event(
+        QEvent.Type.MouseMove, (340, 420), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton,
+    ))
+    assert canvas._stroke_levels_pending == set()
+    frame_img = canvas._frame_layers()[0][0]
+    assert frame_img is not canvas._images[0]
+    assert any(frame_img is lvl for lvl in doc.display_levels["result"])
+
+    canvas.mouseReleaseEvent(_mouse_event(
+        QEvent.Type.MouseButtonRelease, (340, 420), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton,
+    ))
+    expected_levels = build_result_levels(doc.composite, Event())
+    assert doc._result_levels_version == doc.version
+    assert len(doc.display_levels["result"]) == len(expected_levels)
+    for lvl_inc, lvl_exp in zip(doc.display_levels["result"], expected_levels):
+        a = np.frombuffer(lvl_inc.constBits().asarray(lvl_inc.sizeInBytes()), dtype=np.uint8)
+        b = np.frombuffer(lvl_exp.constBits().asarray(lvl_exp.sizeInBytes()), dtype=np.uint8)
+        assert int(np.max(np.abs(a.astype(np.int16) - b.astype(np.int16)))) <= 2
 
 
 def _mouse_event(kind, pos, button, buttons):
