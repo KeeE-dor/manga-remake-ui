@@ -1,9 +1,4 @@
-"""RoMa 稠密配准与分层几何对齐流水线（全局单应性 -> 平滑非刚性残差场 -> 分格仿射细化）。
-
-位于 `scripts/layout` 算法编排层（依赖 `protocol`、`geometry`、`runtime`），由入口
-`scripts/koharu_layout.py` 调用。下游输出对齐后的译图、有效像素边界 `in_bounds`、
-同步变换后的 `warped_top_prior` 与梯度余弦对齐指标。
-"""
+"""RoMa 稠密配准与分层几何对齐流水线（全局单应性 -> 平滑非刚性残差场 -> 分格仿射细化）。"""
 
 import contextlib
 import time

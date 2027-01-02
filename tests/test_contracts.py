@@ -184,19 +184,25 @@ def test_pair_decision_invariants_and_errors() -> None:
         assert warning_requires_review(code)
 
 
-def test_config_v1_v2_aliases_and_strict_rejection() -> None:
-    v1 = load_config_dict({"matcher_model": "Dinov2", "output_mode": "PhotoshopCompat"})
-    assert v1.matching.matcher_id == AlgorithmId.MATCHER_DINOV2
-    assert v1.mask.model_id == AlgorithmId.MASK_APEX_D1
-    assert v1.output.exporter_id == AlgorithmId.EXPORT_NATIVE_PSD
-    assert any("deprecated alias" in w for w in v1.warnings)
+@pytest.mark.parametrize("raw", [
+    {"matcher_model": "Dinov2"},
+    {"version": 1, "mask": {}},
+    {"version": 2, "config": {"matcher_model": "Dinov2"}},
+    {"version": 2, "output": {"blend_id": "blend.poisson"}},
+    {"version": 2, "output": {"exporter_id": "export.photoshop"}},
+])
+def test_reject_obsolete_settings(raw):
+    with pytest.raises(EngineError):
+        load_config_dict(raw)
 
+
+def test_config_v2_and_strict_rejection() -> None:
     v2 = load_config_dict(
         {
             "version": 2,
             "enhance": {"legacy": True},
             "future_key": 42,
-            "output": {"blend_id": "blend.poisson", "exporter_id": "export.photoshop"},
+            "output": {"blend_id": AlgorithmId.BLEND_SOFT_ALPHA, "exporter_id": AlgorithmId.EXPORT_NATIVE_PSD},
         }
     )
     assert v2.mask.model_id == AlgorithmId.MASK_APEX_D1

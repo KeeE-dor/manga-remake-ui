@@ -1,9 +1,4 @@
-"""译图色阶匹配、边缘门控锐化、扫描白边裁切与越界像素清理。
-
-位于 `scripts/layout` 增强层（仅依赖 `protocol`），由入口 `scripts/koharu_layout.py`
-在 RoMa 几何对齐之后调用：先做色阶匹配与扫描白边裁切（为 `mask.compose` 提供更干净的
-`valid_bounds`），合成结束后再做锐化与越界区像素清理。
-"""
+"""译图色阶匹配、边缘门控锐化、扫描白边裁切与越界像素清理。"""
 
 import cv2
 import numpy as np

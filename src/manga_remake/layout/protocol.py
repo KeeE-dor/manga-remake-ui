@@ -1,9 +1,4 @@
-"""KHL1 二进制 IPC 协议编解码、枚举常量与结构化 stderr 日志。
-
-位于 `scripts/layout` 最底层（仅依赖标准库与 numpy），供 `geometry`/`runtime`/`enhance`/
-`align`/`mask` 及入口 `scripts/koharu_layout.py` 共用。上游为 Rust `layout_worker.rs`
-通过 stdin 发送的请求帧，下游为解析后的图像/选项元组及写入 stderr 的 `@KHL_LOG` 事件。
-"""
+"""KHL1 二进制 IPC 协议编解码、枚举常量与结构化 stderr 日志。"""
 
 import json
 import struct

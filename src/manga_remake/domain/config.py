@@ -1,4 +1,4 @@
-"""ConfigV2 schema, legacy v1 migration, enum mappings, and KHL1 8-byte encoder."""
+"""ConfigV2 schema, enum mappings, and KHL1 8-byte encoder."""
 
 from __future__ import annotations
 
@@ -61,34 +61,6 @@ SUPPORTED_EXPORTER_IDS = frozenset(
         AlgorithmId.EXPORT_NATIVE_PSD,
     }
 )
-
-_BLEND_ID_ALIASES = {"blend.poisson": AlgorithmId.BLEND_SOFT_ALPHA}
-_EXPORTER_ID_ALIASES = {"export.photoshop": AlgorithmId.EXPORT_NATIVE_PSD}
-
-
-class MatcherModel(str, Enum):
-    DINOV2 = "Dinov2"
-    RESNET50 = "ResNet50"
-
-
-class AlignMode(str, Enum):
-    HOMOGRAPHY = "Homography"
-    TPS = "Tps"
-    DIRECT_RESIZE = "DirectResize"
-
-
-
-
-
-class BlendMode(str, Enum):
-    SOFT_ALPHA = "SoftAlpha"
-
-
-class OutputMode(str, Enum):
-    DIRECT_IMAGE = "DirectImage"
-    NATIVE_PSD = "NativePsd"
-    LAYERED_FOLDER = "LayeredFolder"
-
 
 class OutputFormat(str, Enum):
     PNG = "Png"
@@ -174,15 +146,6 @@ _WIRE_SERDE_NAMES: dict[type[IntEnum], dict[str, IntEnum]] = {
 
 }
 
-_ENUM_ALIASES: dict[type[Enum], dict[str, str]] = {
-    BlendMode: {
-        "Poisson": BlendMode.SOFT_ALPHA.value,
-    },
-    OutputMode: {
-        "PhotoshopCompat": OutputMode.NATIVE_PSD.value,
-    },
-}
-
 UI_LABELS: dict[str, str] = {
     AlgorithmId.MATCHER_RESNET50: "ResNet50 (默认)",
     AlgorithmId.MATCHER_DINOV2: "DINOv2",
@@ -199,7 +162,7 @@ UI_LABELS: dict[str, str] = {
 }
 
 
-def _parse_str_enum(raw: Any, enum_cls: type[_E], field_name: str, warnings: list[str]) -> _E:
+def _parse_str_enum(raw: Any, enum_cls: type[_E], field_name: str) -> _E:
     if isinstance(raw, enum_cls):
         return raw
     if not isinstance(raw, str):
@@ -208,11 +171,6 @@ def _parse_str_enum(raw: Any, enum_cls: type[_E], field_name: str, warnings: lis
             ErrorCode.INVALID_CONFIG,
             f"{field_name} must be a string for {enum_cls.__name__}, got {raw!r}",
         )
-    alias_map = _ENUM_ALIASES.get(enum_cls, {})
-    if raw in alias_map:
-        canonical = alias_map[raw]
-        warnings.append(f"deprecated alias {field_name}={raw!r} normalized to {canonical!r}")
-        return enum_cls(canonical)
     try:
         return enum_cls(raw)
     except ValueError as exc:
@@ -255,9 +213,7 @@ def _parse_wire_enum(raw: Any, enum_cls: type[IntEnum], field_name: str) -> Any:
 def _normalize_id(
     raw: Any,
     supported: frozenset[str],
-    aliases: dict[str, str],
     field_name: str,
-    warnings: list[str],
 ) -> str:
     if not isinstance(raw, str):
         raise EngineError(
@@ -265,10 +221,6 @@ def _normalize_id(
             ErrorCode.INVALID_CONFIG,
             f"{field_name} must be a string algorithm ID, got {raw!r}",
         )
-    if raw in aliases:
-        canonical = aliases[raw]
-        warnings.append(f"deprecated alias {field_name}={raw!r} normalized to {canonical!r}")
-        return canonical
     if raw not in supported:
         raise EngineError(
             PipelineStage.CONFIG,
@@ -417,14 +369,6 @@ class ConfigV2:
                 )
 
 
-@dataclass(frozen=True)
-class ConfigMigrationReport:
-    config: ConfigV2
-    migrated_from_version: int
-    diagnostics: tuple[str, ...]
-    preserved_unknown_keys: tuple[str, ...]
-
-
 def encode_khl1_options(align: AlignConfig, mask: MaskConfig) -> bytes:
     """Pack the 8-byte KHL1 option header matching `scripts/layout/protocol.py`."""
     return struct.pack(
@@ -440,20 +384,6 @@ def encode_khl1_options(align: AlignConfig, mask: MaskConfig) -> bytes:
 
 
 _V2_KNOWN_TOP_KEYS = frozenset({"operations", "stage_order", "version", "matching", "align", "mask", "output", "resource", "enhance"})
-_V1_MATCHER_TO_ID = {
-    MatcherModel.RESNET50: AlgorithmId.MATCHER_RESNET50,
-    MatcherModel.DINOV2: AlgorithmId.MATCHER_DINOV2,
-}
-_V1_ALIGN_TO_ID = {
-    AlignMode.DIRECT_RESIZE: AlgorithmId.ALIGN_DIRECT_RESIZE,
-    AlignMode.HOMOGRAPHY: AlgorithmId.ALIGN_XFEAT_HOMOGRAPHY,
-    AlignMode.TPS: AlgorithmId.ALIGN_XFEAT_TPS,
-}
-_V1_OUTPUT_TO_ID = {
-    OutputMode.DIRECT_IMAGE: AlgorithmId.EXPORT_IMAGE,
-    OutputMode.NATIVE_PSD: AlgorithmId.EXPORT_NATIVE_PSD,
-    OutputMode.LAYERED_FOLDER: AlgorithmId.EXPORT_LAYERED_DIR,
-}
 
 
 def _read_denoise(section):
@@ -498,18 +428,14 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
         matcher_id=_normalize_id(
             ms.get("matcher_id", AlgorithmId.MATCHER_RESNET50),
             SUPPORTED_MATCHER_IDS,
-            {},
             "matching.matcher_id",
-            warnings,
         ),
     )
     align = AlignConfig(
         algorithm_id=_normalize_id(
             al.get("algorithm_id", AlgorithmId.ALIGN_DIRECT_RESIZE),
             SUPPORTED_ALIGN_IDS,
-            {},
             "align.algorithm_id",
-            warnings,
         ),
         local_alignment=bool(al.get("local_alignment", True)),
         align_review_mae_threshold=float(al.get("align_review_mae_threshold", 28.0)),
@@ -526,9 +452,7 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
         model_id=_normalize_id(
             mk.get("model_id", AlgorithmId.MASK_APEX_D1),
             SUPPORTED_MASK_IDS,
-            {},
             "mask.model_id",
-            warnings,
         ),
         roma_refine=bool(mk.get("roma_refine", True)),
         manual_mode=bool(mk.get("manual_mode", False)),
@@ -540,21 +464,17 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
         blend_id=_normalize_id(
             ou.get("blend_id", AlgorithmId.BLEND_SOFT_ALPHA),
             SUPPORTED_BLEND_IDS,
-            _BLEND_ID_ALIASES,
             "output.blend_id",
-            warnings,
         ),
         exporter_id=_normalize_id(
             ou.get("exporter_id", AlgorithmId.EXPORT_IMAGE),
             SUPPORTED_EXPORTER_IDS,
-            _EXPORTER_ID_ALIASES,
             "output.exporter_id",
-            warnings,
         ),
-        output_format=_parse_str_enum(ou.get("output_format", OutputFormat.PNG), OutputFormat, "output.output_format", warnings),
+        output_format=_parse_str_enum(ou.get("output_format", OutputFormat.PNG), OutputFormat, "output.output_format"),
         jpeg_quality=int(ou.get("jpeg_quality", 95)),
         png_compress_level=int(ou.get("png_compress_level", 6)),
-        conflict_policy=_parse_str_enum(ou.get("conflict_policy", ConflictPolicy.FAIL_ON_CONFLICT), ConflictPolicy, "output.conflict_policy", warnings),
+        conflict_policy=_parse_str_enum(ou.get("conflict_policy", ConflictPolicy.FAIL_ON_CONFLICT), ConflictPolicy, "output.conflict_policy"),
         rename_copy=bool(ou.get("rename_copy", False)),
         overwrite_existing_remake=bool(ou.get("overwrite_existing_remake", False)),
     )
@@ -589,107 +509,18 @@ def _require_section(raw: dict[str, Any], name: str) -> dict[str, Any]:
     return val
 
 
-_V1_KNOWN_KEYS = frozenset(
-    {
-        "match_to_dir", "match_from_dir", "match_from_son", "match_to_son",
-        "similar_threshold", "use_hungarian_matching", "matcher_model",
-        "use_gpu_directml", "align_mode", "segment_model", "tiled_inference",
-        "tile_size", "tile_overlap", "roma_refine", "koharu_layout",
-        "small_text_enhancement", "koharu_percent", "koharu_light",
-        "align_review_mae_threshold", "blend_mode", "output_mode",
-        "output_format", "jpeg_quality", "rename_copy",
-        "overwrite_existing_remake", "manual_mode", "roma_warp_mode",
-        "roma_nonrigid_strength", "align_resample_filter", "top_tone_match",
-        "top_sharpen", "top_denoise", "mask_expand", "mask_coverage",
-    }
-)
-
-
-def _build_from_v1(raw: dict[str, Any], warnings: list[str]) -> ConfigV2:
-    unknown = {k: v for k, v in raw.items() if k not in _V1_KNOWN_KEYS}
-    if unknown:
-        warnings.append("preserved unknown legacy keys: " + ", ".join(sorted(unknown)))
-    matcher_enum = _parse_str_enum(raw.get("matcher_model", MatcherModel.RESNET50), MatcherModel, "matcher_model", warnings)
-    align_enum = _parse_str_enum(raw.get("align_mode", AlignMode.DIRECT_RESIZE), AlignMode, "align_mode", warnings)
-    if "segment_model" in raw:
-        raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Unsupported segment_model")
-    _parse_str_enum(raw.get("blend_mode", BlendMode.SOFT_ALPHA), BlendMode, "blend_mode", warnings)
-    out_enum = _parse_str_enum(raw.get("output_mode", OutputMode.DIRECT_IMAGE), OutputMode, "output_mode", warnings)
-
-    to_son = bool(raw.get("match_to_son", True))
-    from_son = bool(raw.get("match_from_son", True))
-    warnings.append("migrated legacy RemakeConfig (v1) to ConfigV2")
-    return ConfigV2(
-        version=CONFIG_V2_VERSION,
-        matching=MatchingConfig(
-            raw_dir=str(raw.get("match_to_dir", "")),
-            candidate_dir=str(raw.get("match_from_dir", "")),
-            recursive=to_son or from_son,
-            raw_recursive=to_son,
-            top_recursive=from_son,
-            similar_threshold=float(raw.get("similar_threshold", 0.75)),
-            use_hungarian_matching=bool(raw.get("use_hungarian_matching", True)),
-            matcher_id=_V1_MATCHER_TO_ID[matcher_enum],
-        ),
-        align=AlignConfig(
-            algorithm_id=_V1_ALIGN_TO_ID[align_enum],
-            align_review_mae_threshold=float(raw.get("align_review_mae_threshold", 28.0)),
-            roma_warp_mode=_parse_wire_enum(raw.get("roma_warp_mode", RomaWarpMode.AUTO), RomaWarpMode, "roma_warp_mode"),
-            roma_nonrigid_strength=_parse_wire_enum(raw.get("roma_nonrigid_strength", NonRigidStrength.BALANCED), NonRigidStrength, "roma_nonrigid_strength"),
-            align_resample_filter=_parse_wire_enum(raw.get("align_resample_filter", AlignResampleFilter.LANCZOS4), AlignResampleFilter, "align_resample_filter"),
-            top_tone_match=_parse_wire_enum(raw.get("top_tone_match", TopToneMatchMode.OFF), TopToneMatchMode, "top_tone_match"),
-            top_denoise=_read_denoise(raw),
-            top_sharpen=_parse_wire_enum(raw.get("top_sharpen", TopSharpenLevel.OFF), TopSharpenLevel, "top_sharpen"),
-        ),
-        mask=MaskConfig(
-            model_id=AlgorithmId.MASK_APEX_D1,
-            roma_refine=bool(raw.get("roma_refine", True)),
-            manual_mode=bool(raw.get("manual_mode", False)),
-        ),
-        output=OutputConfig(
-            output_root=None,
-            blend_id=AlgorithmId.BLEND_SOFT_ALPHA,
-            exporter_id=_V1_OUTPUT_TO_ID[out_enum],
-            output_format=_parse_str_enum(raw.get("output_format", OutputFormat.PNG), OutputFormat, "output_format", warnings),
-            jpeg_quality=int(raw.get("jpeg_quality", 95)),
-            rename_copy=bool(raw.get("rename_copy", False)),
-            overwrite_existing_remake=bool(raw.get("overwrite_existing_remake", False)),
-        ),
-        resource=ResourceConfig(
-            use_gpu_directml=bool(raw.get("use_gpu_directml", True)),
-            allow_cpu_fallback=True,
-        ),
-        unknown_fields=unknown,
-        warnings=tuple(warnings),
-    )
-
-
 def load_config_dict(raw: Any) -> ConfigV2:
-    """Parse a v1 or v2 config mapping strictly, rejecting unknown algorithms."""
+    """Parse a ConfigV2 mapping strictly, rejecting unknown algorithms."""
     if not isinstance(raw, dict):
         raise EngineError(
             PipelineStage.CONFIG,
             ErrorCode.INVALID_CONFIG,
             "config root must be a JSON object",
         )
-    warnings: list[str] = []
-    if "config" in raw:
-        inner = _require_section(raw, "config")
-        if not isinstance(raw["config"], dict) or not inner.keys() & _V1_KNOWN_KEYS:
-            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Invalid desktop config")
-        overlap = raw.keys() & (_V1_KNOWN_KEYS | (_V2_KNOWN_TOP_KEYS - {"version"}))
-        if overlap or raw.get("version") == CONFIG_V2_VERSION:
-            fields = ", ".join(sorted(overlap or {"version"}))
-            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG,
-                              f"Conflicting desktop config and root fields: {fields}")
-        warnings.append("imported Rust desktop config")
-        outer = {k: v for k, v in raw.items() if k != "config"}
-        return _build_from_v1({**outer, **inner}, warnings)
-    if raw.get("version") == CONFIG_V2_VERSION or any(
-        key in raw for key in ("matching", "align", "mask", "output", "resource", "enhance")
-    ):
-        return _build_v2_from_sections(raw, warnings)
-    return _build_from_v1(raw, warnings)
+    if raw.get("version") != CONFIG_V2_VERSION or "config" in raw:
+        raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG,
+                          "Expected ConfigV2 with version 2 and top-level sections")
+    return _build_v2_from_sections(raw, [])
 
 
 def load_config_json(text: str) -> ConfigV2:
