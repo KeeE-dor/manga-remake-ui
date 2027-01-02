@@ -683,8 +683,20 @@ class EditorQueueModel(QAbstractListModel):
             return self._tr("未保存", "Unsaved"), "mid"
         entry = self.owner._row_results.get(pid)
         active = entry and entry[0] == pair and entry[1] in ("running", "saving", "retrying")
+        remake_pos = (
+            self.owner._remake_queue_position(pid)
+            if hasattr(self.owner, "_remake_queue_position")
+            else -1
+        )
+        if remake_pos == 0:
+            return self._tr("重嵌中", "Remaking"), "loading"
+        if remake_pos > 0:
+            return self._tr("排队重嵌", "Queued"), "loading"
         if self.owner.identity == pid and self.owner.canvas.doc is None and (
-            self.owner._batch_load_pending or (self.owner.tasks.current and self.owner.tasks.current[0] == "preview")
+            self.owner._batch_load_pending
+            or (self.owner.tasks.current and self.owner.tasks.current[0] == "preview"
+                and not self.owner.tasks.current[2].is_cancelled()
+                and not getattr(self.owner, "_preview_remaking", False))
         ):
             return self._tr("加载中", "Loading"), "loading"
         if active:

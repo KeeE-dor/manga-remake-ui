@@ -197,6 +197,7 @@ class Window(Editor, QMainWindow):
         self._remaking_page_id = None
         self._preview_target_name = ""
         self._remake_seq = 0
+        self._remake_queue = deque()
         self._suppress_tab_auto_open = False
         self._waiting_batch_page_id = None
         self._batch_cfg = None
@@ -558,7 +559,7 @@ class Window(Editor, QMainWindow):
         self._clear_page_cache()
         if self.tasks.current and self.tasks.current[0] in ("preview", "preflight", "export"):
             if self.tasks.current[0] == "preview":
-                self._clear_remake_state(bump=True)
+                self._clear_remake_state(bump=True, clear_queue=True)
             self.tasks.cancel()
             if doc is None or not doc.dirty:
                 self.clear_preview()
@@ -1076,7 +1077,7 @@ class Window(Editor, QMainWindow):
         if not self._finish_settings_write():
             return
         if self.tasks.current and self.tasks.current[0] in _PREVIEW_TASKS:
-            self._clear_remake_state(bump=True)
+            self._clear_remake_state(bump=True, clear_queue=True)
             self.tasks.cancel()
         self.clear_preview()
         self._clear_page_cache()
@@ -1162,9 +1163,13 @@ class Window(Editor, QMainWindow):
         self.files.submit("open_logs", prepare, lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
 
     def _stop_batch(self):
-        if self._is_page_remaking():
-            self._clear_remake_state(bump=True)
+        had_remake = self._is_page_remaking() or bool(self._remake_queue)
+        if had_remake:
+            self._clear_remake_state(bump=True, clear_queue=True)
         self.tasks.cancel()
+        if had_remake:
+            self.editor_queue_model.invalidate_status()
+            self.editor_queue_view.viewport().update()
         self._show_progress()
         self.sync_editor_chrome()
 
@@ -1215,7 +1220,7 @@ class Window(Editor, QMainWindow):
 
         if self.tasks.current:
             return self.say(self.trx("请等待当前任务完成", "Wait for the current task"))
-        self._clear_remake_state(bump=True)
+        self._clear_remake_state(bump=True, clear_queue=True)
         wait = self._suspend_readers()
         disk = self.model.disk
 
@@ -1263,12 +1268,27 @@ class Window(Editor, QMainWindow):
             and self.tasks.current[0] == "preview"
         )
 
-    def _clear_remake_state(self, *, bump: bool = False) -> None:
+    def _remake_queue_position(self, pid) -> int:
+        if pid is None:
+            return -1
+        if self._is_page_remaking() and self._remaking_page_id == pid:
+            return 0
+        for pos, (queued_pair, _stage) in enumerate(self._remake_queue, 1):
+            if queued_pair.raw.page_id == pid:
+                return pos
+        return -1
+
+    def _is_page_remaking_or_queued(self, pid) -> bool:
+        return self._remake_queue_position(pid) >= 0
+
+    def _clear_remake_state(self, *, bump: bool = False, clear_queue: bool = False) -> None:
         if bump:
             self._remake_seq += 1
         self._preview_remaking = False
         self._remaking_page_id = None
         self._preview_target_name = ""
+        if clear_queue:
+            self._remake_queue.clear()
         if hasattr(self, "ed_loading_spinner"):
             self.ed_loading_spinner.hide()
 
@@ -1308,7 +1328,7 @@ class Window(Editor, QMainWindow):
     def _reset_export_state(self):
         self._export_generation += 1
         self.saves.generation = self._export_generation
-        self._clear_remake_state(bump=True)
+        self._clear_remake_state(bump=True, clear_queue=True)
         self._cancel_assignment_preview()
         self._batch_edit_seq += 1
         self.queue.clear()
@@ -1496,7 +1516,11 @@ class Window(Editor, QMainWindow):
             self._batch_load_pending = False
         if task == "preview":
             self._clear_remake_state()
+            self.editor_queue_model.invalidate_status()
+            self.editor_queue_view.viewport().update()
             self.sync_editor_chrome()
+            if not self._closing and self._remake_queue and not getattr(self, "_starting_next_remake", False):
+                self._start_next_page_remake()
         log("error", "desktop_error", task=task, reason=type(exc).__name__)
         if task == "save" or self.stack.currentIndex() == 2:
             self.controls.show_error(str(exc))
@@ -1543,7 +1567,13 @@ class Window(Editor, QMainWindow):
         self.say(f"{state} · {device} · {elapsed:.1f} s · {details} · FIFO {len(self.queue)}")
         if name == "preview" and not token.is_cancelled():
             img = getattr(self, "_preview_target_name", "") or f"#{self.current() + 1}"
-            self.status_bar.pace_label.setText(self.trx(f"「{img}」重嵌中", f'Remaking "{img}"'))
+            if self._remake_queue:
+                self.status_bar.pace_label.setText(self.trx(
+                    f"「{img}」重嵌中（排队 {len(self._remake_queue)} 页）",
+                    f'Remaking "{img}" ({len(self._remake_queue)} queued)',
+                ))
+            else:
+                self.status_bar.pace_label.setText(self.trx(f"「{img}」重嵌中", f'Remaking "{img}"'))
 
     def _show_progress(self):
         if self.tasks.current:
@@ -1690,7 +1720,9 @@ class Window(Editor, QMainWindow):
         try:
             if future.cancelled() or (token.is_cancelled() and name not in ("export", "rename")):
                 if name == "preview":
-                    self._clear_remake_state()
+                    self._clear_remake_state(clear_queue=True)
+                    self.editor_queue_model.invalidate_status()
+                    self.editor_queue_view.viewport().update()
                     self.sync_editor_chrome()
                 self.say(self.state_text("cancelled"))
                 if name in ("export", "preflight"):
@@ -1971,12 +2003,8 @@ class Window(Editor, QMainWindow):
         if browse and not stage and self._is_page_remaking():
             return self._browse_during_remake(pair)
         pid = pair.raw.page_id
-        if not browse and stage is None and self._is_page_remaking() and self._remaking_page_id == pid:
-            self.identity = pid
-            self.title.setText(pair.raw.relative_path)
-            self._switch_to_editor_tab()
-            self.sync_editor_chrome()
-            return
+        if not browse and self._is_page_remaking():
+            return self._enqueue_page_remake(pair, stage)
         if self.tasks.current and self.tasks.current[0] not in _PREVIEW_TASKS:
             return
         same_dirty = bool(self.canvas.doc and self.canvas.doc.dirty and self.canvas.doc.raw.page_id == pid)
@@ -2025,6 +2053,67 @@ class Window(Editor, QMainWindow):
             return self._render_preview(w, token, stage, pair, key)
 
         self.submit("preview", render, lambda result: self._accept_remake_preview(rseq, pair, result))
+        self.editor_queue_model.invalidate_status()
+        self.editor_queue_view.viewport().update()
+
+    def _enqueue_page_remake(self, pair, stage):
+        pid = pair.raw.page_id
+        if not pair.top or pair.decision.excluded:
+            return self.say(self.state_text("excluded" if pair.decision.excluded else "unmatched"))
+        if self._is_page_remaking_or_queued(pid):
+            if (self.canvas.doc is not None and self.canvas.doc.raw.page_id != pid
+                    and not self._navigating and not self.can_switch_page()):
+                return self.sync_editor_chrome()
+            self.clear_preview(hold=False)
+            self.identity = pid
+            self.title.setText(pair.raw.relative_path)
+            self._switch_to_editor_tab()
+            self.sync_editor_chrome()
+            return
+        same_dirty = bool(self.canvas.doc and self.canvas.doc.dirty and self.canvas.doc.raw.page_id == pid)
+        if same_dirty and not self.confirm_unsaved_edit_replacement(stage or "remake"):
+            return
+        if not same_dirty and not self._navigating and not self._release_edited_page():
+            return
+        self.clear_preview(hold=False)
+        self.pages.discard(pid)
+        self._remake_queue.append((pair, stage))
+        self.identity = pid
+        self.title.setText(pair.raw.relative_path)
+        self._switch_to_editor_tab()
+        self.editor_queue_model.invalidate_status()
+        self.editor_queue_view.viewport().update()
+        self.sync_editor_chrome()
+        name = pair.raw.path.name if pair.raw.path else pair.raw.display_name
+        self.say(self.trx(
+            f"已加入重嵌队列：{name}（排队 {len(self._remake_queue)} 页）",
+            f"Queued for remake: {name} ({len(self._remake_queue)} queued)",
+        ))
+
+    def _start_next_page_remake(self) -> bool:
+        if self._closing or self.tasks.current:
+            return False
+        self._starting_next_remake = True
+        try:
+            while self._remake_queue:
+                queued_pair, queued_stage = self._remake_queue.popleft()
+                cur_pair = next((p for p in self.pairs.rows if p.raw.page_id == queued_pair.raw.page_id), None)
+                if cur_pair is None or not cur_pair.top or cur_pair.decision.excluded:
+                    continue
+                self._start_page_remake(cur_pair, queued_stage)
+                if not self.tasks.current:
+                    self._clear_remake_state()
+                    continue
+                self.editor_queue_model.invalidate_status()
+                self.editor_queue_view.viewport().update()
+                self.sync_editor_chrome()
+                return True
+        finally:
+            self._starting_next_remake = False
+        self.editor_queue_model.invalidate_status()
+        self.editor_queue_view.viewport().update()
+        self.sync_editor_chrome()
+        return False
 
     def _start_preview_browse(self, seq, pair, candidate, claimed):
         pid = pair.raw.page_id
@@ -2076,7 +2165,7 @@ class Window(Editor, QMainWindow):
         if (not self._navigating and self.canvas.doc is not None
                 and self.canvas.doc.raw.page_id != pid and not self.can_switch_page()):
             return self.sync_editor_chrome()
-        if pid == self._remaking_page_id:
+        if self._is_page_remaking_or_queued(pid):
             self.clear_preview(hold=False)
             self.identity = pid
             self.title.setText(pair.raw.relative_path)
@@ -2308,7 +2397,11 @@ class Window(Editor, QMainWindow):
     def _accept_remake_preview(self, rseq, pair, result):
         self._clear_remake_state()
         if self._closing or rseq != self._remake_seq or result is None:
+            self.editor_queue_model.invalidate_status()
+            self.editor_queue_view.viewport().update()
             self.sync_editor_chrome()
+            if not self._closing and rseq == self._remake_seq and self._remake_queue:
+                self._start_next_page_remake()
             return
         key, page, image, outcome = result
         cfg = self.values()[0]
@@ -2318,7 +2411,11 @@ class Window(Editor, QMainWindow):
             if self.identity == pid:
                 self.clear_preview()
             self.say(self.trx("页面或设置已改变，请重新预览", "Preview changed · refresh"))
+            self.editor_queue_model.invalidate_status()
+            self.editor_queue_view.viewport().update()
             self.sync_editor_chrome()
+            if not self._closing and self._remake_queue:
+                self._start_next_page_remake()
             return
         if outcome is not None:
             if outcome.status == PageBusinessStatus.NEEDS_REVIEW:
@@ -2334,13 +2431,19 @@ class Window(Editor, QMainWindow):
                 image = self.canvas.composite_image(), page.state, page.devices
                 self._prefetch_neighbor(cfg, key[-1])
             self.display(image)
+            self.editor_queue_view.viewport().update()
+            if not self._closing and self._remake_queue:
+                self._start_next_page_remake()
             return
         if page:
             self.pages.put(page)
         self.editor_queue_model.invalidate_status()
+        self.editor_queue_view.viewport().update()
         self.sync_editor_chrome()
         name = pair.raw.path.name if pair.raw.path else pair.raw.display_name
         self.say(self.trx(f"「{name}」重嵌完成", f'Remade "{name}"'))
+        if not self._closing and self._remake_queue:
+            self._start_next_page_remake()
 
     def _accept_preview(self, seq, pair, result):
         if self._closing or seq != self.seq or result is None:

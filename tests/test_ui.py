@@ -651,3 +651,121 @@ def test_single_page_remake_finishes_while_on_tab0_other_row_caches_result(windo
     finally:
         remake_release.set()
         wait_for(lambda: not window.tasks.current and not window.files.pending)
+
+
+def test_consecutive_remakes_run_in_fifo_queue_with_loading_statuses(window: Window, monkeypatch):
+    pids = [window.pairs.rows[i].raw.page_id for i in range(3)]
+    events = {pid: (Event(), Event()) for pid in pids}
+    masks = {pids[0]: 111, pids[1]: 122, pids[2]: 133}
+
+    def gated_render(pair, _token):
+        pid = pair.raw.page_id
+        events[pid][0].set()
+        assert events[pid][1].wait(8)
+        return _fake_outcome(pair, mask_val=masks[pid])
+
+    monkeypatch.setattr(window.tasks.work, "render", gated_render)
+    try:
+        window.table.selectRow(0)
+        window.preview()
+        wait_for(events[pids[0]][0].is_set)
+        token0 = window.tasks.current[2]
+        for row in (1, 2):
+            window._browse_row(row)
+            wait_for(lambda: not window.files.pending)
+            window.preview()
+
+        assert not token0.is_cancelled()
+        assert [window._remake_queue_position(p) for p in pids] == [0, 1, 2]
+        assert [window.editor_queue_model._queue_status(window.pairs.rows[i])[1] for i in range(3)] == [
+            "loading", "loading", "loading",
+        ]
+        assert not window.ed_loading_spinner.isHidden() and "排队重嵌中" in window.ed_empty_label.text()
+
+        window._browse_row(1)
+        assert window.identity == pids[1]
+        assert not window.ed_loading_spinner.isHidden() and "排队重嵌中" in window.ed_empty_label.text()
+
+        events[pids[0]][1].set()
+        wait_for(events[pids[1]][0].is_set)
+        assert window.pages.get(pids[0]).doc.mask[0, 0] == 111
+        assert (window._remake_queue_position(pids[1]), window._remake_queue_position(pids[2])) == (0, 1)
+        assert "重嵌中" in window.ed_empty_label.text()
+
+        events[pids[1]][1].set()
+        wait_for(events[pids[2]][0].is_set)
+        assert window.canvas.doc is not None and window.canvas.doc.raw.page_id == pids[1]
+        assert window.canvas.doc.mask[0, 0] == 122
+        assert window._remake_queue_position(pids[2]) == 0
+
+        events[pids[2]][1].set()
+        wait_for(lambda: not window.tasks.current and not window._remake_queue)
+        assert window.pages.get(pids[2]).doc.mask[0, 0] == 133
+        assert all(window.editor_queue_model._queue_status(window.pairs.rows[i])[1] != "loading" for i in range(3))
+    finally:
+        for _, rel in events.values():
+            rel.set()
+        wait_for(lambda: not window.tasks.current and not window.files.pending)
+
+
+def test_duplicate_remake_click_does_not_enqueue_duplicate(window: Window, monkeypatch):
+    p0, p1 = window.pairs.rows[0].raw.page_id, window.pairs.rows[1].raw.page_id
+    events = {p0: (Event(), Event()), p1: (Event(), Event())}
+
+    def gated_render(pair, _token):
+        pid = pair.raw.page_id
+        events[pid][0].set()
+        assert events[pid][1].wait(8)
+        return _fake_outcome(pair, mask_val=77)
+
+    monkeypatch.setattr(window.tasks.work, "render", gated_render)
+    try:
+        window.table.selectRow(0)
+        window.preview()
+        wait_for(events[p0][0].is_set)
+        window._browse_row(1)
+        wait_for(lambda: not window.files.pending)
+        window.preview()
+        window.preview()
+        assert len(window._remake_queue) == 1
+        assert window._remake_queue_position(p1) == 1
+    finally:
+        for _, rel in events.values():
+            rel.set()
+        wait_for(lambda: not window.tasks.current and not window.files.pending)
+
+
+def test_stop_batch_cancels_active_remake_and_clears_remake_queue(window: Window, monkeypatch):
+    pids = [window.pairs.rows[i].raw.page_id for i in range(3)]
+    events = {pid: (Event(), Event()) for pid in pids}
+
+    def gated_render(pair, _token):
+        pid = pair.raw.page_id
+        events[pid][0].set()
+        assert events[pid][1].wait(8)
+        return _fake_outcome(pair, mask_val=88)
+
+    monkeypatch.setattr(window.tasks.work, "render", gated_render)
+    try:
+        window.table.selectRow(0)
+        window.preview()
+        wait_for(events[pids[0]][0].is_set)
+        for row in (1, 2):
+            window._browse_row(row)
+            wait_for(lambda: not window.files.pending)
+            window.preview()
+        assert len(window._remake_queue) == 2
+
+        window._stop_batch()
+        assert not window._remake_queue
+        assert not window._is_page_remaking()
+        assert window.ed_loading_spinner.isHidden()
+        assert all(window.editor_queue_model._queue_status(window.pairs.rows[i])[1] != "loading" for i in range(3))
+
+        events[pids[0]][1].set()
+        wait_for(lambda: not window.tasks.current)
+        assert not events[pids[1]][0].is_set() and not events[pids[2]][0].is_set()
+    finally:
+        for _, rel in events.values():
+            rel.set()
+        wait_for(lambda: not window.tasks.current and not window.files.pending)

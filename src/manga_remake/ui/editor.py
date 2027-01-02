@@ -859,8 +859,14 @@ class Editor:
             src_row = self.editor_queue_model.source_row(index.row())
         if src_row < 0 or src_row == self._doc_source_index(self.canvas.doc):
             return
-        if (self.canvas.doc is None and self.identity is not None and src_row == self.current()
-                and (self._batch_load_pending or (self.tasks.current and self.tasks.current[0] == "preview"))):
+        loading_cur = bool(
+            self._batch_load_pending
+            or (hasattr(self, "_is_page_remaking_or_queued") and self._is_page_remaking_or_queued(self.identity))
+            or (self.tasks.current and self.tasks.current[0] == "preview"
+                and not self.tasks.current[2].is_cancelled()
+                and not getattr(self, "_preview_remaking", False))
+        )
+        if self.canvas.doc is None and self.identity is not None and src_row == self.current() and loading_cur:
             return
         if not self.can_switch_page():
             self._sync_ed_queue(self.canvas.doc)
@@ -1020,14 +1026,38 @@ class Editor:
         else:
             self.editor_queue_view.clearSelection()
 
+    def _empty_loading_text(self, remake_pos: int, cur_pair) -> str:
+        if remake_pos == 0:
+            img = getattr(self, "_preview_target_name", "")
+            return self._tr(f"「{img}」重嵌中", f'Remaking "{img}"') if img else self._tr("正在重嵌...", "Remaking...")
+        if remake_pos > 0:
+            cur_name = (
+                cur_pair.raw.path.name
+                if cur_pair and cur_pair.raw.path
+                else (cur_pair.raw.display_name if cur_pair else "")
+            )
+            if cur_name:
+                return self._tr(
+                    f"「{cur_name}」排队重嵌中（前方 {remake_pos} 页）",
+                    f'Queued "{cur_name}" ({remake_pos} ahead)',
+                )
+            return self._tr(
+                f"排队重嵌中（前方 {remake_pos} 页）",
+                f"Queued for remake ({remake_pos} ahead)",
+            )
+        return self._tr("正在加载...", "Loading...")
+
     def _sync_empty_editor_chrome(self, rows) -> int:
-        remaking_here = bool(
-            hasattr(self, "_is_page_remaking") and self._is_page_remaking()
-            and getattr(self, "identity", None) == getattr(self, "_remaking_page_id", None)
+        remake_pos = (
+            self._remake_queue_position(getattr(self, "identity", None))
+            if hasattr(self, "_remake_queue_position")
+            else -1
         )
+        remaking_here = remake_pos >= 0
         loading = bool(
             remaking_here
             or (self.tasks.current and self.tasks.current[0] == "preview"
+                and not self.tasks.current[2].is_cancelled()
                 and not getattr(self, "_preview_remaking", False))
             or getattr(self, "_batch_load_pending", False)
         )
@@ -1040,9 +1070,7 @@ class Editor:
         )
         pending_pair = bool(cur_pair and cur_pair.top and not cur_pair.decision.excluded)
         if loading:
-            img = getattr(self, "_preview_target_name", "")
-            remake_txt = self._tr(f"「{img}」重嵌中", f'Remaking "{img}"') if img else self._tr("正在重嵌...", "Remaking...")
-            self.ed_empty_label.setText(remake_txt if remaking_here else self._tr("正在加载...", "Loading..."))
+            self.ed_empty_label.setText(self._empty_loading_text(remake_pos, cur_pair))
             self.ed_loading_spinner.show()
         elif waiting_batch:
             self.ed_empty_label.setText(self._tr(
@@ -1301,9 +1329,11 @@ class Editor:
             return False
         if self.saves.failed or self.saves.pending:
             return False
-        if self.tasks.current or self.queue:
+        if self.tasks.current or self.queue or getattr(self, "_remake_queue", None):
             if QMessageBox.question(self, "Manga Remake", "取消剩余任务并退出？ / Cancel remaining tasks?") != QMessageBox.StandardButton.Yes:
                 return False
             self.queue.clear()
+            if hasattr(self, "_remake_queue"):
+                self._remake_queue.clear()
             self.tasks.cancel()
         return True
