@@ -334,3 +334,101 @@ def test_apex_v2_white_on_black_shifted_sfx_and_split_text_effect() -> None:
     # 3. Changed dialogue kept while touching unchanged SFX below is completely dropped
     assert cover[35:58, 170:190].all()
     assert not cover[80:140, 160:220].any()
+
+
+def test_apex_text_policy_preserves_small_change_in_large_shared_dialogue() -> None:
+    """Large dialogue block where >95% of characters are identical (e.g. shared kanji)
+    must still be preserved when even a small character/punctuation (~40 px) changes."""
+    h, w = 220, 220
+    base = np.full((h, w, 3), 255, dtype=np.uint8)
+    top = np.full((h, w, 3), 255, dtype=np.uint8)
+    # 120x120 dialogue block (~14,400 px) with identical dark stripes
+    for r in range(30, 150, 8):
+        base[r:r + 3, 40:155] = 20
+        top[r:r + 3, 40:155] = 20
+    # Tiny single-character change inside the block (~100 px)
+    base[134:146, 130:142] = 255
+    top[134:146, 130:142] = 15
+
+    text_m = np.zeros((h, w), dtype=bool)
+    text_m[26:154, 36:158] = True
+    empty = np.zeros((h, w), dtype=bool)
+    det = ApexDetection(
+        norm_mask=text_m,
+        extra_mask=empty,
+        kept_boxes=np.array([[36, 26, 158, 154]], dtype=np.float32),
+        kept_kinds=np.array([0], dtype=np.int64),
+        text_mask=text_m,
+        effect_mask=empty,
+    )
+    cover, _, _ = compose_apex_result(base, top, det, det, zoom_recheck=False)
+    assert cover[134:146, 130:142].all()
+
+
+def test_apex_color_text_recovery_and_unchanged_color_filtering() -> None:
+    """Chromatic contrast evidence handles arbitrary colored lettering (blue-on-black,
+    black-on-red, yellow-on-purple) while still dropping unchanged colored SFX."""
+    h, w = 240, 280
+    base = np.full((h, w, 3), 15, dtype=np.uint8)
+    top = np.full((h, w, 3), 15, dtype=np.uint8)
+
+    # 1. Blue text on black background (grayscale diff ~28, invisible to gray-only logic!)
+    top[25:55, 22:58] = (20, 60, 240)  # rescued via extra_mask
+    top[25:55, 72:108] = (20, 60, 240)  # completed via active box
+
+    # 2. Black text on saturated red background (luma of red ~84, not >195)
+    base[20:80, 140:250] = (210, 30, 30)
+    top[20:80, 140:250] = (210, 30, 30)
+    top[35:62, 160:195] = (10, 10, 10)  # rescued via extra_mask
+
+    # 3. Yellow text on purple background
+    base[120:200, 140:250] = (90, 40, 140)
+    top[120:200, 140:250] = (90, 40, 140)
+    top[140:170, 165:205] = (245, 220, 40)  # rescued via extra_mask
+
+    # 4. Unchanged blue SFX on black background -> must be filtered out!
+    for r in range(130, 185, 10):
+        base[r:r + 4, 25:100] = (20, 60, 240)
+        top[r:r + 4, 25:100] = (20, 60, 240)
+
+    eff_b = np.zeros((h, w), dtype=bool)
+    eff_b[126:188, 22:104] = True  # unchanged blue SFX
+
+    eff_p = np.zeros((h, w), dtype=bool)
+    eff_p[126:188, 22:104] = True  # unchanged blue SFX
+    eff_p[25:55, 72:84] = True  # partial blue-on-black inside kept box
+
+    extra_p = np.zeros((h, w), dtype=bool)
+    extra_p[22:58, 20:60] = True  # blue-on-black
+    extra_p[32:65, 156:198] = True  # black-on-red
+    extra_p[136:174, 162:208] = True  # yellow-on-purple
+
+    empty = np.zeros((h, w), dtype=bool)
+    raw_det = ApexDetection(
+        norm_mask=eff_b,
+        extra_mask=empty,
+        kept_boxes=np.array([[68, 20, 112, 60]], dtype=np.float32),
+        kept_kinds=np.array([1], dtype=np.int64),
+        text_mask=empty,
+        effect_mask=eff_b,
+    )
+    top_det = ApexDetection(
+        norm_mask=eff_p,
+        extra_mask=extra_p,
+        kept_boxes=np.array([[68, 20, 112, 60]], dtype=np.float32),
+        kept_kinds=np.array([1], dtype=np.int64),
+        text_mask=empty,
+        effect_mask=eff_p,
+    )
+
+    cover, _, _ = compose_apex_result(base, top, raw_det, top_det, zoom_recheck=False)
+    # 1. Blue-on-black rescued & box-completed; black background untouched
+    assert cover[30:50, 26:52].all()
+    assert cover[30:50, 88:104].all()
+    assert not cover[75:95, 20:100].any()
+    # 2. Black-on-red rescued
+    assert cover[40:58, 166:190].all()
+    # 3. Yellow-on-purple rescued
+    assert cover[145:165, 170:200].all()
+    # 4. Unchanged blue SFX on black completely dropped
+    assert not cover[126:188, 22:104].any()
