@@ -1,5 +1,7 @@
 # AGENTS.md — Manga Remake (Pure Python)
 
+**所有 Agent 必须遵守：仅在 `D:\manga-remake\manga-remake-py` 内写入项目文件。临时文件、测试输出和缓存放在项目内 `.local/runs/<任务唯一名>/`，禁止在外层新建目录。启动、恢复、委派任务时先读 `D:\manga-remake\manga-remake-py\.agents\rules\output-paths.md`。**
+
 `manga-remake-py` 是独立运行的纯 Python 桌面应用（**PyQt6 + PyTorch + ONNX Runtime + OpenCV**），负责漫画翻修的自动匹配、几何对齐、版面/蒙版分割、交互式画笔精修与 PNG/PSD/MRP 导出。
 
 ## 关键路径与环境

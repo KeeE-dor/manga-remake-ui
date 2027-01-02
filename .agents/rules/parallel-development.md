@@ -5,6 +5,8 @@ description: Codex 与 Antigravity 并行开发、共享文件互斥和 GPU 排�
 
 # 并行开发（所有代理必读）
 
+**所有 Agent 必须遵守：仅在 `D:\manga-remake\manga-remake-py` 内写入项目文件。临时文件、测试输出和缓存放在项目内 `.local/runs/<任务唯一名>/`，禁止在外层新建目录。启动、恢复、委派任务时先读 `D:\manga-remake\manga-remake-py\.agents\rules\output-paths.md`。**
+
 每次开工、恢复任务、切换 worktree 时重读本规则。适用于单代理和并行任务。以 `D:\manga-remake\manga-remake-py\.agents\rules\parallel-development.md` 为本机权威版本。新建 worktree 时先核对 `AGENTS.md` 和本规则，缺失时从主仓补齐。已运行的会话需重新加载规则。
 
 ## 分工与交接
