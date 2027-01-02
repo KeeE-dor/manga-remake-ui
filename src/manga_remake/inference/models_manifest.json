@@ -1,16 +1,12 @@
 {
   "models": {
-    "ctd.onnx": {
-      "size": 94669756,
-      "sha256": "1a86ace74961413cbd650002e7bb4dcec4980ffa21b2f19b86933372071d718f"
+    "apexD1.safetensors": {
+      "size": 1190095298,
+      "sha256": "540bcacd2f185a5427b02cb59c2652b2922eb27a81e6a45f5bc992c9070e54a6"
     },
     "dinov2_vits14.onnx": {
       "size": 88513997,
       "sha256": "6266c3cd72db6953cecdcbfeab9422a9f783d96f1a4e296ba70ffbac43b54a18"
-    },
-    "koharu.safetensors": {
-      "size": 186458372,
-      "sha256": "03de2f77281974f5084cdd8652ace2b55dc15ac0378aed66654e62537cdda255"
     },
     "matcher_resnet50.onnx": {
       "size": 93950654,

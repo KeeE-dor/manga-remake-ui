@@ -110,7 +110,7 @@ def startup_check(models):
     from ..inference.manifest import verify_all_models
 
     packages = ("numpy", "PIL", "cv2", "onnxruntime", "torch", "torchvision",
-                "safetensors", "rfdetr")
+                "safetensors")
     try:
         missing = [name for name in packages if find_spec(name) is None]
         # Match layout.runtime.create_roma_instance without changing the GUI's sys.path.

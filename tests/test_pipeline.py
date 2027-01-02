@@ -132,13 +132,13 @@ def test_cache_backends_and_fingerprint_isolation() -> None:
     assert mask_params_fingerprint(base_cfg) == mask_params_fingerprint(export_changed)
     assert export_params_fingerprint(base_cfg) != export_params_fingerprint(export_changed)
 
-    coverage_changed = replace(
+    expand_changed = replace(
         base_cfg,
-        mask=replace(base_cfg.mask, mask_coverage=MaskCoverageMode.PLAIN_BUBBLE),
+        mask=replace(base_cfg.mask, mask_expand_px=4),
     )
-    assert match_params_fingerprint(base_cfg) == match_params_fingerprint(coverage_changed)
-    assert align_params_fingerprint(base_cfg) == align_params_fingerprint(coverage_changed)
-    assert mask_params_fingerprint(base_cfg) != mask_params_fingerprint(coverage_changed)
+    assert match_params_fingerprint(base_cfg) == match_params_fingerprint(expand_changed)
+    assert align_params_fingerprint(base_cfg) == align_params_fingerprint(expand_changed)
+    assert mask_params_fingerprint(base_cfg) != mask_params_fingerprint(expand_changed)
 
 
 def test_version_guard_and_cancellation() -> None:

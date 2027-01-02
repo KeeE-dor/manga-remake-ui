@@ -73,12 +73,7 @@ GROUPS = {
         "Mask · recompute segmentation",
         {
             "model_id": "生成方式",
-            "mask_coverage": "覆盖范围",
             "mask_expand_px": "扩边像素",
-            "small_text_enhancement": "小字增强检测",
-            "tiled_inference": "小图也分块",
-            "tile_size": "块边长",
-            "tile_overlap": "重叠",
             "roma_refine": "对齐细化",
         },
     ),
@@ -99,8 +94,6 @@ GROUPS = {
         "Device · reload sessions",
         {
             "use_gpu_directml": "使用 GPU 加速",
-            "koharu_light": "轻量版面检测",
-            "koharu_percent": "检测比例",
         },
     ),
 }
@@ -323,14 +316,12 @@ def combo(items, value) -> QComboBox:
 
 def _option_label(alg_id: str, tr: Translator | None) -> str:
     en = {
-        schema.AlgorithmId.MASK_HYBRID_TEXT_BUBBLE: "Smart (Legacy)",
         schema.AlgorithmId.MASK_APEX_D1: "Smart (apexD1)",
         schema.AlgorithmId.MASK_BLANK_PROJECT: "Blank Mask",
         schema.AlgorithmId.MASK_FULL_TOP: "Full Top",
     }.get(alg_id, alg_id.split(".")[-1].replace("_", " ").title())
     cn = {
-        schema.AlgorithmId.MASK_HYBRID_TEXT_BUBBLE: "智能识别（原版）",
-        schema.AlgorithmId.MASK_APEX_D1: "智能识别（apexD1 新版）",
+        schema.AlgorithmId.MASK_APEX_D1: "智能识别（apexD1）",
         schema.AlgorithmId.MASK_BLANK_PROJECT: "空白蒙版",
         schema.AlgorithmId.MASK_FULL_TOP: "完全覆盖",
     }.get(alg_id, schema.UI_LABELS.get(alg_id, en))
@@ -343,27 +334,11 @@ def _enum_label(member: Enum, tr: Translator | None) -> str:
     return tr(cn, en) if tr else en
 
 
-class _DetectionScale(SettingSlider):
-    def _on_track(self, raw):
-        snapped = round(raw / 5) * 5
-        if snapped != raw:
-            self.setValue(snapped)
-        super()._on_track(snapped)
-
-
 def control(key: str, value, palette: Palette | None = None, tr: Translator | None = None) -> QWidget:
     pal = palette or DARK_PALETTE
-    if key == "koharu_percent":
-        field = _DetectionScale(pal, unit="%")
-        values = schema.KOHARU_PERCENTAGES
-        field.setRange(values[0], values[-1])
-        field.setSingleStep(values.step)
-        field.setValue(value)
-        return field
     if key in OPTIONS:
         if key == "model_id":
-            ids = (schema.AlgorithmId.MASK_HYBRID_TEXT_BUBBLE,
-                   schema.AlgorithmId.MASK_APEX_D1,
+            ids = (schema.AlgorithmId.MASK_APEX_D1,
                    schema.AlgorithmId.MASK_BLANK_PROJECT, schema.AlgorithmId.MASK_FULL_TOP)
         else:
             ids = sorted(OPTIONS[key])
@@ -527,19 +502,9 @@ class Controls(QWidget):
                 self.fields[section, key] = control(
                     key, getattr(section_cfg, key), self._palette, self._tr
                 )
-        size = self.fields["mask", "tile_size"]
-        size.valueChanged.connect(self._limit_overlap)
-        self._limit_overlap(size.value())
-        # Keep legacy configuration bindings, without exposing obsolete controls.
-        for key in ("small_text_enhancement", "tiled_inference", "tile_size", "tile_overlap"):
-            self.fields["mask", key].setParent(self)
-            self.fields["mask", key].hide()
         conflict_field = self.fields["output", "conflict_policy"]
         conflict_field.setParent(self)
         conflict_field.hide()
-
-    def _limit_overlap(self, size):
-        self.fields["mask", "tile_overlap"].setRange(0, max(0, int(size) // 2 - 1))
 
     def _build_header(self, tr: Translator) -> tuple[QFrame, QHBoxLayout]:
         frame = QFrame(self)
@@ -666,12 +631,9 @@ class Controls(QWidget):
             field.setEnabled(enabled)
 
     def _bind_dependent_states(self) -> None:
-        for key in ("use_gpu_directml", "koharu_light"):
-            self.fields["resource", key].toggled.connect(self._sync_dependent_states)
+        self.fields["resource", "use_gpu_directml"].toggled.connect(self._sync_dependent_states)
         self.fields["mask", "model_id"].currentIndexChanged.connect(self._sync_dependent_states)
         self.fields["mask", "roma_refine"].toggled.connect(self._sync_dependent_states)
-        self.fields["mask", "small_text_enhancement"].toggled.connect(self._sync_dependent_states)
-        self.fields["mask", "tiled_inference"].toggled.connect(self._sync_dependent_states)
         self.fields["output", "output_format"].currentIndexChanged.connect(self._sync_dependent_states)
 
     def _sync_dependent_states(self, *_args) -> None:
@@ -681,20 +643,8 @@ class Controls(QWidget):
         self._set_field_enabled(self.fields["align", "roma_nonrigid_strength"], roma_on)
 
         mask_model = str(read(self.fields["mask", "model_id"]) or "")
-        is_legacy_mask = mask_model == schema.AlgorithmId.MASK_HYBRID_TEXT_BUBBLE
         is_apex_mask = mask_model == schema.AlgorithmId.MASK_APEX_D1
-        self._set_field_enabled(self.fields["mask", "mask_coverage"], is_legacy_mask)
-        self._set_field_enabled(self.fields["mask", "mask_expand_px"], is_legacy_mask or is_apex_mask)
-
-        cpu_layout = not read(self.fields["resource", "use_gpu_directml"])
-        light = self.fields["resource", "koharu_light"]
-        self._set_field_enabled(light, cpu_layout)
-        self._set_field_enabled(self.fields["resource", "koharu_percent"], cpu_layout and read(light))
-        enhance = bool(read(self.fields["mask", "small_text_enhancement"]))
-        self._set_field_enabled(self.fields["mask", "tiled_inference"], enhance)
-        tiled_on = enhance and bool(read(self.fields["mask", "tiled_inference"]))
-        self._set_field_enabled(self.fields["mask", "tile_size"], tiled_on)
-        self._set_field_enabled(self.fields["mask", "tile_overlap"], tiled_on)
+        self._set_field_enabled(self.fields["mask", "mask_expand_px"], is_apex_mask)
 
         fmt = str(read(self.fields["output", "output_format"]) or "").lower()
         self._set_field_enabled(self.fields["output", "jpeg_quality"], fmt == "jpg")
@@ -798,16 +748,6 @@ class Controls(QWidget):
             ],
         )
 
-        self._add_group(
-            layout, tr("CPU 版面检测", "CPU layout detection"),
-            [
-                (tr("轻量版面检测", "Lightweight layout detection"), self.fields["resource", "koharu_light"],
-                 tr("关闭 GPU 加速后可用。", "Available in CPU mode.")),
-                (tr("检测比例", "Detection scale"), self.fields["resource", "koharu_percent"],
-                 tr("按原图缩小，长边最多 1920 像素。比例过低可能漏掉小字。", "Up to 1920 px on the long edge. Lower scales may miss small text.")),
-            ],
-        )
-
         logs_row, self.logs_path_label = self._make_path_action_row(
             logs_dir or tr("默认日志目录", "Default logs directory"),
             tr("打开文件夹", "Open folder"),
@@ -889,8 +829,7 @@ class Controls(QWidget):
             layout,
             tr("生成蒙版", "Segmentation"),
             [
-                (tr("生成方式", "Mask model"), self.fields["mask", "model_id"], tr("可切换原版混合方案（旧 Koharu + CTD）或新版 apexD1 单模型方案（内置局部放大复检）。", "Switch between legacy hybrid (Koharu + CTD) and single-model apexD1 (with built-in local zoom recheck).")),
-                (tr("覆盖范围", "Bubble mask strategy"), self.fields["mask", "mask_coverage"], tr("仅原版方案生效：覆盖整个气泡时，也会替换气泡内的背景。", "Legacy mode only: text-only mask or full plain-bubble coverage.")),
+                (tr("生成方式", "Mask model"), self.fields["mask", "model_id"], tr("使用 apexD1 单模型智能分割（内置局部放大复检），或切换空白蒙版/完全覆盖。", "Use single-model apexD1 smart segmentation (with built-in local zoom recheck), blank mask, or full top.")),
                 (tr("蒙版扩边（像素）", "Mask expansion (px)"), self.fields["mask", "mask_expand_px"], tr("在自动蒙版上调整：正数扩张，负数收缩，0 保持原样。收缩可能露出原文。", "Adjust automatic coverage: positive expands, negative shrinks, 0 preserves it. Shrinking may expose original text.")),
             ],
         )
@@ -1028,8 +967,6 @@ class Controls(QWidget):
             if spin is not None:
                 spin.blockSignals(True)
             try:
-                if key == "tile_overlap":
-                    self._limit_overlap(cfg.mask.tile_size)
                 if isinstance(field, (QComboBox, SegmentedControl)):
                     target = val.value if isinstance(val, Enum) else val
                     idx = field.findData(target)

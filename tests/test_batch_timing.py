@@ -70,7 +70,7 @@ def test_cached_models_do_not_add_load_time(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(service, "_resolve_service_device", lambda _: "cpu")
     monkeypatch.setattr(layout_service, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
-    assert service.get_detector() is service.get_detector()
+    assert service.get_apex_detector() is service.get_apex_detector()
     assert service.get_roma() is service.get_roma()
     assert service.model_load_sec == 8
 

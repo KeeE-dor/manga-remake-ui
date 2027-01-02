@@ -6,7 +6,7 @@
 
 - **仓库根目录**：`D:\manga-remake\manga-remake-py`（所有 `pytest`、Python 验证与 `git` 命令均在此目录执行）
 - **本地 Python 环境**：`D:\Anaconda\envs\manga-env\python.exe`
-- **独立模型目录**：`D:\manga-remake\manga-remake-py\models\`（共 8 个必需模型文件：`apexD1.safetensors`、`ctd.onnx`、`dinov2_vits14.onnx`、`koharu.safetensors`、`matcher_resnet50.onnx`、`roma.pt`、`xfeat_backbone.onnx`、`xfeat_backbone.onnx.data`）
+- **独立模型目录**：`D:\manga-remake\manga-remake-py\models\`（共 6 个必需模型文件：`apexD1.safetensors`、`dinov2_vits14.onnx`、`matcher_resnet50.onnx`、`roma.pt`、`xfeat_backbone.onnx`、`xfeat_backbone.onnx.data`）
 - **只读测试图集**（已加入 `.gitignore`，严禁修改或写入源文件）：
   - 快速烟雾图集（底图 / 顶图）：`D:\manga-remake\manga-remake-py\测试图集\底图`、`D:\manga-remake\manga-remake-py\测试图集\顶图`
   - **三本完整实测漫画库**（395 页有效配对，含 9 页问题页回归集 + 138 页开发集 + 60 页三书盲测集，严格只读）：详见 [docs/testing/three-manga-benchmark.md](file:///D:/manga-remake/manga-remake-py/docs/testing/three-manga-benchmark.md)

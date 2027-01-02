@@ -43,12 +43,11 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def test_package_manifest_lists_seven_models() -> None:
+def test_package_manifest_lists_six_models() -> None:
     manifest = load_models_manifest()
     expected = {
-        "ctd.onnx",
+        "apexD1.safetensors",
         "dinov2_vits14.onnx",
-        "koharu.safetensors",
         "matcher_resnet50.onnx",
         "roma.pt",
         "xfeat_backbone.onnx",
@@ -181,13 +180,10 @@ def test_onnx_model_specs_and_preprocessing_contracts() -> None:
         "matcher_resnet50.onnx",
         "dinov2_vits14.onnx",
         "xfeat_backbone.onnx",
-        "ctd.onnx",
     }
     assert ONNX_MODEL_SPECS["matcher_resnet50.onnx"].input_name == "input"
     assert ONNX_MODEL_SPECS["dinov2_vits14.onnx"].input_name == "pixel_values"
     assert ONNX_MODEL_SPECS["xfeat_backbone.onnx"].input_name == "image"
-    assert ONNX_MODEL_SPECS["ctd.onnx"].input_name == "images"
-    assert ONNX_MODEL_SPECS["ctd.onnx"].outputs[0].value_range == (-1e-4, 1.0 + 1e-4)
 
     img = np.full((60, 80, 3), 128, dtype=np.uint8)
     b_net = preprocess_imagenet_letterbox_rgb([img, img], size=224)

@@ -75,10 +75,6 @@ def _signature(work, action):
         for name in sorted(load_models_manifest()):
             path = work.models / name
             models[name] = compute_sha256_cached(path)[1] if path.is_file() else None
-        if work.runner.config.mask.model_id == Id.MASK_APEX_D1 and not work.runner.config.mask.manual_mode:
-            from ..layout.apex_mask import APEX_D1_FILENAME, resolve_apex_weights
-            apex_path = resolve_apex_weights(work.models)
-            models[APEX_D1_FILENAME] = compute_sha256_cached(apex_path)[1] if apex_path.is_file() else None
     return sha256(json_bytes([VERSION, action, cfg, models])).hexdigest()
 
 

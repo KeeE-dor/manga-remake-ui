@@ -57,28 +57,31 @@ def _make_dual_scene() -> tuple[np.ndarray, np.ndarray]:
 
 def test_apex_d1_config_preset_and_fingerprint_isolation() -> None:
     base_cfg = ConfigV2()
+    assert base_cfg.mask.model_id == Id.MASK_APEX_D1
     assert base_cfg.mask.apex_zoom_recheck is True
-    apex_cfg = replace(base_cfg, mask=replace(base_cfg.mask, model_id=Id.MASK_APEX_D1))
+    blank_cfg = replace(base_cfg, mask=replace(base_cfg.mask, model_id=Id.MASK_BLANK_PROJECT))
 
-    # Config round-trip & legacy False auto-upgrade to forced True
-    raw_dict = config_dict(apex_cfg)
+    # Config round-trip & legacy model/zoom auto-upgrade to apexD1 + forced True
+    raw_dict = config_dict(base_cfg)
+    raw_dict["mask"]["model_id"] = Id.MASK_HYBRID_TEXT_BUBBLE
     raw_dict["mask"]["apex_zoom_recheck"] = False
     rt = load_config_dict(raw_dict)
     assert rt.mask.model_id == Id.MASK_APEX_D1
     assert rt.mask.apex_zoom_recheck is True
 
-    # Preset round-trip & legacy False forced True
-    preset = export_preset(apex_cfg, "apex-test", include_params=True)
+    # Preset round-trip & legacy False / hybrid forced upgrade
+    preset = export_preset(base_cfg, "apex-test", include_params=True)
     for row in preset["overrides"]:
         if row.get("slot") == "mask.coverage" and isinstance(row.get("params"), dict):
+            row["params"]["model_id"] = Id.MASK_HYBRID_TEXT_BUBBLE
             row["params"]["apex_zoom_recheck"] = False
     applied = apply_preset(ConfigV2(), preset)
     assert applied.mask.model_id == Id.MASK_APEX_D1
     assert applied.mask.apex_zoom_recheck is True
 
     # Fingerprint isolation: switching model_id invalidates align + mask
-    assert align_params_fingerprint(base_cfg) != align_params_fingerprint(apex_cfg)
-    assert mask_params_fingerprint(base_cfg) != mask_params_fingerprint(apex_cfg)
+    assert align_params_fingerprint(base_cfg) != align_params_fingerprint(blank_cfg)
+    assert mask_params_fingerprint(base_cfg) != mask_params_fingerprint(blank_cfg)
 
 
 def test_apex_mask_filters_unchanged_recovers_extra_active_box_and_zoom() -> None:
@@ -144,7 +147,7 @@ def test_apex_mask_filters_unchanged_recovers_extra_active_box_and_zoom() -> Non
     assert not grown[:, :10].any()
 
 
-def test_pipeline_switches_cleanly_between_legacy_and_apex_d1(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pipeline_runs_apex_d1_and_switches_to_blank_project() -> None:
     base, top = _make_dual_scene()
     h, w = base.shape[:2]
     det_b = ApexDetection(
@@ -164,18 +167,12 @@ def test_pipeline_switches_cleanly_between_legacy_and_apex_d1(monkeypatch: pytes
 
     apex_det = SimpleNamespace(
         device="cpu",
-        detect_detail=Mock(side_effect=[det_b, det_p]),
+        detect_detail=Mock(side_effect=[det_b, det_p, det_b]),
         predict_crop_mask=Mock(return_value=np.zeros((10, 10), dtype=bool)),
         predict_crop_detail=Mock(
             return_value=(np.zeros((10, 10), dtype=bool), np.zeros((10, 10), dtype=bool))
         ),
     )
-    legacy_det = SimpleNamespace(
-        device="cpu",
-        detect=Mock(return_value=[[], [], [], []]),
-    )
-    ctd_mock = Mock(return_value=np.zeros((h, w), dtype=np.uint8))
-    monkeypatch.setattr(align_engine, "_ctd", ctd_mock)
 
     def fake_prepare_components(b, t_in, raw, opts, prior, top_prior, roma, tok, *, steps, detector=None):
         return t_in.copy(), np.ones((h, w), dtype=bool), {"mode": "identity"}, 0, "off", prior
@@ -184,7 +181,6 @@ def test_pipeline_switches_cleanly_between_legacy_and_apex_d1(monkeypatch: pytes
         requested_device="cpu",
         actual_device="cpu",
         allow_cpu_fallback=True,
-        get_detector=Mock(return_value=legacy_det),
         get_apex_detector=Mock(return_value=apex_det),
         prepare_components=Mock(side_effect=fake_prepare_components),
     )
@@ -201,19 +197,17 @@ def test_pipeline_switches_cleanly_between_legacy_and_apex_d1(monkeypatch: pytes
     assert out_apex.error is None and out_apex.layers is not None
     assert out_apex.layers.mask[30:45, 120:140].all()
     assert out_apex.layers.mask[102:120, 120:140].all()
-    assert ctd_mock.call_count == 0
-    assert layout.get_detector.call_count == 0
     assert apex_det.detect_detail.call_count == 2
     assert any(r.actual_algorithm == "apex_d1+zoom" for r in out_apex.reports)
 
-    # Switching back to legacy hybrid on the same runner uses legacy detector + CTD
-    runner.config = ConfigV2(mask=MaskConfig(model_id=Id.MASK_HYBRID_TEXT_BUBBLE, roma_refine=True))
-    out_legacy = runner.run_page(
+    # Switching to blank project skips top detection and outputs blank mask
+    runner.config = ConfigV2(mask=MaskConfig(model_id=Id.MASK_BLANK_PROJECT, roma_refine=True))
+    out_blank = runner.run_page(
         graph, raw_ref, decisions[0], dict(base_rgb=base, top_rgb=top), VersionGuard("t", 2, 0), matched_ref=top_ref
     )
-    assert out_legacy.error is None
-    assert ctd_mock.call_count == 2
-    assert layout.get_detector.call_count >= 1
+    assert out_blank.error is None and out_blank.layers is not None
+    assert not out_blank.layers.mask.any()
+    assert any(r.actual_algorithm == Id.MASK_BLANK_PROJECT for r in out_blank.reports)
 
 
 def test_missing_apex_weights_raises_missing_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -242,25 +236,29 @@ def test_batch_signature_with_apex_d1_does_not_import_torch(tmp_path: Path) -> N
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
-def test_ui_mask_controls_dual_scheme_toggle(window) -> None:
+def test_ui_mask_controls_apex_only_and_mode_toggle(window) -> None:
     model_box = window.controls.fields["mask", "model_id"]
-    cov_box = window.controls.fields["mask", "mask_coverage"]
+    expand_spin = window.controls.fields["mask", "mask_expand_px"]
     assert ("mask", "apex_zoom_recheck") not in window.controls.fields
+    assert ("mask", "mask_coverage") not in window.controls.fields
+    assert model_box.findData(Id.MASK_HYBRID_TEXT_BUBBLE) < 0
 
-    # Default is legacy hybrid: mask_coverage enabled
-    assert model_box.currentData() == Id.MASK_HYBRID_TEXT_BUBBLE
-    assert window.controls._field_rows[cov_box].isEnabled()
+    # Default is apexD1: mask_expand_px enabled
+    assert model_box.currentData() == Id.MASK_APEX_D1
+    assert window.controls._field_rows[expand_spin].isEnabled()
 
-    # Switch to apexD1: mask_coverage disabled, zoom recheck always forced on
-    idx_apex = model_box.findData(Id.MASK_APEX_D1)
-    assert idx_apex >= 0
-    model_box.setCurrentIndex(idx_apex)
-    assert not window.controls._field_rows[cov_box].isEnabled()
+    # Switch to blank project: mask_expand_px disabled
+    idx_blank = model_box.findData(Id.MASK_BLANK_PROJECT)
+    assert idx_blank >= 0
+    model_box.setCurrentIndex(idx_blank)
+    assert not window.controls._field_rows[expand_spin].isEnabled()
 
+    # Switch back to apexD1
+    model_box.setCurrentIndex(model_box.findData(Id.MASK_APEX_D1))
+    assert window.controls._field_rows[expand_spin].isEnabled()
     cfg, _ui, _ = window.values()
     assert cfg.mask.model_id == Id.MASK_APEX_D1
     assert cfg.mask.apex_zoom_recheck is True
-    assert cfg.mask.mask_coverage == MaskCoverageMode.TEXT_ONLY
 
 
 def test_apex_v2_white_on_black_shifted_sfx_and_split_text_effect() -> None:

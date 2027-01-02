@@ -299,7 +299,7 @@ def test_race_cancel_restart_and_model_change_selective_reuse(tmp_path):
         Image.new("RGB", (64, 64), (10, 20, 30)).save(folder / "002.png")
     models_dir = tmp_path / "models"
     models_dir.mkdir()
-    model_file = models_dir / "ctd.onnx"
+    model_file = models_dir / "apexD1.safetensors"
     model_file.write_bytes(b"model-v1")
     work1 = Workspace(ConfigV2(), models_dir)
     pairs, _ = work1.match(raw, top, "name")
@@ -393,7 +393,7 @@ def test_stage_cache_mode_switch_call_counts_and_recompute():
         CountStage(StageSpec("layout.detect", "1", PipelineStage.ALIGN, ("base_rgb", "aligned_top"), ("layout_ok",)),
                    "layout", lambda inp, ctx: {"layout_ok": True}, fp=lambda cfg: "layout_fixed"),
         CountStage(StageSpec("mask.coverage", "1", PipelineStage.SEGMENT, ("base_rgb", "layout_ok"), ("mask",)),
-                   "mask", lambda inp, ctx: {"mask": np.full((16, 16), 255 if ctx.config.mask.mask_coverage == MaskCoverageMode.PLAIN_BUBBLE else 128, np.uint8)}),
+                   "mask", lambda inp, ctx: {"mask": np.full((16, 16), 255 if ctx.config.mask.mask_expand_px > 0 else 128, np.uint8)}),
         CountStage(StageSpec("blend.soft_alpha", "1", PipelineStage.BLEND, ("base_rgb", "aligned_top", "mask"), ("layers",)),
                    "blend", lambda inp, ctx: {"layers": PageLayers(inp["base_rgb"], inp["aligned_top"], inp["mask"], None, inp["base_rgb"])}),
     ], initial_inputs=("base_rgb", "top_rgb"))
@@ -402,7 +402,7 @@ def test_stage_cache_mode_switch_call_counts_and_recompute():
     assert counts == {"align": 1, "layout": 1, "mask": 1, "blend": 1}
     assert out1.layers.mask[0, 0] == 128
 
-    runner.config = replace(runner.config, mask=replace(runner.config.mask, mask_coverage=MaskCoverageMode.PLAIN_BUBBLE))
+    runner.config = replace(runner.config, mask=replace(runner.config.mask, mask_expand_px=2))
     out2 = runner.run_page(graph, raw, dec, {"base_rgb": base, "top_rgb": top}, VersionGuard("g", 1, 0), matched_ref=matched)
     assert counts == {"align": 1, "layout": 1, "mask": 2, "blend": 2}
     assert out2.reports[0].cache_hit and out2.reports[1].cache_hit

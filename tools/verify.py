@@ -23,8 +23,7 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from manga_remake.inference.manifest import compute_sha256_cached, verify_all_models
-from manga_remake.layout.apex_mask import APEX_D1_FILENAME, APEX_D1_SHA256, APEX_D1_SIZE
+from manga_remake.inference.manifest import verify_all_models
 
 EXIT_PASS = 0
 EXIT_FAIL = 1
@@ -111,56 +110,6 @@ def _run_pytest_all() -> dict[str, Any]:
     }
 
 
-def _check_apex_model(models_dir: Path, *, verify_hash: bool) -> dict[str, Any]:
-    path = models_dir / APEX_D1_FILENAME
-    if not path.is_file():
-        return {
-            "name": APEX_D1_FILENAME,
-            "path": str(path),
-            "status": "missing",
-            "ok": False,
-            "expected_size": APEX_D1_SIZE,
-            "actual_size": None,
-            "expected_sha256": APEX_D1_SHA256,
-            "actual_sha256": None,
-        }
-    actual_size = int(path.stat().st_size)
-    if actual_size != APEX_D1_SIZE:
-        return {
-            "name": APEX_D1_FILENAME,
-            "path": str(path),
-            "status": "size_mismatch",
-            "ok": False,
-            "expected_size": APEX_D1_SIZE,
-            "actual_size": actual_size,
-            "expected_sha256": APEX_D1_SHA256,
-            "actual_sha256": None,
-        }
-    if not verify_hash:
-        return {
-            "name": APEX_D1_FILENAME,
-            "path": str(path),
-            "status": "ok",
-            "ok": True,
-            "expected_size": APEX_D1_SIZE,
-            "actual_size": actual_size,
-            "expected_sha256": APEX_D1_SHA256,
-            "actual_sha256": None,
-        }
-    _, actual_sha = compute_sha256_cached(path)
-    ok = actual_sha == APEX_D1_SHA256
-    return {
-        "name": APEX_D1_FILENAME,
-        "path": str(path),
-        "status": "ok" if ok else "sha256_mismatch",
-        "ok": ok,
-        "expected_size": APEX_D1_SIZE,
-        "actual_size": actual_size,
-        "expected_sha256": APEX_D1_SHA256,
-        "actual_sha256": actual_sha,
-    }
-
-
 def _check_models(models_dir: Path, *, verify_hash: bool) -> tuple[dict[str, Any], bool]:
     if not models_dir.is_dir():
         return {
@@ -170,19 +119,15 @@ def _check_models(models_dir: Path, *, verify_hash: bool) -> tuple[dict[str, Any
             "failed_models": ["models_dir"],
         }, True
     manifest_res = verify_all_models(models_dir, strict=False, verify_hash=verify_hash)
-    apex_res = _check_apex_model(models_dir, verify_hash=verify_hash)
-    all_ok = bool(manifest_res.get("all_ok")) and bool(apex_res.get("ok"))
-    missing = any(m.get("status") == "missing" for m in manifest_res.get("models", [])) or apex_res["status"] == "missing"
+    all_ok = bool(manifest_res.get("all_ok"))
+    missing = any(m.get("status") == "missing" for m in manifest_res.get("models", []))
     failed = list(manifest_res.get("failed_models", []))
-    if not apex_res["ok"]:
-        failed.append(APEX_D1_FILENAME)
     return {
         "models_dir": str(models_dir),
         "verify_hash": verify_hash,
         "all_ok": all_ok,
         "failed_models": failed,
         "manifest": manifest_res,
-        "apex_d1": apex_res,
     }, missing
 
 

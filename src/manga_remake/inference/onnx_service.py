@@ -73,23 +73,6 @@ ONNX_MODEL_SPECS: dict[str, OnnxModelSpec] = {
         companions=("xfeat_backbone.onnx.data",),
         smoke_input_shape=(1, 3, 64, 64),
     ),
-    "ctd.onnx": OnnxModelSpec(
-        model_id="ctd.onnx",
-        filename="ctd.onnx",
-        stage=PipelineStage.SEGMENT,
-        input_name="images",
-        input_rank=4,
-        input_fixed_dims={1: 3, 2: 1024, 3: 1024},
-        outputs=(
-            OnnxOutputSpec(
-                name="seg",
-                rank=4,
-                fixed_dims={1: 1, 2: 1024, 3: 1024},
-                value_range=(-1e-4, 1.0 + 1e-4),
-            ),
-        ),
-        smoke_input_shape=(1, 3, 1024, 1024),
-    ),
 }
 
 SessionKey = tuple[str, str, str, str]  # (model_id, file_fingerprint, requested_device, precision)

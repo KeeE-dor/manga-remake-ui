@@ -53,8 +53,10 @@ def test_settings_tabs_obsolete_controls_and_roundtrip(window: Window):
         assert window.controls.tab_bar.current_index() == idx
         assert window.controls.stack.currentIndex() == idx
 
-    for key in ("small_text_enhancement", "tiled_inference", "tile_size", "tile_overlap"):
-        assert window.controls.fields["mask", key].isHidden()
+    for key in ("small_text_enhancement", "tiled_inference", "tile_size", "tile_overlap", "mask_coverage", "apex_zoom_recheck"):
+        assert ("mask", key) not in window.controls.fields
+    for key in ("koharu_light", "koharu_percent"):
+        assert ("resource", key) not in window.controls.fields
     assert window.controls.output_dir_label.isHidden()
     assert not any(b.text() in ("保存为 JSON", "打开工程") for b in window.controls.findChildren(QPushButton))
 
@@ -204,8 +206,8 @@ def test_batch_running_allows_browsing_editing_and_preserves_dirty_doc(window: W
         assert window._is_batch_running()
 
         # Change a setting during batch; completed page 0 still opens & saves edits cleanly.
-        cov = window.controls.fields["mask", "mask_coverage"]
-        cov.setCurrentIndex(1 if cov.currentIndex() == 0 else 0)
+        exp = window.controls.fields["mask", "mask_expand_px"]
+        exp.setValue(2 if exp.value() == 0 else 0)
         window._select_source_row(0)
         window.preview(browse=True)
         wait_for(lambda: window.canvas.doc is not None and not window.files.pending)

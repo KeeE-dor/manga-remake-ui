@@ -220,8 +220,6 @@ class Workspace:
         if self.layout is None:
             from ..inference.layout_service import LayoutInferenceService
             self.layout = LayoutInferenceService(self.models, **self.options)
-        if hasattr(self.layout, "configure_koharu"):
-            self.layout.configure_koharu(self.runner.config.resource.effective_koharu_percent)
         if self.graph is None or self.plan_digest != plan.digest:
             self.graph = plan.build(self.sessions(), self.layout, self.runner.config)
             self.plan_digest = plan.digest

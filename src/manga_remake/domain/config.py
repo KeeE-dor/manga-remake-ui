@@ -50,7 +50,6 @@ SUPPORTED_ALIGN_IDS = frozenset(
 )
 SUPPORTED_MASK_IDS = frozenset(
     {
-        AlgorithmId.MASK_HYBRID_TEXT_BUBBLE,
         AlgorithmId.MASK_APEX_D1,
         AlgorithmId.MASK_BLANK_PROJECT,
         AlgorithmId.MASK_FULL_TOP,
@@ -66,8 +65,9 @@ SUPPORTED_EXPORTER_IDS = frozenset(
 )
 
 _MASK_ID_ALIASES = {
-    "mask.bubble_unet": AlgorithmId.MASK_HYBRID_TEXT_BUBBLE,
-    AlgorithmId.MASK_COMIC_TEXT_DETECTOR: AlgorithmId.MASK_HYBRID_TEXT_BUBBLE,
+    "mask.bubble_unet": AlgorithmId.MASK_APEX_D1,
+    AlgorithmId.MASK_COMIC_TEXT_DETECTOR: AlgorithmId.MASK_APEX_D1,
+    AlgorithmId.MASK_HYBRID_TEXT_BUBBLE: AlgorithmId.MASK_APEX_D1,
 }
 _BLEND_ID_ALIASES = {"blend.poisson": AlgorithmId.BLEND_SOFT_ALPHA}
 _EXPORTER_ID_ALIASES = {"export.photoshop": AlgorithmId.EXPORT_NATIVE_PSD}
@@ -220,8 +220,7 @@ UI_LABELS: dict[str, str] = {
     AlgorithmId.ALIGN_DIRECT_RESIZE: "直接缩放",
     AlgorithmId.ALIGN_XFEAT_HOMOGRAPHY: "XFeat 单应性",
     AlgorithmId.ALIGN_XFEAT_TPS: "XFeat TPS 弹性对齐",
-    AlgorithmId.MASK_HYBRID_TEXT_BUBBLE: "混合文本/气泡分割（原版）",
-    AlgorithmId.MASK_APEX_D1: "apexD1 单模型分割（新版）",
+    AlgorithmId.MASK_APEX_D1: "apexD1 单模型分割",
     AlgorithmId.MASK_BLANK_PROJECT: "空白工程（手动）",
     AlgorithmId.MASK_FULL_TOP: "整页顶图对照",
     AlgorithmId.BLEND_SOFT_ALPHA: "柔和 Alpha 合成",
@@ -337,7 +336,7 @@ class AlignConfig:
 
 @dataclass(frozen=True)
 class MaskConfig:
-    model_id: str = AlgorithmId.MASK_HYBRID_TEXT_BUBBLE
+    model_id: str = AlgorithmId.MASK_APEX_D1
     tiled_inference: bool = True
     tile_size: int = 1024
     tile_overlap: int = 128
@@ -579,7 +578,7 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
         coverage_impl=mk.get("coverage_impl", ""),
         coverage_version=mk.get("coverage_version", ""),
         model_id=_normalize_id(
-            mk.get("model_id", AlgorithmId.MASK_HYBRID_TEXT_BUBBLE),
+            mk.get("model_id", AlgorithmId.MASK_APEX_D1),
             SUPPORTED_MASK_IDS,
             _MASK_ID_ALIASES,
             "mask.model_id",
@@ -703,7 +702,7 @@ def _build_from_v1(raw: dict[str, Any], warnings: list[str]) -> ConfigV2:
             top_sharpen=_parse_wire_enum(raw.get("top_sharpen", TopSharpenLevel.OFF), TopSharpenLevel, "top_sharpen"),
         ),
         mask=MaskConfig(
-            model_id=AlgorithmId.MASK_HYBRID_TEXT_BUBBLE,
+            model_id=AlgorithmId.MASK_APEX_D1,
             tiled_inference=bool(raw.get("tiled_inference", True)),
             tile_size=int(raw.get("tile_size", 1024)),
             tile_overlap=int(raw.get("tile_overlap", 128)),

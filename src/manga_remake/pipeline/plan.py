@@ -23,6 +23,7 @@ from ..domain.config import (
     TopDenoiseLevel,
     TopSharpenLevel,
     TopToneMatchMode,
+    _MASK_ID_ALIASES,
     _WIRE_SERDE_NAMES,
     _parse_str_enum,
     _parse_wire_enum,
@@ -370,6 +371,8 @@ def _apply_mask_params(cfg: ConfigV2, params: dict[str, Any]) -> ConfigV2:
     mk = cfg.mask
     if "model_id" in params:
         v = params["model_id"]
+        if isinstance(v, str) and v in _MASK_ID_ALIASES:
+            v = _MASK_ID_ALIASES[v]
         if not isinstance(v, str) or v not in SUPPORTED_MASK_IDS:
             raise ValueError(f"Unsupported mask model_id: {v!r}")
         mk = replace(mk, model_id=v)
