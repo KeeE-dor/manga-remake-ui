@@ -38,10 +38,10 @@ function Remove-PathForce {
 }
 
 function Invoke-Checked {
-    param([string]$Exe, [string[]]$Args)
-    & $Exe @Args
+    param([string]$Exe, [string[]]$Arguments)
+    & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) {
-        throw "Command failed ($LASTEXITCODE): $Exe $($Args -join ' ')"
+        throw "Command failed ($LASTEXITCODE): $Exe $($Arguments -join ' ')"
     }
 }
 
@@ -76,7 +76,7 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($PythonInstallMirror)) {
         $env:UV_PYTHON_INSTALL_MIRROR = $PythonInstallMirror
     }
-    Invoke-Checked -Exe $uv.Source -Args @('python', 'install', $PythonVersion, '--install-dir', $ManagedDir, '--no-bin', '--no-progress')
+    Invoke-Checked -Exe $uv.Source -Arguments @('python', 'install', $PythonVersion, '--install-dir', $ManagedDir, '--no-bin', '--no-progress')
     $installedPy = Get-ChildItem -LiteralPath $ManagedDir -Recurse -Filter "python.exe" -File |
         Where-Object { $_.DirectoryName -notmatch '\\Scripts$' } | Select-Object -First 1
     if (-not $installedPy) { throw "python.exe not found under $ManagedDir" }
@@ -89,15 +89,15 @@ try {
     Remove-PathForce -Path (Join-Path $StagePy "Lib\EXTERNALLY-MANAGED")
 
     if ([string]::IsNullOrWhiteSpace($TorchFindLinks)) {
-        Invoke-Checked -Exe $uv.Source -Args @('pip', 'install', '--python', $StagePython, '--link-mode', 'copy', '--index-url', "https://download.pytorch.org/whl/$Backend", 'torch', 'torchvision')
+        Invoke-Checked -Exe $uv.Source -Arguments @('pip', 'install', '--python', $StagePython, '--link-mode', 'copy', '--index-url', "https://download.pytorch.org/whl/$Backend", 'torch==2.13.0', 'torchvision==0.28.0')
     } else {
-        Invoke-Checked -Exe $uv.Source -Args @('pip', 'install', '--python', $StagePython, '--link-mode', 'copy', '--no-index', '--no-deps', '--find-links', $TorchFindLinks, 'torch', 'torchvision')
+        Invoke-Checked -Exe $uv.Source -Arguments @('pip', 'install', '--python', $StagePython, '--link-mode', 'copy', '--no-index', '--no-deps', '--find-links', $TorchFindLinks, 'torch==2.13.0', 'torchvision==0.28.0')
     }
 
-    $ortPkg = if ($Backend -like 'cu*') { 'onnxruntime-gpu==1.28.0' } else { 'onnxruntime>=1.18,<2' }
+    $ortPkg = if ($Backend -like 'cu*') { 'onnxruntime-gpu==1.28.0' } else { 'onnxruntime==1.28.0' }
     $reqArgs = @('pip', 'install', '--python', $StagePython, '--link-mode', 'copy', '-r', $RequirementsPath, $ortPkg)
     if (-not [string]::IsNullOrWhiteSpace($PyPiMirror)) { $reqArgs += @('--index-url', $PyPiMirror) }
-    Invoke-Checked -Exe $uv.Source -Args $reqArgs
+    Invoke-Checked -Exe $uv.Source -Arguments $reqArgs
 
     foreach ($rel in @('include', 'libs', 'tcl', 'Lib\idlelib', 'Lib\tkinter', 'Lib\turtledemo', 'Lib\test')) {
         Remove-PathForce -Path (Join-Path $StagePy $rel)
@@ -109,7 +109,7 @@ try {
     }
 
     $probeCode = "import importlib.metadata as m, torch, onnxruntime, cv2, PIL, scipy, PyQt6.QtWidgets; cvs=[d.metadata['Name'] for d in m.distributions() if (d.metadata['Name'] or '').lower().startswith('opencv')]; assert len(cvs)==1 and cv2.__version__.startswith('4.'), cvs"
-    Invoke-Checked -Exe $StagePython -Args @('-I', '-B', '-X', 'utf8', '-c', $probeCode)
+    Invoke-Checked -Exe $StagePython -Arguments @('-I', '-B', '-X', 'utf8', '-c', $probeCode)
 
     $freeze = @(& $uv.Source pip freeze --python $StagePython)
     if ($LASTEXITCODE -ne 0) { throw "uv pip freeze failed" }

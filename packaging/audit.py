@@ -36,14 +36,19 @@ FORBIDDEN_FILE_NAMES = frozenset({
 FORBIDDEN_EXTENSIONS = frozenset({".pyc", ".pyo", ".pdb", ".mrp", ".psd", ".log", ".jsonl", ".whl"})
 MODEL_WEIGHT_EXTS = frozenset({".onnx", ".data", ".pt", ".safetensors"})
 REQUIRED_RELEASE_FILES = (
+    "MangaRemake.exe",
     "start.cmd",
+    "start-debug.cmd",
+    "create-shortcut.cmd",
     "boot.py",
+    "README.txt",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "runtime-lock.json",
     "PACKAGE_MANIFEST.json",
     "SHA256SUMS.txt",
     "python/python.exe",
+    "python/pythonw.exe",
     "python/python312.dll",
     "src/manga_remake/__main__.py",
     "src/manga_remake/inference/models_manifest.json",
@@ -242,11 +247,22 @@ def audit_release_dir(
     for rel in REQUIRED_NATIVE_ASSETS:
         if not (dest / rel).is_file():
             issues.append(f"missing_native_asset:{rel}")
-    launcher = dest / "start.cmd"
-    if launcher.is_file():
-        raw = launcher.read_bytes()
-        if b"\n" in raw.replace(b"\r\n", b""):
-            issues.append("launcher_requires_crlf:start.cmd")
+    for cmd_name in ("start.cmd", "start-debug.cmd", "create-shortcut.cmd"):
+        launcher = dest / cmd_name
+        if launcher.is_file():
+            raw = launcher.read_bytes()
+            if b"\n" in raw.replace(b"\r\n", b""):
+                issues.append(f"launcher_requires_crlf:{cmd_name}")
+    manifest_file = dest / "PACKAGE_MANIFEST.json"
+    if manifest_file.is_file():
+        try:
+            manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except ValueError:
+            issues.append("invalid_package_manifest_json")
+        else:
+            version = manifest_data.get("version") if isinstance(manifest_data, dict) else None
+            if not isinstance(version, str) or not version.strip():
+                issues.append("missing_package_manifest_version")
     pkg_issues, cv_pkgs, pkg_count = _audit_packages(dest, runtime_lock_path)
     model_issues, models_checked = _audit_models(dest, expect_models)
     hygiene_issues, file_count, total_bytes = _audit_hygiene(dest)

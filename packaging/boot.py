@@ -107,6 +107,8 @@ _VALUE_FLAGS = frozenset({
     "--format",
     "--policy",
     "--action",
+    "--from",
+    "--url",
 })
 
 
@@ -144,11 +146,20 @@ def _rotate_if_needed(path: Path, incoming: int) -> None:
 class RotatingLogSink:
     """Line-buffered stderr tee that persists `@INFER_LOG`/`@KHL_LOG` to `logs/`."""
 
+    encoding = "utf-8"
+    errors = "replace"
+
     def __init__(self, log_dir: Path, level: str = "info") -> None:
         self._dir = log_dir
         self._max_level = LEVEL_ORDER.get(level, LEVEL_ORDER["info"])
         self._buf = ""
         self._lock = threading.RLock()
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
 
     def write(self, chunk: str) -> int:
         with self._lock:
@@ -194,7 +205,10 @@ class RotatingLogSink:
                     out.write(encoded)
 
     def __getattr__(self, key: str):
-        return getattr(sys.__stderr__, key)
+        target = sys.__stderr__
+        if target is None:
+            raise AttributeError(key)
+        return getattr(target, key)
 
 
 def _resolve_cli_models(argv: list[str]) -> Path:
@@ -204,10 +218,61 @@ def _resolve_cli_models(argv: list[str]) -> Path:
     return ROOT / "models"
 
 
-def _missing_models(models_dir: Path) -> list[str]:
+def _inspect_models(models_dir: Path) -> tuple[list[str], list[str]]:
     manifest = ROOT / "src" / "manga_remake" / "inference" / "models_manifest.json"
     entries = json.loads(manifest.read_text(encoding="utf-8"))["models"]
-    return [name for name in sorted(entries) if not (models_dir / name).is_file()]
+    missing: list[str] = []
+    invalid_size: list[str] = []
+    for name, entry in sorted(entries.items()):
+        target = models_dir / name
+        if not target.is_file():
+            missing.append(name)
+        elif target.stat().st_size != int(entry["size"]):
+            invalid_size.append(name)
+    return missing, invalid_size
+
+
+def _missing_models(models_dir: Path) -> list[str]:
+    missing, invalid_size = _inspect_models(models_dir)
+    return sorted(set(missing) | set(invalid_size))
+
+
+def _report_missing_models(
+    models_dir: Path, missing_only: list[str], invalid_size: list[str], *, check_launch: bool
+) -> int:
+    missing = sorted(set(missing_only) | set(invalid_size))
+    hint = (
+        f"缺少或损坏必需模型文件，请任选以下方式安装后重新运行 start.cmd：\n"
+        f"1) 直接将模型复制到：{models_dir}\n"
+        f"2) 或运行：start.cmd install-models --from <模型目录>\n"
+        f"放好后重新运行 start.cmd（可用 start.cmd doctor 校验完整性）。"
+    )
+    payload: dict[str, object] = {
+        "ok": False,
+        "code": "missing_models",
+        "offline": True,
+        "models_dir": str(models_dir),
+        "missing": missing,
+        "hint": hint,
+    }
+    if invalid_size:
+        payload["invalid_size"] = invalid_size
+    sys.stderr.write("@INFER_LOG " + json.dumps({"level": "warning", "event": "missing_models_on_launch", "count": len(missing)}) + "\n")
+    sys.stderr.flush()
+    if check_launch:
+        print(json.dumps(payload, ensure_ascii=False))
+        return 2
+    import ctypes
+
+    invalid_set = set(invalid_size)
+    display_lines = [f"{name} (大小异常)" if name in invalid_set else name for name in missing]
+    ctypes.windll.user32.MessageBoxW(
+        0,
+        hint + "\n\n" + "\n".join(display_lines),
+        "Manga Remake",
+        48,
+    )
+    return 2
 
 
 def _probe_runtime() -> str:
@@ -239,45 +304,67 @@ def _check_launch(models_dir: Path) -> int:
     return 0
 
 
+def _report_unhandled_gui_error(exc: Exception) -> int:
+    import traceback
+
+    tb = traceback.format_exc()
+    payload = {
+        "level": "error",
+        "event": "gui_unhandled_exception",
+        "reason": type(exc).__name__,
+        "detail": str(exc),
+        "traceback": tb,
+    }
+    sys.stderr.write("@INFER_LOG " + json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stderr.flush()
+    app_log = ROOT / "logs" / "app.log"
+    app_log.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (tb.rstrip() + "\n").encode("utf-8", errors="replace")
+    _rotate_if_needed(app_log, len(encoded))
+    with app_log.open("ab") as out:
+        out.write(encoded)
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            f"Manga Remake 启动或运行发生未处理异常：{type(exc).__name__}: {exc}\n\n请查看日志文件：logs\\app.log",
+            "Manga Remake",
+            16,
+        )
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv if argv is None else argv)
     cleaned_argv, opts = _extract_boot_flags(raw_argv)
     setup(force_cpu=bool(opts["force_cpu"]), qt_scale=str(opts["qt_scale"]))
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
     sys.stderr = RotatingLogSink(ROOT / "logs", level=str(opts["log_level"]))
     sys.argv = cleaned_argv
     if len(sys.argv) == 1:
         sys.argv.append("gui")
     if _is_gui_command(sys.argv):
         models_dir = _resolve_cli_models(sys.argv)
-        missing = _missing_models(models_dir)
-        if missing:
-            payload = {
-                "ok": False,
-                "code": "missing_models",
-                "offline": True,
-                "models_dir": str(models_dir),
-                "missing": missing,
-                "hint": "缺少必需权重文件，请将离线模型复制到 models 目录后重新启动。",
-            }
-            sys.stderr.write("@INFER_LOG " + json.dumps({"level": "warning", "event": "missing_models_on_launch", "count": len(missing)}) + "\n")
-            sys.stderr.flush()
-            if opts["check_launch"]:
-                print(json.dumps(payload, ensure_ascii=False))
-                return 2
-            import ctypes
-
-            ctypes.windll.user32.MessageBoxW(
-                0,
-                payload["hint"] + "\n\n" + "\n".join(missing),
-                "Manga Remake",
-                48,
+        missing_only, invalid_size = _inspect_models(models_dir)
+        if opts["check_launch"] and (missing_only or invalid_size):
+            return _report_missing_models(
+                models_dir, missing_only, invalid_size, check_launch=bool(opts["check_launch"])
             )
-            return 2
         if opts["check_launch"]:
             return _check_launch(models_dir)
+        os.environ["MANGA_PORTABLE_START"] = "1"
         if sys.platform == "win32":
             # Load PyTorch runtime DLLs on the main thread before PyQt6 initializes Qt6.
             import torch as _torch_preload  # noqa: F401
+    if sys.__stderr__ is None and not opts["check_launch"]:
+        try:
+            from manga_remake.__main__ import main as app_main
+
+            return int(app_main())
+        except Exception as exc:
+            return _report_unhandled_gui_error(exc)
     from manga_remake.__main__ import main as app_main
 
     return int(app_main())

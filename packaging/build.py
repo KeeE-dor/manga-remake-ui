@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from importlib.metadata import distributions
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -136,15 +137,54 @@ def _ship_weights(dest: Path, models_dir: Path) -> list[dict[str, object]]:
     return shipped
 
 
+def _read_app_version() -> str:
+    init_text = (ROOT / "src" / "manga_remake" / "__init__.py").read_text(encoding="utf-8")
+    match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', init_text, re.MULTILINE)
+    if not match:
+        raise ValueError("Unable to parse __version__ from src/manga_remake/__init__.py")
+    return match.group(1)
+
+
+def _read_git_commit() -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return "unknown"
+    commit = proc.stdout.strip()
+    return commit if proc.returncode == 0 and commit else "unknown"
+
+
+def _compile_launcher(dest: Path) -> None:
+    import os
+
+    compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    icon = ROOT / "src/manga_remake/assets/app-icon.ico"
+    subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64",
+                    "/reference:System.Windows.Forms.dll", "/optimize+", f"/win32icon:{icon}",
+                    f"/out:{dest / 'MangaRemake.exe'}", str(_PKG_DIR / "launcher.cs")], check=True)
+
+
 def _copy_top_level_files(dest: Path) -> None:
+    _compile_launcher(dest)
     for rel in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
         src = ROOT / rel
         if not src.is_file():
             raise FileNotFoundError(f"Missing required notice file: {src}")
         shutil.copyfile(src, dest / src.name)
+    readme_src = ROOT / "packaging" / "README.txt"
+    if not readme_src.is_file():
+        raise FileNotFoundError(f"Missing required portable guide: {readme_src}")
+    shutil.copyfile(readme_src, dest / "README.txt")
     shutil.copyfile(ROOT / "packaging" / "boot.py", dest / "boot.py")
-    launcher_text = (ROOT / "packaging" / "start.cmd").read_text(encoding="utf-8")
-    (dest / "start.cmd").write_bytes(launcher_text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"))
+    for cmd_name in ("start.cmd", "start-debug.cmd", "create-shortcut.cmd"):
+        cmd_text = (ROOT / "packaging" / cmd_name).read_text(encoding="utf-8")
+        (dest / cmd_name).write_bytes(cmd_text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"))
 
 
 def _make_archive(dest: Path, kind: str) -> Path:
@@ -184,9 +224,13 @@ def assemble(
         (dest / folder).mkdir()
     shipped_models = _ship_weights(dest, models_dir) if models_dir else []
     _copy_top_level_files(dest)
+    app_version = _read_app_version()
+    git_commit = _read_git_commit()
     pkg_manifest = {
         "schema_version": 1,
         "product": "Manga Remake 2.0",
+        "version": app_version,
+        "git_commit": git_commit,
         "platform": "win-x64",
         "python_version": "3.12",
         "backend": backend,
@@ -209,8 +253,15 @@ def assemble(
     if not audit["passed"]:
         raise RuntimeError(f"Release audit failed: {audit['issues']}")
     archive_path = _make_archive(dest, archive) if archive != "none" else None
+    archive_sha: str | None = None
+    if archive_path is not None:
+        archive_sha = sha256_file(archive_path)
+        sha_path = archive_path.with_name(f"{archive_path.name}.sha256")
+        sha_path.write_text(f"{archive_sha}  {archive_path.name}\n", encoding="utf-8", newline="\n")
     return {
         "dest": str(dest),
+        "version": app_version,
+        "git_commit": git_commit,
         "backend": backend,
         "models_included": bool(models_dir),
         "packages": len(packages),
@@ -219,6 +270,7 @@ def assemble(
         "sha256sums_sha256": sums_sha,
         "runtime_lock_sha256": lock_sha,
         "archive": str(archive_path) if archive_path else None,
+        "archive_sha256": archive_sha,
         "audit": audit,
     }
 
