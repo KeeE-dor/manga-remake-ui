@@ -63,22 +63,8 @@ def _render_paths(root, rel, stem, cfg):
     return outputs
 
 
-def _checkpoint_config(config):
-    # p6.1 receipts hash ordered JSON. Keep the original positions and constants
-    # only here, so default apexD1 renders and manual edits keep their keys.
-    cfg = config_dict(config)
-    cfg["mask"] = {
-        "model_id": None, "tiled_inference": True, "tile_size": 1024, "tile_overlap": 128,
-        "roma_refine": None, "koharu_layout": True, "manual_mode": None, "mask_expand": 1,
-        "mask_expand_px": None, "mask_coverage": 0, "coverage_impl": None, "coverage_version": None,
-        "small_text_enhancement": True, **cfg["mask"],
-    }
-    cfg["resource"].update(koharu_light=False, koharu_percent=50)
-    return cfg
-
-
 def _signature(work, action):
-    cfg = _checkpoint_config(work.runner.config)
+    cfg = config_dict(work.runner.config)
     cfg.pop("desktop", None)
     cfg["output"].pop("conflict_policy")
     cfg["output"].pop("overwrite_existing_remake")

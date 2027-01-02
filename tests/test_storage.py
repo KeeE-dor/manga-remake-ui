@@ -33,7 +33,7 @@ def setup(tmp_path):
 @pytest.mark.parametrize("fmt", ["png", "jpg", "webp", "psd", "layers"])
 def test_real_encoders_and_reuse(setup, fmt):
     work, pairs, root = setup
-    work.runner.config = configured(work.runner.config, "text", fmt)
+    work.runner.config = configured(work.runner.config, "apex", fmt)
     jobs = batch.preflight(work, pairs, root)
     assert batch.execute(work, jobs, dry=True)["counts"] == {"ready": 1}
     assert batch.execute(work, jobs)["ok"]
@@ -47,7 +47,7 @@ def test_real_encoders_and_reuse(setup, fmt):
             img.load()
             assert img.size == (21, 15)
     assert batch.preflight(work, pairs, root)[0].status == "reused"
-    work.runner.config = configured(work.runner.config, "bubble", fmt)
+    work.runner.config = configured(work.runner.config, None, fmt)
     assert batch.preflight(work, pairs, root)[0].status == "reused"
     work.runner.config = replace(work.runner.config, mask=replace(work.runner.config.mask, mask_expand_px=1))
     assert batch.preflight(work, pairs, root)[0].status == "conflict"
@@ -264,7 +264,7 @@ def test_versioned_full_top_skips_existing_edited_mask(setup):
     from manga_remake.domain.config import AlgorithmId
 
     work, pairs, root = setup
-    cfg = configured(work.runner.config, "text", "layers")
+    cfg = configured(work.runner.config, "apex", "layers")
     work.runner.config = replace(cfg, mask=replace(cfg.mask, model_id=AlgorithmId.MASK_FULL_TOP,
                                                  manual_mode=False))
     pair = pairs[0]
@@ -283,7 +283,7 @@ def test_full_top_preflight_checks_autosaved_layer_mask(setup, damage):
     from manga_remake.domain.config import AlgorithmId
 
     work, pairs, root = setup
-    cfg = configured(work.runner.config, "text", "layers")
+    cfg = configured(work.runner.config, "apex", "layers")
     work.runner.config = replace(cfg, mask=replace(cfg.mask, model_id=AlgorithmId.MASK_FULL_TOP,
                                                  manual_mode=False))
     base, = batch.preflight(work, pairs, root)

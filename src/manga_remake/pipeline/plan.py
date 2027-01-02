@@ -21,31 +21,27 @@ from ..domain.config import (
     TopDenoiseLevel,
     TopSharpenLevel,
     TopToneMatchMode,
-    _MASK_ID_ALIASES,
     _WIRE_SERDE_NAMES,
     _parse_str_enum,
     _parse_wire_enum,
 )
 from ..domain.errors import EngineError
-from ..inference.device import emit_inference_log
 from .cache import _stable_hash, align_params_fingerprint, mask_params_fingerprint
 from .operations import OWNERS, resolve_operations
 from .stage import PipelineGraph
 
 TEMPLATE = "builtin.compat.v1"
 COVERAGE = "builtin.apex_d1"
-_LEGACY_COVERAGE = frozenset({"builtin.text_only", "builtin.plain_bubble"})
 _WIRE_TO_NAME = {cls: {val: name for name, val in mapping.items()} for cls, mapping in _WIRE_SERDE_NAMES.items()}
 
 _PARAM_ALLOWLIST: dict[str, frozenset[str]] = {
     "align.geometry": frozenset({
         "algorithm_id", "roma_warp_mode", "roma_nonrigid_strength",
         "align_resample_filter", "top_tone_match", "align_review_mae_threshold",
-        "roma_refine", "koharu_layout", "local_alignment",
+        "roma_refine", "local_alignment",
     }),
     "mask.coverage": frozenset({
-        "model_id", "mask_expand", "mask_expand_px", "manual_mode",
-        "small_text_enhancement", "tiled_inference", "tile_size", "tile_overlap",
+        "model_id", "mask_expand_px", "manual_mode",
         "apex_zoom_recheck",
     }),
     "match.pages": frozenset({"similar_threshold", "use_hungarian_matching"}),
@@ -367,8 +363,6 @@ def _apply_mask_params(cfg: ConfigV2, params: dict[str, Any]) -> ConfigV2:
     mk = cfg.mask
     if "model_id" in params:
         v = params["model_id"]
-        if isinstance(v, str) and v in _MASK_ID_ALIASES:
-            v = _MASK_ID_ALIASES[v]
         if not isinstance(v, str) or v not in SUPPORTED_MASK_IDS:
             raise ValueError(f"Unsupported mask model_id: {v!r}")
         mk = replace(mk, model_id=v)
@@ -500,9 +494,6 @@ def _override(cfg: ConfigV2, row: dict[str, Any]) -> ConfigV2:
     name = row["implementation"]
     if not isinstance(name, str):
         raise ValueError("Invalid implementation")
-    if slot == "mask.coverage" and name in _LEGACY_COVERAGE:
-        emit_inference_log("warning", "legacy_mask_preset_migrated", previous=name, current=COVERAGE)
-        name = COVERAGE
     if slot in OWNERS:
         rows = {r[0]: r for r in cfg.operations}
         if name == "builtin" and row["version"] == "1":
@@ -723,9 +714,7 @@ def _compile(align, mask, resource, blend_id, registry, rows, filter_rows, stage
     modules = tuple(registry.resolve(slot, impl, ver) for slot, impl, ver in slots)
     payload: dict[str, Any] = dict(
         template=TEMPLATE, revision=12, operations=rows,
-        # The p6.1 checkpoint format identifies default apexD1 by its original slot alias.
-        modules=[(m.slot, "builtin.text_only" if m.slot == "mask.coverage" and m.implementation == COVERAGE
-                  else m.implementation, m.version) for m in modules],
+        modules=[(m.slot, m.implementation, m.version) for m in modules],
         align=align_params_fingerprint(cfg), mask=mask_params_fingerprint(cfg),
         sharpen=int(cfg.align.top_sharpen), denoise=int(cfg.align.top_denoise), gpu=cfg.resource.use_gpu_directml,
     )

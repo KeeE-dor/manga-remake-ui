@@ -27,8 +27,6 @@ class AlgorithmId:
     ALIGN_XFEAT_HOMOGRAPHY = "align.xfeat_homography"
     ALIGN_XFEAT_TPS = "align.xfeat_tps"
 
-    MASK_COMIC_TEXT_DETECTOR = "mask.comic_text_detector"
-    MASK_HYBRID_TEXT_BUBBLE = "mask.hybrid_text_bubble"
     MASK_APEX_D1 = "mask.apex_d1"
     MASK_BLANK_PROJECT = "mask.blank_project"
     MASK_FULL_TOP = "mask.full_top"
@@ -64,11 +62,6 @@ SUPPORTED_EXPORTER_IDS = frozenset(
     }
 )
 
-_MASK_ID_ALIASES = {
-    "mask.bubble_unet": AlgorithmId.MASK_APEX_D1,
-    AlgorithmId.MASK_COMIC_TEXT_DETECTOR: AlgorithmId.MASK_APEX_D1,
-    AlgorithmId.MASK_HYBRID_TEXT_BUBBLE: AlgorithmId.MASK_APEX_D1,
-}
 _BLEND_ID_ALIASES = {"blend.poisson": AlgorithmId.BLEND_SOFT_ALPHA}
 _EXPORTER_ID_ALIASES = {"export.photoshop": AlgorithmId.EXPORT_NATIVE_PSD}
 
@@ -84,8 +77,7 @@ class AlignMode(str, Enum):
     DIRECT_RESIZE = "DirectResize"
 
 
-class SegmentModel(str, Enum):
-    HYBRID_TEXT_BUBBLE = "HybridTextBubble"
+
 
 
 class BlendMode(str, Enum):
@@ -150,17 +142,6 @@ class TopSharpenLevel(IntEnum):
     STRONG = 3
 
 
-class MaskExpandLevel(IntEnum):
-    COMPACT = 0
-    STANDARD = 1
-    WIDE = 2
-
-
-class MaskCoverageMode(IntEnum):
-    TEXT_ONLY = 0
-    PLAIN_BUBBLE = 1
-
-
 _WIRE_SERDE_NAMES: dict[type[IntEnum], dict[str, IntEnum]] = {
     RomaWarpMode: {
         "Auto": RomaWarpMode.AUTO,
@@ -190,22 +171,10 @@ _WIRE_SERDE_NAMES: dict[type[IntEnum], dict[str, IntEnum]] = {
         "Medium": TopSharpenLevel.MEDIUM,
         "Strong": TopSharpenLevel.STRONG,
     },
-    MaskExpandLevel: {
-        "Compact": MaskExpandLevel.COMPACT,
-        "Standard": MaskExpandLevel.STANDARD,
-        "Wide": MaskExpandLevel.WIDE,
-    },
-    MaskCoverageMode: {
-        "TextOnly": MaskCoverageMode.TEXT_ONLY,
-        "PlainBubble": MaskCoverageMode.PLAIN_BUBBLE,
-    },
+
 }
 
 _ENUM_ALIASES: dict[type[Enum], dict[str, str]] = {
-    SegmentModel: {
-        "ResNetUNet": SegmentModel.HYBRID_TEXT_BUBBLE.value,
-        "ComicTextDetector": SegmentModel.HYBRID_TEXT_BUBBLE.value,
-    },
     BlendMode: {
         "Poisson": BlendMode.SOFT_ALPHA.value,
     },
@@ -347,10 +316,7 @@ class MaskConfig:
     model_id: str = AlgorithmId.MASK_APEX_D1
     roma_refine: bool = True
     manual_mode: bool = False
-    # Retain the two KHL1 wire fields for direct protocol callers only.
-    mask_expand: MaskExpandLevel = MaskExpandLevel.STANDARD
     mask_expand_px: int = 0
-    mask_coverage: MaskCoverageMode = MaskCoverageMode.TEXT_ONLY
     coverage_impl: str = ""
     coverage_version: str = ""
     apex_zoom_recheck: bool = True
@@ -468,8 +434,7 @@ def encode_khl1_options(align: AlignConfig, mask: MaskConfig) -> bytes:
         int(align.align_resample_filter),
         int(align.top_tone_match),
         int(align.top_sharpen),
-        int(mask.mask_expand),
-        int(mask.mask_coverage),
+        1, 0,  # Reserved bytes in the alignment header.
         int(align.top_denoise),
     )
 
@@ -561,7 +526,7 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
         model_id=_normalize_id(
             mk.get("model_id", AlgorithmId.MASK_APEX_D1),
             SUPPORTED_MASK_IDS,
-            _MASK_ID_ALIASES,
+            {},
             "mask.model_id",
             warnings,
         ),
@@ -646,7 +611,8 @@ def _build_from_v1(raw: dict[str, Any], warnings: list[str]) -> ConfigV2:
         warnings.append("preserved unknown legacy keys: " + ", ".join(sorted(unknown)))
     matcher_enum = _parse_str_enum(raw.get("matcher_model", MatcherModel.RESNET50), MatcherModel, "matcher_model", warnings)
     align_enum = _parse_str_enum(raw.get("align_mode", AlignMode.DIRECT_RESIZE), AlignMode, "align_mode", warnings)
-    _parse_str_enum(raw.get("segment_model", SegmentModel.HYBRID_TEXT_BUBBLE), SegmentModel, "segment_model", warnings)
+    if "segment_model" in raw:
+        raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "Unsupported segment_model")
     _parse_str_enum(raw.get("blend_mode", BlendMode.SOFT_ALPHA), BlendMode, "blend_mode", warnings)
     out_enum = _parse_str_enum(raw.get("output_mode", OutputMode.DIRECT_IMAGE), OutputMode, "output_mode", warnings)
 

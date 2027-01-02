@@ -59,19 +59,15 @@ def test_apex_d1_config_preset_and_fingerprint_isolation() -> None:
     assert base_cfg.mask.apex_zoom_recheck is True
     blank_cfg = replace(base_cfg, mask=replace(base_cfg.mask, model_id=Id.MASK_BLANK_PROJECT))
 
-    # Config round-trip & legacy model/zoom auto-upgrade to apexD1 + forced True
     raw_dict = config_dict(base_cfg)
-    raw_dict["mask"]["model_id"] = Id.MASK_HYBRID_TEXT_BUBBLE
     raw_dict["mask"]["apex_zoom_recheck"] = False
     rt = load_config_dict(raw_dict)
     assert rt.mask.model_id == Id.MASK_APEX_D1
     assert rt.mask.apex_zoom_recheck is True
 
-    # Preset round-trip & legacy False / hybrid forced upgrade
     preset = export_preset(base_cfg, "apex-test", include_params=True)
     for row in preset["overrides"]:
         if row.get("slot") == "mask.coverage" and isinstance(row.get("params"), dict):
-            row["params"]["model_id"] = Id.MASK_HYBRID_TEXT_BUBBLE
             row["params"]["apex_zoom_recheck"] = False
     applied = apply_preset(ConfigV2(), preset)
     assert applied.mask.model_id == Id.MASK_APEX_D1
@@ -239,7 +235,7 @@ def test_ui_mask_controls_apex_only_and_mode_toggle(window) -> None:
     expand_spin = window.controls.fields["mask", "mask_expand_px"]
     assert ("mask", "apex_zoom_recheck") not in window.controls.fields
     assert ("mask", "mask_coverage") not in window.controls.fields
-    assert model_box.findData(Id.MASK_HYBRID_TEXT_BUBBLE) < 0
+    assert model_box.findData("mask.hybrid_text_bubble") < 0
 
     # Default is apexD1: mask_expand_px enabled
     assert model_box.currentData() == Id.MASK_APEX_D1

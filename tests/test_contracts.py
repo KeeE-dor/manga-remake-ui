@@ -34,8 +34,6 @@ from manga_remake.domain import (
     LayoutEvidence,
     LayoutObject,
     MaskConfig,
-    MaskCoverageMode,
-    MaskExpandLevel,
     MaskResult,
     MatchSource,
     MatchStatus,
@@ -187,7 +185,7 @@ def test_pair_decision_invariants_and_errors() -> None:
 
 
 def test_config_v1_v2_aliases_and_strict_rejection() -> None:
-    v1 = load_config_dict({"matcher_model": "Dinov2", "segment_model": "ResNetUNet", "output_mode": "PhotoshopCompat"})
+    v1 = load_config_dict({"matcher_model": "Dinov2", "output_mode": "PhotoshopCompat"})
     assert v1.matching.matcher_id == AlgorithmId.MATCHER_DINOV2
     assert v1.mask.model_id == AlgorithmId.MASK_APEX_D1
     assert v1.output.exporter_id == AlgorithmId.EXPORT_NATIVE_PSD
@@ -198,13 +196,10 @@ def test_config_v1_v2_aliases_and_strict_rejection() -> None:
             "version": 2,
             "enhance": {"legacy": True},
             "future_key": 42,
-            "mask": {"model_id": "mask.bubble_unet"},
             "output": {"blend_id": "blend.poisson", "exporter_id": "export.photoshop"},
         }
     )
     assert v2.mask.model_id == AlgorithmId.MASK_APEX_D1
-    v2_hybrid = load_config_dict({"version": 2, "mask": {"model_id": "mask.hybrid_text_bubble"}})
-    assert v2_hybrid.mask.model_id == AlgorithmId.MASK_APEX_D1
     assert v2.output.blend_id == AlgorithmId.BLEND_SOFT_ALPHA
     assert v2.output.exporter_id == AlgorithmId.EXPORT_NATIVE_PSD
     assert v2.unknown_fields == {"future_key": 42}
@@ -250,9 +245,8 @@ def test_khl1_option_encoding_matches_protocol() -> None:
         top_tone_match=TopToneMatchMode.STRONG,
         top_sharpen=TopSharpenLevel.MEDIUM,
     )
-    mask = MaskConfig(mask_expand=MaskExpandLevel.WIDE, mask_coverage=MaskCoverageMode.PLAIN_BUBBLE)
-    packed = encode_khl1_options(align, mask)
-    assert packed == struct.pack("<BBBBBBBB", 3, 2, 1, 3, 2, 2, 1, 0)
+    packed = encode_khl1_options(align, MaskConfig())
+    assert packed == struct.pack("<BBBBBBBB", 3, 2, 1, 3, 2, 1, 0, 0)
 
 
 def test_batch_summary_conservation_all_seven_statuses() -> None:
