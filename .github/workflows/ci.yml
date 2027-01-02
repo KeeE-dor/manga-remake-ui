@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - master
       - python-modular
   pull_request:
 

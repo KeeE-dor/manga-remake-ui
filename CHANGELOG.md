@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Pure-Python Desktop Workbench**: Rebuilt the entire application on **PyQt6 + PyTorch + ONNX Runtime + OpenCV**, replacing the legacy 1.x Rust / GPUI / DirectML runtime.
-- **Interactive Mask & Layer Editor**: Full PyQt6 canvas workbench with multi-layer inspection, brush/eraser refinement, shortcut customization, undo/redo, and `.mrp` save/resume support.
+- **Interactive Mask & Layer Editor**: Full PyQt6 canvas workbench with multi-layer inspection, brush/eraser refinement, queued sequential single-page remakes with active/queued spinner indicators, shortcut customization, undo/redo, and `.mrp` save/resume support.
 - **Inference & Alignment Pipeline**:
   - Page matching via ResNet50 (`matcher_resnet50.onnx`) and DINOv2 (`dinov2_vits14.onnx`) with Hungarian assignment and candidate replacement.
   - Geometric alignment combining XFeat (`xfeat_backbone.onnx`) and RoMa V2 (`roma.pt`) dense refinement.
@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `install-models` CLI (`--from <dir>`, `--url <https_base_url>`, `--force`) unified onto `model_transfer.transfer` with resumable HTTPS download, SHA-256 verification, and atomic `.part`/`.bak` staging.
   - Enhanced `packaging/boot.py` startup checks to support `--check-launch`, rotating headless logs, and clean missing-model reporting.
 - **1.x `.mrp` Compatibility**: Preserved read/edit compatibility for `.mrp` project archives created in 1.x while keeping 2.0 configs and logs isolated.
+
+### Fixed
+- Handled multiple save failures and auto-save failures cleanly in the editor exit confirmation dialog.
+- Finalized active brush stroke and pan states on window focus loss or missed mouse release (such as external screenshot tools) and eliminated zoomed-out mipmap tile seams during and after brushing.
+- Preserved single-page remake results across page and tab switches.
 
 ### Known Limitations
 - Verified platforms are **Windows x64 (NVIDIA CUDA 13.0)** and **Windows x64 (CPU)**; DirectML is no longer supported, and macOS / Linux remain unverified.
