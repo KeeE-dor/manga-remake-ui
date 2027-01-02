@@ -505,3 +505,149 @@ def test_leave_resolves_autosave_permission_error_in_same_close(window: Window, 
         assert window.canvas.doc is None
     finally:
         window.saves.failed.clear()
+
+
+def test_single_page_remake_survives_browsing_other_page_and_resumes_spinner(window: Window, monkeypatch):
+    p0, p1 = window.pairs.rows[0].raw.page_id, window.pairs.rows[1].raw.page_id
+    remake_started, remake_release = Event(), Event()
+
+    def gated_render(pair, _token):
+        if pair.raw.page_id == p0:
+            remake_started.set()
+            assert remake_release.wait(8)
+        return _fake_outcome(pair, mask_val=128)
+
+    monkeypatch.setattr(window.tasks.work, "render", gated_render)
+    try:
+        window.table.selectRow(0)
+        window.preview()
+        wait_for(remake_started.is_set)
+        token = window.tasks.current[2]
+        assert window._is_page_remaking() and window._remaking_page_id == p0
+
+        window._browse_row(1)
+        wait_for(lambda: not window.files.pending)
+        assert not token.is_cancelled()
+        assert window._is_page_remaking() and window._remaking_page_id == p0
+        assert window.identity == p1
+        assert window.ed_loading_spinner.isHidden()
+
+        window._browse_row(0)
+        assert window.identity == p0
+        assert not window.ed_loading_spinner.isHidden()
+        assert "重嵌中" in window.ed_empty_label.text()
+
+        remake_release.set()
+        wait_for(lambda: not window.tasks.current)
+        assert window.canvas.doc is not None and window.canvas.doc.raw.page_id == p0
+        assert window.canvas.doc.mask[0, 0] == 128
+        assert not window._is_page_remaking()
+        assert window.ed_loading_spinner.isHidden()
+    finally:
+        remake_release.set()
+        wait_for(lambda: not window.tasks.current and not window.files.pending)
+
+
+def test_single_page_remake_finishes_while_away_caches_result(window: Window, monkeypatch):
+    p0, p1 = window.pairs.rows[0].raw.page_id, window.pairs.rows[1].raw.page_id
+    remake_started, remake_release = Event(), Event()
+
+    def gated_render(pair, _token):
+        if pair.raw.page_id == p0:
+            remake_started.set()
+            assert remake_release.wait(8)
+        return _fake_outcome(pair, mask_val=200)
+
+    monkeypatch.setattr(window.tasks.work, "render", gated_render)
+    try:
+        window.table.selectRow(0)
+        window.preview()
+        wait_for(remake_started.is_set)
+
+        window._browse_row(1)
+        wait_for(lambda: not window.files.pending)
+        assert window.identity == p1
+
+        remake_release.set()
+        wait_for(lambda: not window.tasks.current)
+        assert window.identity == p1
+        cached = window.pages.get(p0)
+        assert cached is not None and cached.doc.mask[0, 0] == 200
+
+        window._browse_row(0)
+        wait_for(lambda: not window.tasks.current and not window.files.pending)
+        assert window.canvas.doc is not None and window.canvas.doc.raw.page_id == p0
+        assert window.canvas.doc.mask[0, 0] == 200
+    finally:
+        remake_release.set()
+        wait_for(lambda: not window.tasks.current and not window.files.pending)
+
+
+def test_single_page_remake_survives_tab_switch_and_selection_change(window: Window, monkeypatch):
+    p0 = window.pairs.rows[0].raw.page_id
+    remake_started, remake_release = Event(), Event()
+
+    def gated_render(pair, _token):
+        if pair.raw.page_id == p0:
+            remake_started.set()
+            assert remake_release.wait(8)
+        return _fake_outcome(pair, mask_val=160)
+
+    monkeypatch.setattr(window.tasks.work, "render", gated_render)
+    try:
+        window.table.selectRow(0)
+        window.preview()
+        wait_for(remake_started.is_set)
+        token = window.tasks.current[2]
+
+        window.stack.setCurrentIndex(0)
+        window.table.selectRow(1)
+        assert window.identity is None
+        assert window._is_page_remaking() and not token.is_cancelled()
+
+        window.stack.setCurrentIndex(1)
+        assert window.identity == p0
+        assert not window.ed_loading_spinner.isHidden()
+        assert "重嵌中" in window.ed_empty_label.text()
+
+        remake_release.set()
+        wait_for(lambda: not window.tasks.current)
+        assert window.canvas.doc is not None and window.canvas.doc.raw.page_id == p0
+        assert window.canvas.doc.mask[0, 0] == 160
+    finally:
+        remake_release.set()
+        wait_for(lambda: not window.tasks.current and not window.files.pending)
+
+
+def test_single_page_remake_finishes_while_on_tab0_other_row_caches_result(window: Window, monkeypatch):
+    p0 = window.pairs.rows[0].raw.page_id
+    remake_started, remake_release = Event(), Event()
+
+    def gated_render(pair, _token):
+        if pair.raw.page_id == p0:
+            remake_started.set()
+            assert remake_release.wait(8)
+        return _fake_outcome(pair, mask_val=190)
+
+    monkeypatch.setattr(window.tasks.work, "render", gated_render)
+    try:
+        window.table.selectRow(0)
+        window.preview()
+        wait_for(remake_started.is_set)
+
+        window.stack.setCurrentIndex(0)
+        window.table.selectRow(1)
+        assert window.identity is None
+
+        remake_release.set()
+        wait_for(lambda: not window.tasks.current)
+        cached = window.pages.get(p0)
+        assert cached is not None and cached.doc.mask[0, 0] == 190
+
+        window._browse_row(0)
+        wait_for(lambda: not window.tasks.current and not window.files.pending)
+        assert window.canvas.doc is not None and window.canvas.doc.raw.page_id == p0
+        assert window.canvas.doc.mask[0, 0] == 190
+    finally:
+        remake_release.set()
+        wait_for(lambda: not window.tasks.current and not window.files.pending)

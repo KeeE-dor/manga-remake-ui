@@ -1020,6 +1020,55 @@ class Editor:
         else:
             self.editor_queue_view.clearSelection()
 
+    def _sync_empty_editor_chrome(self, rows) -> int:
+        remaking_here = bool(
+            hasattr(self, "_is_page_remaking") and self._is_page_remaking()
+            and getattr(self, "identity", None) == getattr(self, "_remaking_page_id", None)
+        )
+        loading = bool(
+            remaking_here
+            or (self.tasks.current and self.tasks.current[0] == "preview"
+                and not getattr(self, "_preview_remaking", False))
+            or getattr(self, "_batch_load_pending", False)
+        )
+        waiting_batch = bool(self._is_batch_running() and getattr(self, "_waiting_batch_page_id", None))
+        cur_idx = self.current() if hasattr(self, "current") else -1
+        cur_pair = (
+            rows[cur_idx]
+            if 0 <= cur_idx < len(rows) and getattr(self, "identity", None) == rows[cur_idx].raw.page_id
+            else None
+        )
+        pending_pair = bool(cur_pair and cur_pair.top and not cur_pair.decision.excluded)
+        if loading:
+            img = getattr(self, "_preview_target_name", "")
+            remake_txt = self._tr(f"「{img}」重嵌中", f'Remaking "{img}"') if img else self._tr("正在重嵌...", "Remaking...")
+            self.ed_empty_label.setText(remake_txt if remaking_here else self._tr("正在加载...", "Loading..."))
+            self.ed_loading_spinner.show()
+        elif waiting_batch:
+            self.ed_empty_label.setText(self._tr(
+                "该页尚未重嵌，批量到达后将自动载入", "Page not remade yet; will load automatically when processed",
+            ))
+            self.ed_loading_spinner.hide()
+        elif pending_pair and self.editor_queue_model.load_failed(cur_pair):
+            self.ed_empty_label.setText(self._tr(
+                "工程加载失败，请核对配对和输出目录，点击右侧当前页重试",
+                "Could not load the project. Check the pair and output folder, then click this page to retry.",
+            ))
+            self.ed_loading_spinner.hide()
+        elif pending_pair:
+            self.ed_empty_label.setText(self._tr(
+                "该页尚未重嵌，点击右上角重嵌按钮开始", "Page not remade yet. Click Remake to process.",
+            ))
+            self.ed_loading_spinner.hide()
+        else:
+            self.ed_empty_label.setText(self._tr("选择配对页预览，或打开工程", "Preview a pair or open a project"))
+            self.ed_loading_spinner.hide()
+        if pending_pair:
+            self.title.setText(cur_pair.raw.display_name + (cur_pair.raw.path.suffix if cur_pair.raw.path else ""))
+        elif not loading and not waiting_batch:
+            self.title.setText("")
+        return cur_idx if pending_pair else -1
+
     def sync_editor_chrome(self) -> None:
         doc = self.canvas.doc
         rows = getattr(getattr(self, "pairs", None), "rows", None) or ()
@@ -1029,57 +1078,7 @@ class Editor:
             self.title.setText(base_title)
             self.ed_loading_spinner.hide()
         else:
-            loading = bool(
-                (self.tasks.current and self.tasks.current[0] == "preview")
-                or getattr(self, "_batch_load_pending", False)
-            )
-            waiting_batch = bool(self._is_batch_running() and getattr(self, "_waiting_batch_page_id", None))
-            cur_idx = self.current() if hasattr(self, "current") else -1
-            cur_pair = (
-                rows[cur_idx]
-                if 0 <= cur_idx < len(rows) and getattr(self, "identity", None) == rows[cur_idx].raw.page_id
-                else None
-            )
-            pending_pair = bool(cur_pair and cur_pair.top and not cur_pair.decision.excluded)
-            src_idx = cur_idx if pending_pair else -1
-            if loading:
-                if getattr(self, "_preview_remaking", False):
-                    img = getattr(self, "_preview_target_name", "")
-                    text = self._tr(f"「{img}」重嵌中", f'Remaking "{img}"') if img else self._tr("正在重嵌...", "Remaking...")
-                    self.ed_empty_label.setText(text)
-                else:
-                    self.ed_empty_label.setText(self._tr("正在加载...", "Loading..."))
-                self.ed_loading_spinner.show()
-            elif waiting_batch:
-                self.ed_empty_label.setText(
-                    self._tr(
-                        "该页尚未重嵌，批量到达后将自动载入",
-                        "Page not remade yet; will load automatically when processed",
-                    )
-                )
-                self.ed_loading_spinner.hide()
-            elif pending_pair and self.editor_queue_model.load_failed(cur_pair):
-                self.ed_empty_label.setText(self._tr(
-                    "工程加载失败，请核对配对和输出目录，点击右侧当前页重试",
-                    "Could not load the project. Check the pair and output folder, then click this page to retry.",
-                ))
-                self.ed_loading_spinner.hide()
-            elif pending_pair:
-                self.ed_empty_label.setText(
-                    self._tr(
-                        "该页尚未重嵌，点击右上角重嵌按钮开始",
-                        "Page not remade yet. Click Remake to process.",
-                    )
-                )
-                self.ed_loading_spinner.hide()
-            else:
-                self.ed_empty_label.setText(self._tr("选择配对页预览，或打开工程", "Preview a pair or open a project"))
-                self.ed_loading_spinner.hide()
-            if pending_pair:
-                base_title = cur_pair.raw.display_name + (cur_pair.raw.path.suffix if cur_pair.raw.path else "")
-                self.title.setText(base_title)
-            elif not loading and not waiting_batch:
-                self.title.setText("")
+            src_idx = self._sync_empty_editor_chrome(rows)
         if src_idx >= 0:
             self.ed_page_count.setText(f'<span style="color:#ef7b8a">{src_idx + 1}</span> / {len(rows)}')
         self.ed_page_count.setVisible(src_idx >= 0)
