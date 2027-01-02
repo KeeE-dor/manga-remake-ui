@@ -316,12 +316,12 @@ def combo(items, value) -> QComboBox:
 
 def _option_label(alg_id: str, tr: Translator | None) -> str:
     en = {
-        schema.AlgorithmId.MASK_APEX_D1: "Smart (apexD1)",
+        schema.AlgorithmId.MASK_APEX_D1: "Smart",
         schema.AlgorithmId.MASK_BLANK_PROJECT: "Blank Mask",
         schema.AlgorithmId.MASK_FULL_TOP: "Full Top",
     }.get(alg_id, alg_id.split(".")[-1].replace("_", " ").title())
     cn = {
-        schema.AlgorithmId.MASK_APEX_D1: "智能识别（apexD1）",
+        schema.AlgorithmId.MASK_APEX_D1: "智能识别",
         schema.AlgorithmId.MASK_BLANK_PROJECT: "空白蒙版",
         schema.AlgorithmId.MASK_FULL_TOP: "完全覆盖",
     }.get(alg_id, schema.UI_LABELS.get(alg_id, en))
