@@ -87,8 +87,34 @@ from manga_remake.pipeline import runner as _runner_mod
 from manga_remake.pipeline.cache import BoundedMemoryCache
 from manga_remake.pipeline.runner import _page_input_fingerprints
 from manga_remake.pipeline.stage import CancelToken, StageContext
-from tools.reference.khl_capture import _scan_dir_images, _sha256_file_hex
 from tools.reference.synthetic_gen import build_synthetic_scenarios
+
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+
+def _natural_sort_key(path: Path) -> list[tuple[int, int | str]]:
+    parts = re.split(r"(\d+)", path.name.lower())
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in parts if p]
+
+
+def _scan_dir_images(folder: Path) -> list[Path]:
+    if not folder.is_dir():
+        return []
+    return sorted(
+        (p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in _IMAGE_EXTS),
+        key=_natural_sort_key,
+    )
+
+
+def _sha256_file_hex(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            buf = fh.read(1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
 
 _WIN_ABS_PATH_RE = re.compile(r"(?i)(?:^|[\s\"'(=,;])[a-z]:[\\/]")
 _UNC_PATH_RE = re.compile(r"\\\\[^\\\s]+\\[^\\\s]+")
@@ -1872,7 +1898,7 @@ def run_cold_benchmark(
     runs: int = 3,
     models_dir: Path | None = None,
     synthetic_only: bool = True,
-    rs_root: Path | None = None,
+    project_root: Path | None = None,
     raw_dir: Path | None = None,
     top_dir: Path | None = None,
     page_id: str = "target_005",
@@ -1884,8 +1910,8 @@ def run_cold_benchmark(
         cmd = [sys.executable, "-m", "tools.reference.perf_algorithm", "--mode", "_cold_worker"]
         if models_dir is not None:
             cmd.extend(["--models-dir", str(models_dir)])
-        if rs_root is not None:
-            cmd.extend(["--rs-root", str(rs_root)])
+        if project_root is not None:
+            cmd.extend(["--project-root", str(project_root)])
         if raw_dir is not None:
             cmd.extend(["--raw-dir", str(raw_dir)])
         if top_dir is not None:
@@ -1921,15 +1947,16 @@ def run_cold_benchmark(
 
 def _select_cold_sample(
     *,
-    rs_root: Path | None,
+    project_root: Path | None,
     raw_dir: Path | None,
     top_dir: Path | None,
     page_id: str,
     synthetic_only: bool,
 ) -> BenchmarkSample:
-    r_dir = raw_dir or (rs_root / "测试图集" / "底图" if rs_root else None)
-    t_dir = top_dir or (rs_root / "测试图集" / "顶图" if rs_root else None)
-    if not synthetic_only and r_dir is not None and t_dir is not None and r_dir.is_dir() and t_dir.is_dir():
+    root = project_root or PROJECT_ROOT
+    r_dir = raw_dir or (root / "测试图集" / "底图")
+    t_dir = top_dir or (root / "测试图集" / "顶图")
+    if not synthetic_only and r_dir.is_dir() and t_dir.is_dir():
         suite = load_sample_suite(raw_dir=r_dir, top_dir=t_dir, include_real=True, include_synthetic=False)
         if suite.samples:
             for item in suite.samples:
@@ -1946,7 +1973,7 @@ def _select_cold_sample(
 def _run_cold_worker(
     models_dir: Path | None,
     *,
-    rs_root: Path | None = None,
+    project_root: Path | None = None,
     raw_dir: Path | None = None,
     top_dir: Path | None = None,
     page_id: str = "target_005",
@@ -1959,7 +1986,7 @@ def _run_cold_worker(
 
     t_sample_start = time.perf_counter()
     sample = _select_cold_sample(
-        rs_root=rs_root, raw_dir=raw_dir, top_dir=top_dir, page_id=page_id, synthetic_only=synthetic_only
+        project_root=project_root, raw_dir=raw_dir, top_dir=top_dir, page_id=page_id, synthetic_only=synthetic_only
     )
     t_init_start = time.perf_counter()
     cfg = ConfigV2()
@@ -2201,7 +2228,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     cli.add_argument("--rounds", type=int, default=3)
     cli.add_argument("--pages", type=str, default="")
     cli.add_argument("--split", type=str, default="")
-    cli.add_argument("--rs-root", type=Path, default=None)
+    cli.add_argument("--project-root", type=Path, default=PROJECT_ROOT)
     cli.add_argument("--raw-dir", type=Path, default=None)
     cli.add_argument("--top-dir", type=Path, default=None)
     cli.add_argument("--models-dir", type=Path, default=None)
@@ -2249,11 +2276,12 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     if args.mode == "_cold_worker":
         page_id = args.pages.split(",")[0].strip() if args.pages.strip() else "target_005"
+        models_dir = args.models_dir or (args.project_root / "models")
         print(
             json.dumps(
                 _run_cold_worker(
-                    args.models_dir,
-                    rs_root=args.rs_root,
+                    models_dir,
+                    project_root=args.project_root,
                     raw_dir=args.raw_dir,
                     top_dir=args.top_dir,
                     page_id=page_id,
@@ -2304,11 +2332,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if passed else 1
     if args.mode == "cold":
         page_id = args.pages.split(",")[0].strip() if args.pages.strip() else "target_005"
+        models_dir = args.models_dir or (args.project_root / "models")
         body = run_cold_benchmark(
             runs=args.runs,
-            models_dir=args.models_dir,
+            models_dir=models_dir,
             synthetic_only=args.synthetic_only,
-            rs_root=args.rs_root,
+            project_root=args.project_root,
             raw_dir=args.raw_dir,
             top_dir=args.top_dir,
             page_id=page_id,
@@ -2330,8 +2359,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0 if passed else 1
 
-    raw_dir = args.raw_dir or (args.rs_root / "测试图集" / "底图" if args.rs_root else None)
-    top_dir = args.top_dir or (args.rs_root / "测试图集" / "顶图" if args.rs_root else None)
+    raw_dir = args.raw_dir or (args.project_root / "测试图集" / "底图")
+    top_dir = args.top_dir or (args.project_root / "测试图集" / "顶图")
+    models_dir = args.models_dir or (args.project_root / "models")
     suite = load_sample_suite(
         raw_dir=raw_dir,
         top_dir=top_dir,
@@ -2340,7 +2370,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     selected = filter_samples(suite.samples, splits=args.split, pages=args.pages, real_only=args.real_only)
     if args.mode == "hot":
-        body = run_hot_benchmark(selected, models_dir=args.models_dir, rounds=args.rounds, include_matrix=args.matrix, gpu_sync_diag=args.gpu_sync_diag)
+        body = run_hot_benchmark(selected, models_dir=models_dir, rounds=args.rounds, include_matrix=args.matrix, gpu_sync_diag=args.gpu_sync_diag)
         passed = all(
             v.get("passed", False)
             for sec in (*body["primary"].values(), *body["matrix"].values())
@@ -2352,7 +2382,7 @@ def main(argv: list[str] | None = None) -> int:
         }
     else:
         budgets = tuple(int(x.strip()) for x in args.budgets.split(",") if x.strip())
-        body = run_sequence_benchmark(selected, models_dir=args.models_dir, budgets_mib=budgets)
+        body = run_sequence_benchmark(selected, models_dir=models_dir, budgets_mib=budgets)
         passed = bool(body["repeat_preview"]["all_hit"] and body["repeat_preview"]["pixel_match"]
                       and body["pixel_mutation_invalidation_all_miss"])
         summary = {

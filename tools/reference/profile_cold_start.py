@@ -598,11 +598,11 @@ def run_multi(args) -> dict:
 
 
 def main() -> None:
-    rs_root = Path.cwd()
+    project_root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--raw-dir", type=Path, default=rs_root / "测试图集" / "底图")
-    parser.add_argument("--top-dir", type=Path, default=rs_root / "测试图集" / "顶图")
-    parser.add_argument("--models-dir", type=Path, default=rs_root / "models")
+    parser.add_argument("--raw-dir", type=Path, default=project_root / "测试图集" / "底图")
+    parser.add_argument("--top-dir", type=Path, default=project_root / "测试图集" / "顶图")
+    parser.add_argument("--models-dir", type=Path, default=project_root / "models")
     parser.add_argument("--platform", default="offscreen")
     parser.add_argument("--worker-mode", choices=("process", "inproc", "warmup"), default="process")
     parser.add_argument("--single-cold", action="store_true")

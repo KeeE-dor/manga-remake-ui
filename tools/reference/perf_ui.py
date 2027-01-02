@@ -19,7 +19,27 @@ from manga_remake.domain.types import PageBusinessStatus, PageLayers, PageRef, P
 from manga_remake.editor.canvas import Canvas
 from manga_remake.storage.files import digest
 from manga_remake.ui.window import Window
-from tools.reference.release_checks import summarize_series
+
+
+def summarize_series(values: list[float]) -> dict[str, object]:
+    """Compute sample count, median, P95, min, max, mean, and Tukey 1.5*IQR outliers."""
+    if not values:
+        raise ValueError("Cannot summarize empty sample series")
+    arr = np.asarray(values, dtype=np.float64)
+    q1, q3 = np.percentile(arr, [25, 75])
+    iqr = float(q3 - q1)
+    lo, hi = float(q1 - 1.5 * iqr), float(q3 + 1.5 * iqr)
+    outliers = [round(float(v), 5) for v in arr if v < lo or v > hi]
+    return {
+        "n": int(arr.size),
+        "median": round(float(np.median(arr)), 5),
+        "p95": round(float(np.percentile(arr, 95)), 5),
+        "min": round(float(arr.min()), 5),
+        "max": round(float(arr.max()), 5),
+        "mean": round(float(arr.mean()), 5),
+        "outlier_count": len(outliers),
+        "outliers": outliers,
+    }
 
 
 def summary(samples):

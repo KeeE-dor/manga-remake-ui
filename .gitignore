@@ -3,7 +3,13 @@
 *.local.json
 private_manifest.json
 /config/settings.json
+/config/cache/
+/config/last_paths.json
+/config/recovery/
 /logs/
+/models/
+/测试图集/
+/.mcp-trash/
 **/remake/match_state.json
 **/remake/checkpoints/
 
@@ -17,7 +23,6 @@ __pycache__/
 *.egg-info/
 dist/
 build/
-tools/reference/rust_ref_probe/target/
 
 # Generated images, project files, and model weights
 *.png

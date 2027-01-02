@@ -41,9 +41,10 @@ def check_reference(reference, source, cases):
 
 
 def main(argv=None):
+    project_root = Path(__file__).resolve().parents[2]
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--src", type=Path, required=True)
-    cli.add_argument("--rs-root", type=Path, required=True)
+    cli.add_argument("--project-root", type=Path, default=project_root)
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--reference", type=Path)
     args = cli.parse_args(argv)
@@ -57,13 +58,13 @@ def main(argv=None):
             raise ValueError("Cannot overwrite the reference")
         reference = json.loads(args.reference.read_text(encoding="utf8"))
         check_reference(reference, source, cases)
-    sample = p._select_cold_sample(rs_root=args.rs_root, raw_dir=None, top_dir=None,
+    sample = p._select_cold_sample(project_root=args.project_root, raw_dir=None, top_dir=None,
                                    page_id="target_005", synthetic_only=False)
     if sample.meta.get("target_id") != "005":
         raise ValueError("Missing verified 005 pair")
     rows = {}
     for name, config in cases.items():
-        digest = _run_case(p, sample, args.rs_root / "models", name, config)
+        digest = _run_case(p, sample, args.project_root / "models", name, config)
         if args.reference:
             result = p.compare_digests(reference["cases"][name], digest, page_id="005")
             if not result["passed"]:

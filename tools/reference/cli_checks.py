@@ -31,7 +31,6 @@ def fixture(run):
 def cli(directory, models, *args):
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2]/"src"),
                MANGA_MODELS_DIR=str(models), PYTHONUTF8="1")
-    env.pop("MANGA_RS_ROOT", None)
     result = subprocess.run([sys.executable, "-m", "manga_remake", *map(str, args),
                              "--settings", "clean.json"], cwd=directory, env=env, capture_output=True,
                             encoding="utf8", errors="replace", timeout=240)

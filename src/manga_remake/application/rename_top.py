@@ -12,7 +12,7 @@ from ..storage.files import digest, log
 if TYPE_CHECKING:
     from .workflow import Pair
 
-_FIXTURE_ROOT = Path(__file__).resolve().parents[4] / '测试图集'
+_FIXTURE_ROOT = Path(__file__).resolve().parents[3] / '测试图集'
 
 
 class _RenamePlan(dict[Path, Path]):

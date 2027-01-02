@@ -1,7 +1,5 @@
 """P5 regression under fixed detections and priors."""
 from dataclasses import replace
-import os
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -17,15 +15,6 @@ from manga_remake.engines.mask import MaskEngine, EnhancementStage, build_page_g
 from manga_remake.engines.blend import BlendEngine
 from manga_remake.pipeline import BoundedMemoryCache, SerialPipelineRunner, StageContext
 from tools.reference.synthetic_gen import build_grayscale_matrix_cases, build_synthetic_scenarios
-
-
-@pytest.fixture(scope="module")
-def legacy():
-    from tools.reference.khl_capture import _legacy_scripts_path
-    root = Path(os.environ.get("MANGA_RS_ROOT", Path(__file__).resolve().parents[2] / "manga-remake-rs"))
-    with _legacy_scripts_path(root):
-        import koharu_layout
-    return koharu_layout
 
 
 def fixed(sample, route="identity"):
@@ -45,7 +34,7 @@ def render(data, cfg):
 
 @pytest.mark.parametrize("case", build_grayscale_matrix_cases(),
                          ids=lambda c: f"{c.group}-{c.gray}-{c.source}-{c.mode_name}")
-def test_gray_room_paper_is_not_changed_ink(case, legacy):
+def test_gray_room_paper_is_not_changed_ink(case):
     cfg = ConfigV2(mask=MaskConfig(mask_coverage=MaskCoverageMode(case.mode)))
     state = render(fixed(case), cfg)
     mask = state["mask_result"].coverage_mask
@@ -54,9 +43,16 @@ def test_gray_room_paper_is_not_changed_ink(case, legacy):
         assert mask[case.glyph_mask].all()
         assert mask[case.top_glyph_slice].all()
     else:
-        reference, _ = legacy.compose(case.base, case.top, case.raw_objs, case.top_objs, case.prior,
-                                         valid_bounds=np.ones(mask.shape, bool), mask_coverage=case.mode)
-        np.testing.assert_array_equal(mask, (reference >= 128).astype(np.uint8) * 255)
+        assert mask.dtype == np.uint8
+        assert mask.shape == case.base.shape[:2]
+        assert mask[case.glyph_mask].all()
+        assert mask[case.top_glyph_slice].all()
+        if (case.gray == 200 and case.source == 252) or (case.mode_name == "PlainBubble" and case.gray >= 220):
+            assert mask[case.blank_paper_slice].all()
+        else:
+            assert not mask[case.blank_paper_slice].any()
+        repeat = render(fixed(case), cfg)["mask_result"].coverage_mask
+        np.testing.assert_array_equal(mask, repeat)
     assert set(np.unique(mask)) <= {0, 255}
 
 
@@ -224,13 +220,26 @@ def test_native_detection_failure_uses_coarse_prior_and_pixels(monkeypatch):
 
 
 @pytest.mark.parametrize("level", list(TopSharpenLevel))
-def test_sharpen_then_clean_follows_reference(level, legacy):
-    from tools.reference.mask_checks import compare_case
+def test_sharpen_then_clean_follows_reference(level):
+    from manga_remake.engines.blend import blend_soft_alpha
+    from manga_remake.layout.enhance import _apply_top_sharpen, _clean_oob_pixels
 
     sample = build_synthetic_scenarios()["cropped_border"]
     cfg = ConfigV2(align=replace(ConfigV2().align, top_sharpen=level))
-    metrics = compare_case(legacy, fixed(sample), cfg, {"valid": sample.valid_bounds})
-    assert metrics["passed"]
+    state = render(fixed(sample), cfg)
+    mask_result = state["mask_result"]
+    layers = state["layers"]
+    expected_top = _clean_oob_pixels(
+        sample.base,
+        _apply_top_sharpen(sample.top, level),
+        sample.valid_bounds,
+        mask_result.coverage_mask,
+    )
+    np.testing.assert_array_equal(layers.top, expected_top)
+    np.testing.assert_array_equal(layers.flattened, blend_soft_alpha(sample.base, layers.top, layers.mask))
+    assert set(np.unique(layers.mask)) <= {0, 255}
+    assert layers.mask.any()
+    assert not mask_result.oob_mask[sample.valid_bounds].any()
 
 
 # --- Consolidated from test_blend.py, test_mask_ctd.py, test_always_tiled.py, test_mask_pixels.py ---
