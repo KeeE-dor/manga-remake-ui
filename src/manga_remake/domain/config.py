@@ -29,6 +29,7 @@ class AlgorithmId:
 
     MASK_COMIC_TEXT_DETECTOR = "mask.comic_text_detector"
     MASK_HYBRID_TEXT_BUBBLE = "mask.hybrid_text_bubble"
+    MASK_APEX_D1 = "mask.apex_d1"
     MASK_BLANK_PROJECT = "mask.blank_project"
     MASK_FULL_TOP = "mask.full_top"
 
@@ -50,6 +51,7 @@ SUPPORTED_ALIGN_IDS = frozenset(
 SUPPORTED_MASK_IDS = frozenset(
     {
         AlgorithmId.MASK_HYBRID_TEXT_BUBBLE,
+        AlgorithmId.MASK_APEX_D1,
         AlgorithmId.MASK_BLANK_PROJECT,
         AlgorithmId.MASK_FULL_TOP,
     }
@@ -218,7 +220,8 @@ UI_LABELS: dict[str, str] = {
     AlgorithmId.ALIGN_DIRECT_RESIZE: "直接缩放",
     AlgorithmId.ALIGN_XFEAT_HOMOGRAPHY: "XFeat 单应性",
     AlgorithmId.ALIGN_XFEAT_TPS: "XFeat TPS 弹性对齐",
-    AlgorithmId.MASK_HYBRID_TEXT_BUBBLE: "混合文本/气泡分割",
+    AlgorithmId.MASK_HYBRID_TEXT_BUBBLE: "混合文本/气泡分割（原版）",
+    AlgorithmId.MASK_APEX_D1: "apexD1 单模型分割（新版）",
     AlgorithmId.MASK_BLANK_PROJECT: "空白工程（手动）",
     AlgorithmId.MASK_FULL_TOP: "整页顶图对照",
     AlgorithmId.BLEND_SOFT_ALPHA: "柔和 Alpha 合成",
@@ -347,6 +350,7 @@ class MaskConfig:
     coverage_impl: str = ""
     coverage_version: str = ""
     small_text_enhancement: bool = True
+    apex_zoom_recheck: bool = False
 
 
 @dataclass(frozen=True)
@@ -421,6 +425,8 @@ class ConfigV2:
                 f"align.align_review_mae_threshold must be finite and >= 0, got {a.align_review_mae_threshold}",
             )
         mk = self.mask
+        if type(mk.apex_zoom_recheck) is not bool:
+            raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "apex_zoom_recheck must be a bool")
         if type(mk.mask_expand_px) is not int or not -64 <= mk.mask_expand_px <= 64:
             raise EngineError(PipelineStage.CONFIG, ErrorCode.INVALID_CONFIG, "mask_expand_px must be an integer from -64 to 64")
         if self.resource.koharu_percent not in KOHARU_PERCENTAGES:
@@ -588,6 +594,7 @@ def _build_v2_from_sections(raw: dict[str, Any], warnings: list[str]) -> ConfigV
         mask_expand=_parse_wire_enum(mk.get("mask_expand", MaskExpandLevel.STANDARD), MaskExpandLevel, "mask.mask_expand"),
         mask_expand_px=mk.get("mask_expand_px", 0),
         mask_coverage=_parse_wire_enum(mk.get("mask_coverage", MaskCoverageMode.TEXT_ONLY), MaskCoverageMode, "mask.mask_coverage"),
+        apex_zoom_recheck=bool(mk.get("apex_zoom_recheck", False)),
     )
     output = OutputConfig(
         output_root=ou.get("output_root"),

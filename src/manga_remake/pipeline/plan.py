@@ -46,6 +46,7 @@ _PARAM_ALLOWLIST: dict[str, frozenset[str]] = {
     "mask.coverage": frozenset({
         "model_id", "mask_expand", "mask_expand_px", "manual_mode",
         "small_text_enhancement", "tiled_inference", "tile_size", "tile_overlap",
+        "apex_zoom_recheck",
     }),
     "match.pages": frozenset({"similar_threshold", "use_hungarian_matching"}),
     "export": frozenset({"output_format", "jpeg_quality", "png_compress_level", "conflict_policy"}),
@@ -112,7 +113,7 @@ def _builtins():
     registry.register(Module("align.geometry", "builtin.geometry", lambda m, l, c: AlignmentEngine(m, l)))
     registry.register(Module("mask.detect_top", "builtin.detect", lambda m, l, c: DetectionStage(m, l)))
     for name in COVERAGE:
-        registry.register(Module("mask.coverage", name, lambda m, l, c: MaskEngine()))
+        registry.register(Module("mask.coverage", name, lambda m, l, c: MaskEngine(l)))
     registry.register(Module("enhance.top", "builtin.source", lambda m, l, c: SelectTop()))
     registry.register(Module("enhance.sharpen", "builtin.sharpen", lambda m, l, c: Sharpen(
         c is None or bool(c.align.top_sharpen or c.align.top_denoise))))
@@ -387,6 +388,8 @@ def _apply_mask_params(cfg: ConfigV2, params: dict[str, Any]) -> ConfigV2:
         mk = replace(mk, tile_size=_require_int(params["tile_size"], "tile_size"))
     if "tile_overlap" in params:
         mk = replace(mk, tile_overlap=_require_int(params["tile_overlap"], "tile_overlap"))
+    if "apex_zoom_recheck" in params:
+        mk = replace(mk, apex_zoom_recheck=_require_bool(params["apex_zoom_recheck"], "apex_zoom_recheck"))
     return replace(cfg, mask=mk)
 
 
@@ -566,6 +569,7 @@ def _slot_param_dicts(cfg: ConfigV2) -> dict[str, dict[str, Any]]:
             tiled_inference=cfg.mask.tiled_inference,
             tile_size=cfg.mask.tile_size,
             tile_overlap=cfg.mask.tile_overlap,
+            apex_zoom_recheck=cfg.mask.apex_zoom_recheck,
         ),
         "export": dict(
             output_format=cfg.output.output_format.value,

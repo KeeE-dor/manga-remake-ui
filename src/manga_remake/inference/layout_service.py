@@ -200,6 +200,7 @@ class LayoutInferenceService:
         self._detector_factory = detector_factory
         self._roma_loader = roma_loader
         self._detector: Any | None = None
+        self._apex_detector: Any | None = None
         self._roma: Any | None = None
         from ..layout.runtime import LayoutRuntimeState
 
@@ -226,6 +227,8 @@ class LayoutInferenceService:
 
     @property
     def actual_device(self) -> str:
+        if self._apex_detector is not None and hasattr(self._apex_detector, "device"):
+            return str(self._apex_detector.device)
         if self._detector is not None and hasattr(self._detector, "device"):
             return str(self._detector.device)
         return self._actual_device
@@ -259,6 +262,11 @@ class LayoutInferenceService:
     def get_detector(self) -> Any:
         if self._detector is not None:
             return self._detector
+        if self._apex_detector is not None:
+            self._apex_detector = None
+            from ..layout import runtime
+            if hasattr(runtime, "_release_cuda"):
+                runtime._release_cuda()
         load_start = time.perf_counter()
         weights = self._models_dir / "koharu.safetensors"
         if self._detector_factory is not None:
@@ -285,6 +293,37 @@ class LayoutInferenceService:
         self.detector_load_count += 1
         self._actual_device = str(getattr(self._detector, "device", "cpu"))
         return self._detector
+
+    def get_apex_detector(self) -> Any:
+        if self._apex_detector is not None:
+            return self._apex_detector
+        if self._detector is not None:
+            self._detector = None
+            from ..layout import runtime
+            if hasattr(runtime, "_release_cuda"):
+                runtime._release_cuda()
+        load_start = time.perf_counter()
+        from ..layout.apex_mask import resolve_apex_weights
+        weights = resolve_apex_weights(self._models_dir)
+        from ..layout import apex_runtime
+        try:
+            self._apex_detector = apex_runtime.ApexDetector(
+                weights,
+                device=self._requested_device,
+                allow_cpu_fallback=self._allow_cpu_fallback,
+            )
+        except FileNotFoundError as exc:
+            raise EngineError(
+                PipelineStage.SEGMENT, ErrorCode.MISSING_MODEL, f"缺少 apexD1 权重文件: {weights}"
+            ) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise EngineError(
+                PipelineStage.SEGMENT, ErrorCode.EXTERNAL_TOOL_FAILED, str(exc)
+            ) from exc
+        self.model_load_sec += time.perf_counter() - load_start
+        self.detector_load_count += 1
+        self._actual_device = str(getattr(self._apex_detector, "device", "cpu"))
+        return self._apex_detector
 
     def get_roma(self) -> Any:
         if self._roma is not None:
@@ -320,6 +359,7 @@ class LayoutInferenceService:
 
     def unload(self) -> None:
         self._detector = None
+        self._apex_detector = None
         self._roma = None
         self._runtime_state.roma_device = "cpu"
 
@@ -384,11 +424,11 @@ class LayoutInferenceService:
                                        run_roma, cancel_token, steps=Steps(token=cancel_token))
 
     def prepare_components(self, base, top_in, raw, opts, prior_copy, top_prior_copy,
-                           run_roma, cancel_token, *, steps):
+                           run_roma, cancel_token, *, steps, detector=None):
         """Sample native RGB and prior together before tone and rim correction."""
         from ..layout import align, enhance
 
-        detector = self.get_detector()
+        detector = self.get_detector() if detector is None else detector
         h, w = base.shape[:2]
         aligned, in_bounds, metrics, roma_ms, warped_top_prior = steps.run("align.warp", _align_page_top,
             align, opts, base, top_in, raw, self._root_for_layout(),

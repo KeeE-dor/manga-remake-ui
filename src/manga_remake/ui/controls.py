@@ -74,6 +74,7 @@ GROUPS = {
         {
             "model_id": "生成方式",
             "mask_coverage": "覆盖范围",
+            "apex_zoom_recheck": "局部放大复检",
             "mask_expand_px": "扩边像素",
             "small_text_enhancement": "小字增强检测",
             "tiled_inference": "小图也分块",
@@ -322,9 +323,15 @@ def combo(items, value) -> QComboBox:
 
 
 def _option_label(alg_id: str, tr: Translator | None) -> str:
-    en = alg_id.split(".")[-1].replace("_", " ").title()
+    en = {
+        schema.AlgorithmId.MASK_HYBRID_TEXT_BUBBLE: "Smart (Legacy)",
+        schema.AlgorithmId.MASK_APEX_D1: "Smart (apexD1)",
+        schema.AlgorithmId.MASK_BLANK_PROJECT: "Blank Mask",
+        schema.AlgorithmId.MASK_FULL_TOP: "Full Top",
+    }.get(alg_id, alg_id.split(".")[-1].replace("_", " ").title())
     cn = {
-        schema.AlgorithmId.MASK_HYBRID_TEXT_BUBBLE: "智能识别",
+        schema.AlgorithmId.MASK_HYBRID_TEXT_BUBBLE: "智能识别（原版）",
+        schema.AlgorithmId.MASK_APEX_D1: "智能识别（apexD1 新版）",
         schema.AlgorithmId.MASK_BLANK_PROJECT: "空白蒙版",
         schema.AlgorithmId.MASK_FULL_TOP: "完全覆盖",
     }.get(alg_id, schema.UI_LABELS.get(alg_id, en))
@@ -357,6 +364,7 @@ def control(key: str, value, palette: Palette | None = None, tr: Translator | No
     if key in OPTIONS:
         if key == "model_id":
             ids = (schema.AlgorithmId.MASK_HYBRID_TEXT_BUBBLE,
+                   schema.AlgorithmId.MASK_APEX_D1,
                    schema.AlgorithmId.MASK_BLANK_PROJECT, schema.AlgorithmId.MASK_FULL_TOP)
         else:
             ids = sorted(OPTIONS[key])
@@ -661,6 +669,7 @@ class Controls(QWidget):
     def _bind_dependent_states(self) -> None:
         for key in ("use_gpu_directml", "koharu_light"):
             self.fields["resource", key].toggled.connect(self._sync_dependent_states)
+        self.fields["mask", "model_id"].currentIndexChanged.connect(self._sync_dependent_states)
         self.fields["mask", "roma_refine"].toggled.connect(self._sync_dependent_states)
         self.fields["mask", "small_text_enhancement"].toggled.connect(self._sync_dependent_states)
         self.fields["mask", "tiled_inference"].toggled.connect(self._sync_dependent_states)
@@ -671,6 +680,13 @@ class Controls(QWidget):
         roma_on = bool(read(self.fields["mask", "roma_refine"]))
         self._set_field_enabled(self.fields["align", "roma_warp_mode"], roma_on)
         self._set_field_enabled(self.fields["align", "roma_nonrigid_strength"], roma_on)
+
+        mask_model = str(read(self.fields["mask", "model_id"]) or "")
+        is_legacy_mask = mask_model == schema.AlgorithmId.MASK_HYBRID_TEXT_BUBBLE
+        is_apex_mask = mask_model == schema.AlgorithmId.MASK_APEX_D1
+        self._set_field_enabled(self.fields["mask", "mask_coverage"], is_legacy_mask)
+        self._set_field_enabled(self.fields["mask", "apex_zoom_recheck"], is_apex_mask)
+        self._set_field_enabled(self.fields["mask", "mask_expand_px"], is_legacy_mask or is_apex_mask)
 
         cpu_layout = not read(self.fields["resource", "use_gpu_directml"])
         light = self.fields["resource", "koharu_light"]
@@ -875,8 +891,9 @@ class Controls(QWidget):
             layout,
             tr("生成蒙版", "Segmentation"),
             [
-                (tr("生成方式", "Mask model"), self.fields["mask", "model_id"], ""),
-                (tr("覆盖范围", "Bubble mask strategy"), self.fields["mask", "mask_coverage"], tr("覆盖整个气泡时，也会替换气泡内的背景。", "Text-only mask or full plain-bubble coverage.")),
+                (tr("生成方式", "Mask model"), self.fields["mask", "model_id"], tr("可切换原版混合方案（旧 Koharu + CTD）或新版 apexD1 单模型方案。", "Switch between legacy hybrid (Koharu + CTD) and single-model apexD1.")),
+                (tr("覆盖范围", "Bubble mask strategy"), self.fields["mask", "mask_coverage"], tr("仅原版方案生效：覆盖整个气泡时，也会替换气泡内的背景。", "Legacy mode only: text-only mask or full plain-bubble coverage.")),
+                (tr("局部放大复检", "Local zoom recheck"), self.fields["mask", "apex_zoom_recheck"], tr("仅 apexD1 新版生效：对残差漏检区做局部放大复检（约多用 0.2 秒/页），默认关闭。", "apexD1 only: run residual-gated local zoom recheck (~0.2s/page extra); off by default.")),
                 (tr("蒙版扩边（像素）", "Mask expansion (px)"), self.fields["mask", "mask_expand_px"], tr("在自动蒙版上调整：正数扩张，负数收缩，0 保持原样。收缩可能露出原文。", "Adjust automatic coverage: positive expands, negative shrinks, 0 preserves it. Shrinking may expose original text.")),
             ],
         )

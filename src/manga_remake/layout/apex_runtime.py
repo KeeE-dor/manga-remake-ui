@@ -1,0 +1,65 @@
+"""Integrity-verified apexD1 runtime wrapper compatible with RoMa VRAM handoff."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import time
+
+import numpy as np
+
+from .apex_mask import APEX_D1_FILENAME, APEX_D1_SHA256, APEX_D1_SIZE, ApexDetection, resolve_apex_weights
+from .apex_model import KoharuLayout
+from .protocol import _log
+from .runtime import _release_cuda, _resolve_device, verify_file_integrity
+
+__all__ = [
+    "APEX_D1_FILENAME",
+    "APEX_D1_SIZE",
+    "APEX_D1_SHA256",
+    "ApexDetector",
+    "resolve_apex_weights",
+]
+
+
+class ApexDetector:
+    """Koharu Layout 3 (`apexD1`) wrapper supporting GPU/CPU handoff with RoMa."""
+
+    def __init__(self, weights: Path | str, *, device: str | None = None, allow_cpu_fallback: bool = True) -> None:
+        t0 = time.perf_counter()
+        weight_path = Path(weights)
+        verify_file_integrity(weight_path, APEX_D1_SIZE, APEX_D1_SHA256)
+        self._allow_cpu_fallback = bool(allow_cpu_fallback)
+        self.device = _resolve_device(device, allow_cpu_fallback=self._allow_cpu_fallback)
+        self._on_device = self.device
+        self.net = KoharuLayout.from_pretrained(weight_path, name="apexD1", device=self.device)
+        _log(
+            "info",
+            "apex_detector_loaded",
+            device=self.device,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000),
+            weights=str(weight_path),
+        )
+
+    def move_to(self, target: str) -> None:
+        """Move weights between GPU and CPU only when device changes; clear CUDA cache on offload."""
+        if self._on_device != target:
+            self.net.to(target)
+            self._on_device = target
+            if target == "cpu":
+                _release_cuda()
+
+    def detect_detail(self, rgb: np.ndarray) -> ApexDetection:
+        """Single-pass shared-ink inference returning normal mask, extra low/obj mask, and kept boxes."""
+        self.move_to(self.device)
+        norm_mask, extra_mask, kept_boxes, kept_kinds = self.net.infer_shared(rgb)
+        return ApexDetection(
+            norm_mask=norm_mask,
+            extra_mask=extra_mask,
+            kept_boxes=kept_boxes,
+            kept_kinds=kept_kinds,
+        )
+
+    def predict_crop_mask(self, rgb_crop: np.ndarray) -> np.ndarray:
+        """Standard apexD1 forward pass on a local zoom crop (used when zoom recheck is enabled)."""
+        self.move_to(self.device)
+        return self.net(rgb_crop).mask

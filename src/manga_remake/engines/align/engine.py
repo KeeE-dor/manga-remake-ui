@@ -118,6 +118,18 @@ def _valid_mae(base: np.ndarray, image: np.ndarray, valid: np.ndarray | None) ->
     return float(np.float32(np.abs(bg - tg).mean())) if bg.size else 0.0
 
 
+def _is_apex_d1(cfg) -> bool:
+    return not (cfg.manual_mode or cfg.model_id == Id.MASK_BLANK_PROJECT) and cfg.model_id == Id.MASK_APEX_D1
+
+
+def _raw_obj_count(raw) -> int:
+    if raw is None:
+        return 0
+    if hasattr(raw, "obj_count"):
+        return int(raw.obj_count)
+    return int(sum(map(len, raw)))
+
+
 def _report(base, coarse, prepared, config, elapsed, coarse_ms, page):
     m = dict(coarse.metrics)
     if "mae_after" in m and not m.get("deferred"):
@@ -139,7 +151,7 @@ def _report(base, coarse, prepared, config, elapsed, coarse_ms, page):
         coarse=m, coarse_ms=coarse_ms, coarse_reason=coarse.reason,
         mae_after=mae_after, review_threshold=threshold,
         grade=grade, refinement=prepared.details,
-        raw_objs=int(sum(map(len, prepared.raw or ()))),
+        raw_objs=_raw_obj_count(prepared.raw),
         prior_used=prepared.prior is not None,
         prior_px=int(np.count_nonzero(prepared.prior >= 128)) if prepared.prior is not None else 0,
         valid_px=valid_px, total_px=total_px,
@@ -171,13 +183,25 @@ class AlignmentEngine:
         flags = _flags(base, selected, native_prior is not None, manual, roma)
         token.check_cancelled(STAGE)
         start = time.monotonic()
-        raw = steps.run_image("layout.base", base, cfg.resource.effective_koharu_percent,
-                              lambda image: self.layout.get_detector().detect(image), base)
+        apex = _is_apex_d1(cfg.mask)
+        if apex:
+            apex_det = self.layout.get_apex_detector()
+            raw = steps.run_image("layout.base", base, "apex_d1", apex_det.detect_detail, base)
+            roma_raw = raw.to_roma_groups()
+            active_det = apex_det
+        else:
+            raw = steps.run_image("layout.base", base, cfg.resource.effective_koharu_percent,
+                                  lambda image: self.layout.get_detector().detect(image), base)
+            roma_raw = raw
+            active_det = None
         raw_ms = round((time.monotonic() - start) * 1000)
         token.check_cancelled(STAGE)
-        args = (base, selected, raw, opts, prior, native_prior, roma, token)
+        args = (base, selected, roma_raw, opts, prior, native_prior, roma, token)
         if hasattr(self.layout, "prepare_components"):
-            output = self.layout.prepare_components(*args, steps=steps)
+            kwargs = {"steps": steps}
+            if active_det is not None:
+                kwargs["detector"] = active_det
+            output = self.layout.prepare_components(*args, **kwargs)
         else:
             output = self.layout.prepare_alignment(*args)
         image, valid, details, ms, tone, merged = output
@@ -197,11 +221,11 @@ class AlignmentEngine:
             return False
         if not _is_non_cpu_device(self.layout):
             return False
-        return manual or _is_non_cpu_device(self.manager)
+        return manual or _is_apex_d1(cfg) or _is_non_cpu_device(self.manager)
 
     def _run_overlapped(self, base, top, manual, ctx, steps):
         cfg = ctx.config.mask
-        if not manual:
+        if not manual and not _is_apex_d1(cfg):
             check_provider_policy(self.manager, ctx.config, STAGE)
         if cfg.koharu_layout:
             check_provider_policy(self.layout, ctx.config, STAGE)
@@ -271,27 +295,35 @@ class AlignmentEngine:
     def _prepare(self, base, top, processed, ctx, steps, *, join_coarse=None, defer_backup=False):
         cfg, token = ctx.config.mask, ctx.cancel_token
         manual = cfg.manual_mode or cfg.model_id == Id.MASK_BLANK_PROJECT
+        apex = _is_apex_d1(cfg)
         roma = cfg.koharu_layout and cfg.roma_refine
         if cfg.model_id == Id.MASK_FULL_TOP and not manual:
             return _local(processed, None, "full_top")
         if manual and not roma:
             return _local(processed, None, "align_only")
-        if not manual:
+        if not manual and not apex:
             check_provider_policy(self.manager, ctx.config, STAGE)
         if cfg.koharu_layout:
             check_provider_policy(self.layout, ctx.config, STAGE)
         params = (cfg.small_text_enhancement, cfg.tiled_inference, cfg.tile_size, cfg.tile_overlap)
         prior = (np.zeros(base.shape[:2], np.uint8) if manual
+                 else None if apex
                  else steps.run_image("ctd.base", base, params, _ctd, self.manager, base, cfg, token))
         selected = top if roma else processed
-        second = None if manual else steps.run_image("ctd.top", selected, params, _ctd, self.manager, selected, cfg, token)
-        if not roma:
+        second = None if (manual or apex) else steps.run_image("ctd.top", selected, params, _ctd, self.manager, selected, cfg, token)
+        if not roma and not apex:
             prior, second = steps.run("align.prior", np.maximum, prior, second), None
-        if not cfg.koharu_layout:
+        if not cfg.koharu_layout and not apex:
             return _local(processed, prior, "ctd_direct")
         try:
             prepared = self._refine(base, selected, prior, second, manual, ctx, steps)
         except (EngineError, RuntimeError, FileNotFoundError) as error:
+            if apex:
+                if isinstance(error, EngineError):
+                    raise
+                if isinstance(error, FileNotFoundError):
+                    raise EngineError(STAGE, ErrorCode.MISSING_MODEL, str(error)) from error
+                raise inference_failure(STAGE, "apexD1 alignment failed", error) from error
             if isinstance(error, EngineError) and error.code != ErrorCode.EXTERNAL_TOOL_FAILED:
                 raise
             token.check_cancelled(STAGE)
@@ -308,7 +340,7 @@ class AlignmentEngine:
             emit_inference_log("warning", "alignment_layout_failed", error=reason, manual=manual)
             return _local(processed, prior, "align_only" if manual else "ctd_fallback", reason)
 
-        if not manual:
+        if not manual and not apex:
             backup_img = (
                 DeferredCoarse(as_readonly_view(base), as_readonly_view(top))
                 if defer_backup

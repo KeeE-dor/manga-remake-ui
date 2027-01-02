@@ -12,7 +12,7 @@ from ..align.coarse import coarse_align
 from ..align.engine import DeferredCoarse
 from ...inference.device import check_provider_policy, emit_inference_log, inference_failure
 from ...inference.ctd import predict_prob_map
-from ...layout import enhance, mask
+from ...layout import apex_mask, enhance, mask
 from ...pipeline.cache import align_params_fingerprint
 from ...pipeline.stage import StageSpec
 from ...pipeline.operations import Steps
@@ -24,6 +24,14 @@ CTD_ROUTES = ("ctd_direct", "ctd_fallback")
 
 def _mode(cfg):
     return Id.MASK_BLANK_PROJECT if cfg.manual_mode else cfg.model_id
+
+
+def _obj_count(objs) -> int:
+    if objs is None:
+        return 0
+    if hasattr(objs, "obj_count"):
+        return int(objs.obj_count)
+    return int(sum(map(len, objs)))
 
 
 def _report(ctx, stage, start, actual, *, device="cpu", warnings=(), reason=None, **details):
@@ -80,7 +88,16 @@ class DetectionStage:
         aligned = inputs["align_result"]
         steps = Steps(ctx.config, ctx.cancel_token, SEG)
         failure, translated, device = None, None, "cpu"
-        if _mode(ctx.config.mask) == Id.MASK_HYBRID_TEXT_BUBBLE and aligned.route not in CTD_ROUTES:
+        mode = _mode(ctx.config.mask)
+        if mode == Id.MASK_APEX_D1 and aligned.route not in CTD_ROUTES:
+            check_provider_policy(self.layout, ctx.config, SEG)
+            detector = None if "layout.top" in steps.bound else self.layout.get_apex_detector()
+            translated = steps.run("layout.top", detector.detect_detail if detector else None, aligned.aligned_top)
+            device = str(detector.device) if detector else "custom"
+            from ...layout.runtime import _trim_cuda_cache
+            if detector is not None:
+                _trim_cuda_cache(detector)
+        elif mode == Id.MASK_HYBRID_TEXT_BUBBLE and aligned.route not in CTD_ROUTES:
             check_provider_policy(self.layout, ctx.config, SEG)
             try:
                 detector = None if "layout.top" in steps.bound else self.layout.get_detector()
@@ -94,17 +111,33 @@ class DetectionStage:
                     _trim_cuda_cache(detector)
         report = _report(ctx, SEG, start, "detect_top" if translated is not None else "skip_top",
                          device=device, reason=failure[2] if failure else None,
-                         top_objs=sum(map(len, translated or [])), operations=steps.records)
+                         top_objs=_obj_count(translated), operations=steps.records)
         return dict(translated=translated, detection_failure=failure, report=report, cacheable=not failure)
 
 
-def _coverage(inputs, ctx, aligned, shape, steps, stats):
+def _coverage(inputs, ctx, aligned, shape, steps, stats, *, layout=None):
     cfg = ctx.config.mask
     mode = _mode(cfg)
     if mode == Id.MASK_FULL_TOP:
         return None, None, mode, (), None
     if mode == Id.MASK_BLANK_PROJECT:
         return np.zeros(shape, np.uint8), None, mode, (), None
+    if mode == Id.MASK_APEX_D1:
+        raw, translated = inputs["raw_layout"], inputs["translated"]
+        if raw is None or translated is None:
+            raise EngineError(SEG, ErrorCode.INVALID_SHAPE, "Missing apexD1 detections")
+        zoom_predictor = None
+        if cfg.apex_zoom_recheck and layout is not None:
+            zoom_predictor = layout.get_apex_detector().predict_crop_mask
+        cover, text, counters = apex_mask.compose_apex_result(
+            inputs["base_rgb"], aligned.aligned_top, raw, translated,
+            valid_bounds=aligned.valid_mask, zoom_recheck=cfg.apex_zoom_recheck,
+            zoom_predictor=zoom_predictor, mask_expand_px=cfg.mask_expand_px,
+        )
+        stats.update(counters)
+        source = "apex_d1+zoom" if cfg.apex_zoom_recheck else "apex_d1"
+        warnings = () if raw.obj_count and translated.obj_count else ("overlay.no_layout",)
+        return cover, text, source, warnings, None
     if mode != Id.MASK_HYBRID_TEXT_BUBBLE:
         raise EngineError(SEG, ErrorCode.INVALID_CONFIG, "Unknown mask mode")
     failure = inputs["detection_failure"]
@@ -134,6 +167,10 @@ def _count_objs_in_valid(raw_layout, translated, valid_mask) -> int:
     h, w = valid_mask.shape[:2]
     count = 0
     for groups in (raw_layout, translated):
+        if hasattr(groups, "norm_mask"):
+            if np.any(groups.norm_mask & valid_mask):
+                count += max(1, int(groups.obj_count))
+            continue
         for items in groups or ():
             for item in items or ():
                 roi = _as_roi(item)
@@ -155,6 +192,9 @@ class MaskEngine:
                      ("mask_result",),
                      lock_reason="必需的蒙版生成阶段，决定替换区域与保留底图边界")
 
+    def __init__(self, layout=None):
+        self.layout = layout
+
     def run(self, inputs, ctx):
         start = time.monotonic()
         ctx.cancel_token.check_cancelled(SEG)
@@ -164,7 +204,7 @@ class MaskEngine:
             raise EngineError(SEG, ErrorCode.INVALID_SHAPE, "Unaligned mask inputs")
         shape = base.shape[:2]
         steps, stats = Steps(ctx.config, ctx.cancel_token, SEG), {}
-        cover, text, source, warnings, reason = _coverage(inputs, ctx, aligned, shape, steps, stats)
+        cover, text, source, warnings, reason = _coverage(inputs, ctx, aligned, shape, steps, stats, layout=self.layout)
         oob = None
         if cover is not None and source != Id.MASK_BLANK_PROJECT:
             cover = cv2.threshold(cover, 127, 255, cv2.THRESH_BINARY)[1]
@@ -182,8 +222,8 @@ class MaskEngine:
         prior_used = prior is not None
         diag = dict(
             route=aligned.route,
-            raw_objs=int(sum(map(len, inputs.get("raw_layout") or ()))),
-            top_objs=int(sum(map(len, inputs.get("translated") or ()))),
+            raw_objs=_obj_count(inputs.get("raw_layout")),
+            top_objs=_obj_count(inputs.get("translated")),
             prior_used=prior_used,
             prior_px=int(np.count_nonzero(prior >= 128)) if prior_used else 0,
             prior_in_valid_px=int(np.count_nonzero((prior >= 128) & aligned.valid_mask)) if prior_used else 0,
